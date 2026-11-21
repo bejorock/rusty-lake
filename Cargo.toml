@@ -22,6 +22,7 @@ futures = "0.3"
 lance = { path = "crates/lance" }
 lance-sdk = { package = "lance", version = "=14.0.3", default-features = false, features = ["aws"] }
 lance-table = "=14.0.3"
+lance-index = "=14.0.3"
 object_store = "0.14"
 lance-namespace = "=14.0.3"
 lance-namespace-impls = { version = "=14.0.3", default-features = false, features = ["dir-aws"] }

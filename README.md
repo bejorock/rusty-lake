@@ -7,7 +7,8 @@ client-cli / ADBC / Flight SQL client
                   ↓
        frontend · Flight SQL :50060
           ├─ queries / SQL INSERT / DELETE → Ballista → executor(s) → Lance / MinIO
-          └─ CREATE / DROP / Arrow ingest → Lance Directory Namespace + writer
+          └─ CREATE / DROP / Arrow ingest → staged data + tagged Lance catalog commit
+       PostgreSQL control database · intent / owner epoch / retry results
 ```
 
 ## Components and versions
@@ -66,10 +67,10 @@ Run separately:
 
 ./target/debug/frontend \
   --catalog-root s3://erica-lake/warehouse \
-  --flight-bind 127.0.0.1:50060
+  --flight-bind 127.0.0.1:50060 --control-database erica_control
 ```
 
-Frontend options: `--catalog-root`, `--scheduler` (default `df://127.0.0.1:51050`), `--flight-bind`, `--max-upload-bytes` (default 4 GiB). Environment alternatives: `LANCE_CATALOG_ROOT`, `BALLISTA_SCHEDULER`. The former HTTP `--bind` option and REST port 8080 are removed. Remote workers need appropriate advertised addresses and trusted networking.
+Frontend options: `--catalog-root`, `--scheduler` (default `df://127.0.0.1:51050`), `--flight-bind`, `--max-upload-bytes` (default 4 GiB), `--execution-timeout-seconds` (default 60). Set the execution deadline to suit your workload; expiration is not proof of worker cancellation. Environment alternatives: `LANCE_CATALOG_ROOT`, `BALLISTA_SCHEDULER`. The former HTTP `--bind` option and REST port 8080 are removed. Remote workers need appropriate advertised addresses and trusted networking.
 
 ## Query and management through Flight SQL
 
@@ -84,7 +85,7 @@ SQL name                       Lance identifier
  sales.analytics.events        ["sales", "analytics", "events"]
 ```
 
-Namespace/table storage locations are managed by Lance (including generated hash prefixes); they are not inferred from manually created MinIO folders. Database records and schema records live in the catalog's `__manifest` table. The new three-level layout starts at **`s3://erica-lake/warehouse`**. Former roots `s3://erica-lake/erica` and `s3://erica-lake/catalog` remain untouched and are not loaded. There is no automatic layout migration: do not point this version at an older schema-only root.
+Namespace/table storage locations are managed by Lance (including generated hash prefixes); they are not inferred from manually created MinIO folders. Database records and schema records live in the catalog's `__manifest` table. The new three-level layout starts at **`s3://erica-lake/warehouse`**. The development data was explicitly reset for the PostgreSQL-backed fresh start; former roots `s3://erica-lake/erica` and `s3://erica-lake/catalog` were cleared and are not loaded. There is no automatic layout migration: do not point this version at an older schema-only root.
 
 ```sh
 cargo run --locked -p client-cli -- --update 'CREATE DATABASE sales'
@@ -99,7 +100,7 @@ cargo run --locked -p client-cli -- --update 'DROP SCHEMA sales.analytics'
 cargo run --locked -p client-cli -- --update 'DROP DATABASE sales'
 ```
 
-`CREATE DATABASE` automatically creates its `public` schema. `IF NOT EXISTS` repairs a missing default schema after a partial initialization. `DROP DATABASE [IF EXISTS]` is restrictive: remove all tables and user-created schemas first; the implementation removes the empty default `public` namespace. The default database `erica` cannot be dropped. Location/owner/replacement/CASCADE clauses are unsupported. Database initialization and deletion use multiple namespace commits, **not** an atomic multi-object transaction; failed operations may require inspection/retry. Concurrent namespace lifecycle operations have not been certified.
+`CREATE DATABASE` automatically creates its `public` schema. `IF NOT EXISTS` repairs a missing default schema after a partial initialization. `DROP DATABASE [IF EXISTS]` is restrictive: remove all tables and user-created schemas first; the implementation removes the empty default `public` namespace. The default database `erica` cannot be dropped. Location/owner/replacement/CASCADE clauses are unsupported. SQL database creation/deletion publishes one tagged overwrite of the official V2 `__manifest`: the database and its empty default `public` schema change atomically. Startup bootstrap uses the official namespace SDK; it is idempotent initialization, not a client retry API.
 
 Unqualified names still resolve to **`erica.public`**. Use `database.schema.table` for other databases. `USE`, per-client database selection, permissions and resource isolation are not implemented; database names provide organization, not a security boundary.
 
@@ -139,7 +140,7 @@ cargo run --locked -p client-cli -- --update \
   'DROP TABLE measurements'
 ```
 
-`CREATE TABLE IF NOT EXISTS` and `DROP TABLE IF EXISTS` are supported. Creates persist an empty Lance dataset and catalog entry, not a DataFusion in-memory table. Drop is **destructive**, not just unregistering an alias. Successful DDL returns affected rows `0`.
+`CREATE TABLE IF NOT EXISTS` and `DROP TABLE IF EXISTS` are supported. Creates persist an empty Lance dataset and catalog entry, not a DataFusion in-memory table. Drop atomically **unregisters the table**. It deliberately does not delete its dataset objects: old readers and stale processes must not delete or corrupt replacement tables. Physical reclamation is a separate, currently unimplemented maintenance operation. Successful DDL returns affected rows `0`.
 
 For table DDL, schema-only `CREATE TABLE` and single-table `DROP TABLE` are implemented. Unsupported modifiers fail instead of silently being ignored: CTAS, replacement, temporary tables, defaults, constraints and `DROP ... CASCADE`. `NOT NULL` column declarations are accepted. Writable tables are in persisted databases and schemas (default `erica.public`); names use ASCII letters, digits and underscores. SQL INSERT and DELETE are supported through Ballista as described below. ALTER TABLE and UPDATE remain unsupported.
 
@@ -162,11 +163,271 @@ cargo run --locked -p client-cli -- --update \
 
 **Both SQL mutations go through the Ballista planner and executors.** DataFusion's `TableProvider::insert_into` / `delete_from` hooks produce a serializable `LanceMutation` physical plan. For INSERT, upstream scans and computation can run on multiple workers; the input is gathered to one worker that writes uncommitted Lance fragments and commits once. For DELETE, a single executor evaluates the predicate over the pinned dataset and commits Lance deletion metadata. DELETE is therefore executor-side, **not yet fragment-parallel across workers**. No SQL row mutation writes from the frontend.
 
-The commit coordinator uses Lance's uncommitted write/delete and commit APIs. A documented `CommitHandler` adapter restricts the commit to the next version of the pinned snapshot, delegating the actual atomic write to Lance's conditional-put handler for S3/MinIO or rename handler for local storage. A concurrent change causes a conflict instead of rebasing the operation onto new data. Replan and retry explicitly; do not blindly retry ambiguous failures.
+The commit coordinator uses Lance's uncommitted write/delete and commit APIs. A documented `CommitHandler` adapter restricts the commit to the next version of the pinned snapshot, delegating the actual atomic write to Lance's conditional-put handler for S3/MinIO or rename handler for local storage. A concurrent change causes a conflict instead of rebasing the operation onto new data. A conflict is not blanket permission to resubmit: the durable admission barrier below may still require reconciliation of other attempts.
 
-Each physical mutation has a stable random ID, persisted with the affected-row count in Lance transaction properties. Re-executing that same physical plan after its commit reads the fixed committed version and returns the stored count instead of appending/deleting again. Per-attempt transaction UUIDs remain unique. This is **task-plan replay protection**, not a persistent client request idempotency API: resubmitting the SQL creates a new operation. Simultaneous task attempts may fail with a conflict; transaction-history cleanup can prevent replay recognition. Retain required versions and transaction files. Failed attempts can leave unreferenced data/deletion files; repair/cleanup is not automatic. No-op mutations currently commit a new version to record replay identity.
+Each physical mutation has a stable random ID, persisted with the affected-row count in Lance transaction properties. Re-executing that same physical plan after its commit reads the fixed committed version and returns the stored count instead of appending/deleting again. Per-attempt transaction UUIDs remain unique. This is **task-plan replay protection**. Optional persistent client request IDs add the retry contract described below; without one, resubmitting SQL creates a new operation. Simultaneous task attempts may fail with a conflict; transaction-history cleanup can prevent replay recognition. Retain required versions and transaction files. Failed attempts can leave unreferenced data/deletion files; repair/cleanup is not automatic. No-op mutations currently commit a new version to record replay identity.
 
 Prepared mutations are validated during preparation and replanned against a fresh catalog at each update execution; unlike prepared SELECT plans, they do not pin a write snapshot at preparation. Bound parameters and multi-statement transactions remain unsupported.
+
+### Commit outcome handling
+
+The fixed-version wrapper delegates Lance's commit readback resolvers and outcome-policy flags to its underlying handler. With the built-in storage handlers, a lost commit response is returned as success **when Lance verifies that our transaction landed**; the strict next-version guard remains in place. Custom handlers that explicitly preserve errors after verification retain that policy.
+
+Worker errors carry recognizable conflict/unknown labels because Ballista transports error text. The frontend does **not** treat a conflict from one attempt as proof that every other attempt stopped. For submitted DML/index operations, execution failure or deadline expiry triggers reconciliation and a fixed-slot recovery attempt: a matching commit returns its original count; a proved fence returns `ABORTED` with `erica-operation-id`; inconclusive recovery returns `UNKNOWN` (`erica-write-outcome: unknown`, `erica-operation-id: <UUID>`) and retains the barrier. Planning/validation errors before journaling retain ordinary statuses. DDL/ingestion use the catalog identity described below; errors can require explicit offline recovery, not blind SQL resubmission.
+
+An unresolved outcome retains a **durable write barrier**, described below. It must not be blindly resubmitted, even when the original worker error was a conflict.
+
+Local fault tests exercise published-but-lost responses (I/O error and apparent conflict), unavailable readback, non-publication, custom-handler error preservation, and strict-version rejection. A codec replay test discards a worker-plan result and reconstructs the same INSERT/DELETE plan, checking stored counts and unchanged versions. Run them with `cargo test --workspace`; these are not real network-partition or worker-crash tests.
+
+### PostgreSQL control database (recommended for replaceable hosts)
+
+PostgreSQL stores **control state**, not Lance table data. MinIO still holds tables, indexes and transaction evidence; Ballista still executes queries/writes. Select this backend with `--control-database erica_control` (or `ERICA_CONTROL_DATABASE=erica_control`). Without it, the legacy local-journal mode below remains available for single-host development; there is **no fallback to local state** if a configured PostgreSQL connection fails.
+
+The development database `erica_control` was provisioned on the supplied server. Other deployments must create an empty database first; startup creates the versioned `erica_control` schema inside it.
+
+For local development, the **frontend only** automatically loads `.env` from the working directory or its nearest ancestor before parsing arguments. PostgreSQL tests use the same loader. Existing shell/container environment variables take precedence; a missing file is allowed, but an unreadable or malformed file fails with a message that does not expose its contents. Start commands from the workspace root (or a directory below it). The scheduler and executors do not load this file.
+
+The workspace's private, gitignored `.env` contains `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_PASSWORD`, `ERICA_CONTROL_DATABASE`, and `ERICA_TEST_CONTROL_DATABASE`. Keep it mode `600`, never commit it, and use a managed secret injection mechanism rather than a plaintext development file in production. PostgreSQL passwords are not command-line arguments.
+
+```bash
+# PostgreSQL settings are loaded automatically from the private .env.
+# Supply MinIO credentials separately as before.
+cargo run -p frontend -- --catalog-root s3://erica-lake/warehouse
+```
+
+`ERICA_CONTROL_DATABASE` in `.env` selects PostgreSQL automatically; an explicit `--control-database` overrides it. To use the legacy local backend, remove that setting and any inherited `ERICA_CONTROL_DATABASE` first. Changing `.env` takes effect on a new frontend process, not an already-running one.
+
+**One active frontend per exact catalog-root string.** A dedicated PostgreSQL session holds an advisory owner lock; a second frontend or offline recovery command is rejected while that session lives. A new owner increments a durable epoch. Ledger transactions check that epoch, use synchronous commit and serialize admission under a catalog-root row lock. A partial unique index independently enforces one pending operation per destination. This is single-active ownership across hosts, **not active-active frontends**, a connection pool, automatic leader election, or load balancing. Session loss fails closed; the old frontend never reconnects its owner session. Restart it explicitly after investigation. Do not use transaction-pooling proxies: ownership requires one stable PostgreSQL session.
+
+Pending records survive host/container replacement in PostgreSQL. Startup reconciles DML, index and catalog transactions using the same Lance evidence and fixed-slot protocol described below. Losing a PostgreSQL lock **does not cancel old Ballista workers**. A replacement owner may read and serve unrelated writes, but cannot bypass a pending destination. Explicit offline recovery first proves the original commit or atomically fences its guarded manifest slot:
+
+```bash
+# Stop the active frontend first. Supply the same PG_* and storage environment.
+cargo run -p frontend -- \
+  --catalog-root s3://erica-lake/warehouse \
+  --control-database erica_control --recover-write OPERATION_UUID
+```
+
+Table/database/schema DDL and create ingestion now persist an identified **catalog write intent before side effects**, in both backends. New table data is staged at a unique, unregistered location, then one tagged fixed-slot overwrite publishes the official V2 `__manifest`. Its transaction carries the operation ID and affected count. A matching catalog transaction proves publication; the same empty-Append fence can defeat an old catalog publisher. Catalog writes serialize globally and a pending catalog intent blocks all writes; a catalog change also waits for pending table operations. SQL namespace modifiers and unknown manifest feature flags are rejected rather than silently ignored. Existing nullable extension columns are preserved. Failed/fenced creates may leave staged files, and drops unregister without deleting data; no automatic garbage collection is enabled. **Legacy opaque records still cannot be reconciled/fenced**: upgrading does not manufacture evidence for them.
+
+#### Migrate an existing local journal
+
+Do not point a fresh PostgreSQL ledger at a running legacy frontend's root. First stop all old frontends and retain the original `.erica-state` directory. Import, offline, with the same root and PostgreSQL environment:
+
+```bash
+cargo run -p frontend -- \
+  --catalog-root s3://erica-lake/warehouse \
+  --control-database erica_control --state-dir .erica-state --import-local-state
+```
+
+Import holds both ownership locks, validates the legacy journal, and atomically copies IDs, pending barriers and terminal results into an **empty** root ledger; merging/reimport is refused and the local files are not modified. Then deploy matching scheduler/executor/frontend binaries and start only PostgreSQL-backed frontends for that root. `--state-dir` is otherwise unused in PostgreSQL mode. This is an optional migration procedure, not the procedure used for the current development instance: the user requested a data reset, and it was initialized fresh with PostgreSQL control state.
+
+#### Deployment limits
+
+- PostgreSQL is now a correctness dependency: use durable storage, backups and an appropriate single-primary/failover policy. Do not roll it back independently of MinIO or promote a stale replica; losing acknowledged intent records can remove barriers while workers still exist. Synchronous commit is requested, but cannot compensate for disabled server durability or asynchronous replica promotion. PostgreSQL and Lance do **not** share an atomic transaction.
+- The current connection uses **unencrypted PostgreSQL transport (`NoTls`)**, appropriate only for this trusted development/private-network setup. Add verified TLS or a secure tunnel before an untrusted-network deployment. The supplied administrator account is development-only; use a dedicated restricted role and managed schema migrations in production. Full SQL text is stored in private control rows.
+- All frontends must use the **same control database and identical canonical root string**, and the same fixed-slot-capable worker protocol. Another database, a URI alias, a legacy local backend or direct external Lance writes bypasses this ownership domain. Do not mix them. PostgreSQL ownership cannot stop external writers or unjournaled legacy workers.
+- Durable pending records protect the gap between saving intent and dispatching work, even if an old owner submits after losing its session. This depends on identified DML/index workers and catalog publishers enforcing their fixed-slot guard. Legacy opaque operations instead keep a global barrier because no equivalent fence exists.
+- No automatic takeover loop, Ballista job-graph/result resumption, ledger compaction, automatic index maintenance, or production partition/power-loss certification. Optional request-ID deduplication and scheduler-loss write-outcome recovery are bounded protocols, not a universal exactly-once execution guarantee. One connection and catalog row serialize brief control transactions; query-time operation views currently load the root ledger in full and are not designed for unbounded history.
+
+Eight opt-in real-PostgreSQL tests cover owner exclusion, session termination without reconnect, pending-record survival, concurrent admission/root isolation, immutable outcomes, atomic local import, positive DML/index/catalog reconciliation and fencing, request-ID uniqueness/mismatch handling, and legacy opaque barriers:
+
+```bash
+# PG_* and ERICA_TEST_CONTROL_DATABASE load from .env automatically.
+# These explicitly opted-in tests create/delete only isolated UUID control-root rows.
+cargo test -p frontend postgres -- --ignored --test-threads=1
+```
+
+An isolated Flight SQL → Ballista → MinIO run also verified concurrent INSERTs, DELETE, FTS create/optimize/no-op/drop, ten persisted operation IDs/counts across frontend replacement, and normal table DDL. Reproduce with `crates/frontend/tests/postgres_control.py` (`prepare`, restart the isolated frontend, then `verify`). It does not target the shared warehouse and does not certify arbitrary PostgreSQL network partitions or failover.
+
+### Optional client retry identity
+
+Flight SQL remains the standard transport. Erica additionally accepts an optional UUID in the gRPC metadata header **`erica-request-id`** for direct/prepared statement updates and create ingestion. The Rust client sets it from `ERICA_REQUEST_ID`:
+
+```bash
+export ERICA_REQUEST_ID="$(python -c 'import uuid; print(uuid.uuid4())')"
+cargo run -p client-cli -- --update 'INSERT INTO events VALUES (42)'
+# If the reply is lost, repeat the EXACT statement with the SAME ID.
+# Unset/generate a new ID only for a genuinely new intentional operation.
+unset ERICA_REQUEST_ID
+```
+
+- IDs are unique within the control ledger's catalog root and survive frontend replacement. A committed retry returns the original count without planning/submitting a new write—even if the table was later dropped or changed.
+- Reusing an ID for different SQL is rejected. SQL matching is exact text, not semantic equivalence; whitespace changes are a different payload. Arrow ingestion matches the normalized destination/options plus SHA-256 of the complete validated IPC spool; changing data, batch boundaries or schema encoding can change that fingerprint. Retrying an upload still transfers/validates its bytes before returning a stored result.
+- Pending IDs are not re-executed; reconcile/recover the existing operation. Fenced IDs return `ABORTED`, not a fabricated successful count. A new intentional attempt needs a new ID after the barrier is resolved.
+- Without the header, each submission is a new operation. Standard clients that cannot set custom headers do not acquire this retry contract automatically. There is no general exactly-once execution or transaction API, no authorization scope per user, and no safe deduplication after deleting/rolling back the ledger or required history.
+
+Live test:
+
+```sh
+uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
+  crates/frontend/tests/request_identity.py
+```
+
+### Scheduler-loss recovery: outcomes, not job resumption
+
+Ballista 54.1.0 retains scheduler job state in memory. Erica does **not** persist/restore its job graph. Instead, `--execution-timeout-seconds` bounds remote execution waits and streamed-read waits. On a DML/index execution error or deadline, the frontend attempts to prove the original Lance commit or atomically fence its exact publication slot. A proved commit returns its stored count; a fence returns `ABORTED` without publishing the old write; unavailable/foreign evidence keeps the operation pending and conflicting writes blocked. This path can recover write outcomes while the scheduler is down. It never resubmits SQL or considers a timeout proof that workers stopped.
+
+After restarting the scheduler, allow workers to re-register and become schedulable; new queries/writes can then proceed. Already running SELECTs and partial result streams fail rather than being silently replayed; clients must issue a fresh read and account for any data already consumed. A healthy operation exceeding the configured deadline can be fenced, so choose that deadline deliberately.
+
+The isolated test `crates/frontend/tests/scheduler_recovery.py` passed four real worker-boundary cases with the scheduler killed: INSERT/index creation fenced before publication, DELETE/index optimization recovered as committed after publication. Scheduler restart, stable request-ID retries, preserved rows/index coverage and later writes also passed. See [`CONTROL_RECOVERY_VERIFICATION.md`](CONTROL_RECOVERY_VERIFICATION.md) for the test matrix, evidence, cleanup and final deployment. Raw ignored evidence is under `.recovery-verification/scheduler/`; no claim is made about arbitrary partitions, automatic scheduler restart, job/result reconstruction or production failover certification.
+
+### Single-frontend write coordination
+
+Within one frontend, INSERT, DELETE, and index create/drop/optimization take turns per fully qualified destination table. A request acquires its table's lane **before loading its execution session/catalog snapshot**, and holds it until the worker result completes. Prepared and direct statement updates share the same lanes. `articles`, `public.articles`, and `erica.public.articles` identify the same lane; different databases/schemas/tables have independent lanes. Source tables in INSERT SELECT are snapshot reads, not locked destinations. SELECT remains unlocked.
+
+CREATE/DROP TABLE and create-only Arrow ingestion also use these lanes so they do not bypass table coordination. Waiting requests can be cancelled; once an operation is admitted, its execution task stays alive and keeps the lane even if the requesting client disconnects. Releasing the in-memory lane does **not** remove a pending journal barrier. Without the optional request ID described below, resubmitting SQL still creates a new operation.
+
+A shared/exclusive namespace gate prevents database/schema lifecycle changes from racing admitted writes in this frontend. Namespace changes are refused while any journaled operation remains pending. In local mode, other frontends and direct Lance writers are not coordinated; PostgreSQL mode adds the single-active cross-host owner described above. Direct Lance writers remain outside that ownership protocol; existing fixed-version checks reject competing commits. No automatic indexing scheduler is enabled.
+
+The earlier isolated live test sends concurrent prepared/direct INSERT, DELETE, and optimization requests using qualified aliases and checks exact rows/counts:
+
+```sh
+uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
+  crates/frontend/tests/write_coordination.py
+```
+
+The earlier live run passed 22 concurrent operations without commit conflicts, duplicate inserted IDs, or lost deletes. Its old assertion that an arbitrary failed optimization immediately unlocks the table is superseded: submitted failures now remain blocked without positive commit evidence. Unit tests separately verify independent lanes and cancellation.
+
+### Durable write tracking and restart recovery
+
+**Local backend only** (when `--control-database` is omitted): the frontend maintains a local journal in `.erica-state/` by default; `--state-dir PATH` selects another **durable, private local directory**. Always reuse that directory and the same catalog root on restart. It contains SQL text and storage identities; protect it as application state. Do not delete, edit, restore an old copy, or start another frontend with a fresh directory to bypass unresolved operations. The journal uses an exclusive local owner lock, atomic file replacement, file fsync and directory fsync. I/O or malformed-state errors fail closed. This is not a replicated store or multi-host lease.
+
+**Container deployment requirement:** mount a persistent volume at `--state-dir` (for example, `--state-dir /var/lib/erica`). A process restart may keep a container's writable layer, but container/pod replacement or rescheduling can discard it. Keeping only the image or MinIO table data does not preserve this journal or its pending-write barriers. Reattach the same durable state before serving writes; an empty replacement journal is not crash recovery. Surviving host/volume loss and moving this state to shared durable storage remain unresolved deployment requirements; do not use a fresh journal to bypass them.
+
+Before remote INSERT/DELETE or index execution, the frontend persists an operation UUID, exact SQL, fully qualified destination, dataset URI/creation-transaction identity, pinned read version and mutation ID. DML and index identities are bound into the **logical** plan, so scheduler rephysicalization preserves them. New index intents also retain their dataset generation in the serialized provider. Success is durably recorded before returning its count. No Ballista job ID is currently captured; the journal is not a scheduler job registry.
+
+On startup and before another write to a pending destination, reconciliation checks Lance's immutable transaction history. A matching dataset generation plus operation ID/read version/count at the guarded next version resolves INSERT/DELETE or an identified index operation as committed **without resubmitting SQL**. Index create/drop/optimization transactions carry `erica.index_operation_id` and a zero affected-row count; an already-covered optimization records a tagged empty Append in that same guarded slot so successful no-ops are recoverable too. An absent transaction, competing commit, missing storage, unavailable history or different dataset generation leaves the operation pending. A table's pending record blocks its writes, table drop/recreate and ingestion; ordinary reads and unrelated table writes remain available while the journal is healthy. Namespace changes remain blocked globally.
+
+```sql
+SELECT operation_id, table_schema, table_name, state, read_version, affected_rows
+FROM erica.system.write_operations;
+```
+
+Use a fresh query to refresh this snapshot. There is no force-unlock, automatic retry, timeout release or cancellation-based proof of quiescence. New index operations have persisted result identities and use the same positive-evidence reconciliation as DML. **Legacy index records with an empty mutation ID remain blocked**: upgrading does not manufacture an identity or make their old workers safe to fence. New CREATE/DROP table/database/schema and create-only Arrow ingestion are also durably journaled and recoverable through their tagged catalog transaction in both backends. Legacy opaque records remain blocked.
+
+#### Explicit offline DML, index and catalog recovery
+
+Stop the frontend, keep its **same journal and catalog root**, then run:
+
+```sh
+target/debug/frontend --catalog-root s3://erica-lake/warehouse \
+  --state-dir /opt/workspaces/erica-lake/.erica-state \
+  --recover-write OPERATION_UUID
+```
+
+Supply the same storage environment as the normal frontend. This command takes the journal's exclusive owner lock, performs recovery and exits **without starting the SQL service**. It refuses to run alongside the frontend using that state directory. It never resubmits the stored SQL. Restart the frontend normally afterwards.
+
+- If the original INSERT/DELETE, identified index write, or catalog publication won its next-version slot, recover `committed` and its affected-row count (zero for DDL/index, uploaded rows for ingestion).
+- Otherwise, compete for that **same atomic Lance manifest slot** using an empty Append tagged with `erica.fenced_mutation_id`. If that fence wins, record `fenced` with NULL affected rows: the original mutation did **not** succeed. Data rows are unchanged, but the table gains a new version.
+- Old Erica workers may finish computation or write staged files, but their fixed-version commit guard prevents publication at a later slot. There is no separate check-then-commit token race.
+- A lost fence response or a crash before recording its terminal journal state can be reconciled from that exact persisted fence. Repeating recovery does not create another fence.
+- Foreign commits, replaced datasets, missing/unreadable evidence and legacy unidentified index operations remain blocked. No timeout unlock or remote task cancellation is assumed. Do not delete transaction history needed by pending operations, delete fence manifests, restore old versions or reuse a dataset URI while stale workers may exist.
+
+This guarantee is restricted to INSERT/DELETE, newly identified index plans and identified catalog publications emitted by Erica's fixed-slot protocol, on its supported atomic manifest commit path (S3 conditional PUT or local rename-if-absent). It is **not** a general Lance writer lock or multi-frontend ownership. External writers, dataset replacement and history manipulation remain outside the protocol.
+
+Local-backend limits: no cross-host ownership, journal compaction or production crash certification. PostgreSQL mode adds single-active cross-host ownership, not active-active execution. Both backends support optional request IDs and fixed-slot write-outcome recovery, but neither persists Ballista job graphs or resumes partial result streams. Local tests cover both publication race orders, lost fence responses, old serialized INSERT/DELETE plans, restart after fence publication and conservative unresolved barriers. They do not certify every power-loss or network-partition scenario.
+
+Reproduce the local recovery cases with `cargo test -p frontend --bin frontend journal_tests`, DML publication-boundary races with `cargo test -p lance@0.1.0 --lib fencing_tests`, and index races with `cargo test -p lance@0.1.0 --lib index_recovery_tests` (the opt-in MinIO test remains ignored unless explicitly selected).
+
+Index tests exercise native create, drop, optimization and already-covered optimization through logical/physical codec round trips: both publication race orders, lost worker/fence replies, replay after later commits, failed fence publication, generation replacement, journal reopening and failed terminal persistence. The later isolated verification passed **20 native index scenarios against MinIO**, plus **eight Flight SQL/Ballista index publication cases with actual frontend SIGKILL and fresh-process recovery**, and an unavailable-evidence fail-closed check. All four actions were covered. See [`INDEX_RECOVERY_VERIFICATION.md`](INDEX_RECOVERY_VERIFICATION.md) for commands, job IDs, raw evidence locations, cleanup and limits. These are controlled handler-boundary faults, not arbitrary network-partition certification. That isolated index verification left the then-running services untouched. Use matching normal scheduler/executor/frontend binaries before relying on the protocol; the later fresh PostgreSQL-backed development instance is a separate deployment.
+
+#### MinIO publication-boundary verification
+
+`crates/lance/src/minio_fencing_tests.rs` verifies the actual S3 `ConditionalPutCommitHandler` against MinIO. With the S3 environment from the configuration section set in your shell, run:
+
+```sh
+cargo build -p frontend
+ERICA_MINIO_TEST_ROOT=s3://erica-lake/fencing-verification \
+ERICA_FRONTEND_BIN="$PWD/target/debug/frontend" \
+cargo test -p lance@0.1.0 --lib minio_fixed_slot_fencing -- --ignored --nocapture
+```
+
+The test creates an unregistered UUID prefix under the supplied root, never opens the service's `.erica-state`, and deletes/verifies only that run's objects. It requires permission to create, list and delete test objects. It checks:
+
+- INSERT and DELETE: old worker paused after its fixed-version guard; fence wins and rejects publication, or original write wins and its count is recovered.
+- A successful conditional publish followed by an injected I/O error, for both fence and original write. New offline CLI processes recover terminal state from a pending journal without resubmitting SQL.
+- The offline CLI itself publishing a fence, repeated recovery leaving the version unchanged, and a never-published fence remaining unresolved while the old worker can still succeed.
+
+Verified final run: `run-904fc01a-1204-49e4-9c8d-9b30324c142b`, eight scenarios passed; its object prefix was verified empty after cleanup. These are controlled handler-level lost replies and fresh-process recovery tests, **not** a network proxy outage, killed Ballista cluster, or power-loss certification. Pending test journal images model the crash boundary after intent persistence and before result persistence. No running scheduler/executor/frontend was stopped. That historical run covers DML, not the later index/catalog increments. PostgreSQL ownership was added subsequently.
+
+The separate live two-phase persistence check is:
+
+```sh
+uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
+  crates/frontend/tests/write_recovery.py before --table recovery_UNIQUE
+# Restart the frontend with the same catalog root and --state-dir.
+uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
+  crates/frontend/tests/write_recovery.py after --table recovery_UNIQUE
+```
+
+Use a unique lowercase table suffix. The live check preserves two committed operation IDs/counts across a frontend restart and removes only its table; ambiguous publication cases are covered separately by local tests and the isolated MinIO test above, not by killing the shared cluster. Updated live coordination, FTS, mutation and Flight SQL suites passed with this journal. INSERT SELECT job `34OhyYB` processed 8,500 rows on workers `2732144` and `2732200`.
+
+### Native full-text indexes and BM25 search
+
+FTS uses Lance's built-in inverted index and BM25 engine; there is no separate search service. The matching `lance-index` Rust crate supplies the native public types.
+
+```sh
+cargo run --locked -p client-cli -- --update \
+  'CREATE TABLE articles (id BIGINT, body VARCHAR)'
+cargo run --locked -p client-cli -- --update \
+  "INSERT INTO articles VALUES (1, 'rust database engine'), (2, 'cooking ramen')"
+cargo run --locked -p client-cli -- --update \
+  'CREATE INDEX articles_body_fts ON erica.public.articles USING INVERTED (body)'
+cargo run --locked -p client-cli -- \
+  "SELECT id, body, _score FROM fts_search('erica.public.articles', 'body', 'rust database') ORDER BY _score DESC, id LIMIT 20"
+cargo run --locked -p client-cli -- \
+  "SELECT * FROM fts_indexes('articles')"
+cargo run --locked -p client-cli -- --update \
+  "CALL optimize_fts_index('articles', 'articles_body_fts')"
+cargo run --locked -p client-cli -- --update \
+  "CALL drop_fts_index('articles', 'articles_body_fts')"
+```
+
+Deploy the matching frontend, scheduler and executor binaries together when changing search options/codecs; older executors do not understand the new fuzziness setting safely. The optional argument requires no client-library change.
+
+Index statements use standard Flight SQL statement/prepared update commands and return zero affected rows. `fts_search` and `fts_indexes` use the normal query path. Table arguments accept `table`, `schema.table`, or `database.schema.table`; names default to `erica.public`. The first three `fts_search` arguments (and the `fts_indexes` table argument) must be string literals. `fts_search` accepts an optional fourth integer fuzziness argument: `0` (default, exact terms), `1`, or `2` allowed single-character insertions, deletions or substitutions per token. Larger values, strings, fractions, and NULL are rejected. DataFusion may fold constant expressions before validation. Index names are scoped to the table. `fts_indexes` returns one row per logical Lance index name (all index kinds), not a new proprietary metadata RPC. It includes snapshot-local coverage:
+
+| Column | Meaning |
+| --- | --- |
+| `index_name`, `columns` | Index name and comma-separated column names |
+| `table_version` | Dataset version used to calculate these counts |
+| `indexed_rows`, `unindexed_rows` | Live rows in covered/uncovered fragments, excluding deleted rows |
+| `indexed_fragments`, `unindexed_fragments` | Current fragments covered/not covered by the index |
+
+```sql
+SELECT index_name, table_version, indexed_rows, unindexed_rows
+FROM fts_indexes('articles');
+```
+
+For example, an index built over 4 rows reports `4 / 0`. Append one row and a fresh query reports `4 / 1`; after manual optimization it reports `5 / 0`. Unindexed rows are still searchable. These are **fragment-coverage counts**, not matching-document/posting counts: null text rows also count as covered when their fragment is covered. Multiple index segments are combined without double counting, and removed fragments are ignored. No indexes returns an empty result. Missing coverage metadata fails explicitly rather than reporting invented counts.
+
+Coverage is read-only, computed by a Ballista executor from the pinned Lance snapshot and live fragment row counts; it does not build indexes or commit metadata migrations. It can involve storage reads and is not a cached monitoring service. Prepared SELECTs retain their snapshot: execute a fresh statement or reprepare to observe new commits. Coverage adds visibility only. The separate single-frontend write lanes described above coordinate manual maintenance with writes; there is still **no background scheduler** or automatic refresh.
+
+Index creation, maintenance, deletion, discovery, and searches are serialized through our logical/physical codecs and executed by Ballista workers. A search uses **one whole-table partition on one executor**, not one search per fragment. Lance owns corpus statistics and scores; SQL ORDER BY/filter/LIMIT remain above the native scan. No native top-k pushdown is applied, so SQL filters cannot accidentally discard valid results through premature limiting. This is correct but may read/score many matches. SELECT results pin the dataset version just like ordinary scans.
+
+Initial scope is one text column (`VARCHAR`/Lance UTF-8), default tokenization and keyword/BM25 matching, with optional typo tolerance:
+
+```sql
+-- Existing three-argument queries remain exact.
+SELECT * FROM fts_search('products', 'name', 'burger');
+-- Allow one edit: brger can match burger.
+SELECT * FROM fts_search('products', 'name', 'brger', 1);
+```
+
+Fuzziness is a query setting; existing inverted indexes do not need rebuilding. Reproduce live SQL checks against a matching running cluster with `python3 crates/frontend/tests/fuzzy_fts.py` (optional `FLIGHT_SQL_URI`; creates/drops only a unique test table). Local codec and behavior tests run with `cargo test -p lance@0.1.0 --test fts`. Increasing it can expand more terms, increase work and return less relevant matches; native Lance expansion limits still apply. **Pinned Lance 14's flat/unindexed fallback does not implement fuzzy matching.** For fuzziness `1` or `2`, we reject any snapshot whose native search plan includes that fallback rather than silently omit typo matches. Create an FTS index on the column and, after appends, run `CALL optimize_fts_index('products','products_name_fts')` using your actual index name, then issue a fresh query/reprepare. Exact (`0`) searches retain their indexed-plus-unindexed behavior. Deleted rows remain excluded. Indexes are built with token positions, but phrase/boolean query objects and custom analyzers are not yet exposed in SQL. A source column called `_score` is rejected for search to avoid ambiguity. Unique/partial/expression/multi-column indexes, IF NOT EXISTS, replacement, and additional index options are rejected. Missing tables, columns and indexes fail explicitly through the native/planner APIs.
+
+Appended rows remain searchable through Lance's indexed-plus-unindexed path; run `optimize_fts_index` periodically to incorporate new fragments. Deletions are respected. Index metadata is committed in Lance and persists across frontend restart. Writes are restricted to the next version of the planned snapshot; concurrent modifications fail rather than silently rebasing. New index operations carry a stable logical-plan identity and persist it in their native Lance transaction. The same serialized operation returns zero on replay after a verified commit, without rebuilding, dropping or optimizing again. An identified unresolved operation can use the offline recovery procedure above; never resubmit SQL just because a response was lost. Successful no-op optimization deliberately advances the version using a tagged empty Append. Legacy unidentified index records remain blocked. Failed builds may leave unreferenced artifacts; automatic repair/cleanup is not implemented. Rebuild/restart all three server binaries together when changing the custom codecs.
+
+Validation: `cargo test --workspace` checks actual indexed `MatchQueryExec` use, multi-fragment score equality against the direct Lance SDK, snapshot isolation, codec roundtrips, append/delete behavior, lifecycle and SQL validation. The live isolated test verifies completed Ballista jobs and executor diagnostics:
+
+```sh
+uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
+  crates/frontend/tests/fts.py --executor-log /path/to/executor-a.log \
+  --executor-log /path/to/executor-b.log
+```
+
+The latest live MinIO run completed twelve FTS worker operations, including coverage before/after append, optimization, and deletion (`4/0 → 4/1 → 5/0 → 4/0` indexed/unindexed live rows), with all jobs confirmed completed by the scheduler. Coverage queries also left the table version unchanged. Earlier frontend restart validation preserved `restart_fts` and returned row 42 with score `0.28768212`. Test tables were removed afterward; existing user databases/tables were not removed.
 
 ### Discovery and describe
 
@@ -279,7 +540,7 @@ This independent test creates unique source/target tables, uses standard Rust st
 - INSERT SELECT job `7bUinkI`: 8,500 source rows across workers `2428597` and `2428670`, nine source fragments, one coordinator commit under the same job ID.
 - Empty/no-match operations, DELETE all, partial-column INSERT, exact final contents/counts, and rejection of invalid casts/nulls/unsupported modifiers passed.
 
-Local Rust tests additionally cover physical mutation codec round trips, replay after subsequent commits, same-provider concurrent mutations conflicting without overwrite, and older snapshot visibility after deletes. These do not replace fault-injection tests for worker/scheduler loss or ambiguous object-store failures. Temporary test tables were removed; existing user tables were not mutated.
+Local Rust tests additionally cover physical mutation codec round trips, replay after subsequent commits and discarded results, same-provider concurrent mutations conflicting without overwrite, and older snapshot visibility after deletes. Local commit-handler fault injection covers ambiguous publication/readback as described above; it does not replace live worker/scheduler-loss and network-partition testing. Temporary test tables were removed; existing user tables were not mutated.
 
 ### Namespace validation
 

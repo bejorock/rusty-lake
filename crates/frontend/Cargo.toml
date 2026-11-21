@@ -8,15 +8,20 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+dotenvy = "0.15"
 arrow-flight.workspace = true
 prost.workspace = true
 tonic.workspace = true
 uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
 ballista.workspace = true
 clap.workspace = true
 datafusion.workspace = true
 lance.workspace = true
 tokio.workspace = true
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 futures.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true

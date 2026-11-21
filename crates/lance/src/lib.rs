@@ -1,14 +1,35 @@
 //! Shared Lance integration. All services must install the same codecs.
 mod catalog;
+mod catalog_write;
 mod codec;
+#[cfg(test)]
+mod commit_tests;
+mod fts;
 mod mutation;
+mod outcome;
 mod provider;
+mod recovery;
+#[cfg(feature = "recovery-test-hooks")]
+mod recovery_test_hooks;
 mod scan;
 mod storage;
 
 pub use catalog::{validate_schema, LanceCatalog, WriteOptions, DATABASE, DEFAULT_SCHEMA};
+pub use catalog_write::{
+    prepare_catalog_write, publish_catalog_change, validate_catalog_change, CatalogChange,
+};
 pub use codec::{logical_codec, physical_codec};
+pub use fts::{register_fts, FtsTable};
+pub use outcome::WriteFailure;
 pub use provider::LanceTable;
+pub use recovery::{
+    committed_rows, fence_write, prepare_write, resolve_write, WriteIntent, WriteKind,
+    WriteResolution,
+};
+#[cfg(test)]
+mod fencing_tests;
+#[cfg(test)]
+mod minio_fencing_tests;
 pub use scan::LanceScan;
 pub use storage::storage_options;
 
@@ -30,6 +51,8 @@ pub(crate) struct Snapshot {
     pub fragments: Vec<u64>,
     #[serde(default)]
     pub mutation_id: String,
+    #[serde(default)]
+    pub fixed_mutation_id: bool,
 }
 
 impl Snapshot {

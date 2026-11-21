@@ -32,7 +32,7 @@ pub struct WriteOptions {
     pub max_bytes_per_file: Option<usize>,
 }
 impl WriteOptions {
-    fn params(self) -> Result<WriteParams> {
+    pub(crate) fn params(self) -> Result<WriteParams> {
         let mut params = WriteParams::default();
         if let Some(rows) = self.max_rows_per_file {
             if rows == 0 {
@@ -62,6 +62,7 @@ impl WriteOptions {
 pub struct LanceCatalog {
     namespace: Arc<dyn LanceNamespace>,
     database: String,
+    root: String,
 }
 impl LanceCatalog {
     pub async fn open(root: &str) -> Result<Self> {
@@ -73,10 +74,17 @@ impl LanceCatalog {
         let catalog = Self {
             namespace: builder.connect().await.map_err(external)?,
             database: DATABASE.to_owned(),
+            root: root.to_owned(),
         };
         // ExistOk is idempotent and never overwrites an existing namespace.
         catalog.create_database(DATABASE, true).await?;
         Ok(catalog)
+    }
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+    pub fn database(&self) -> &str {
+        &self.database
     }
     pub async fn database_names(&self) -> Result<Vec<String>> {
         self.list_namespaces(vec![]).await
@@ -96,6 +104,7 @@ impl LanceCatalog {
         Ok(Arc::new(Self {
             namespace: self.namespace.clone(),
             database: database.to_owned(),
+            root: self.root.clone(),
         }))
     }
     pub async fn create_database(&self, database: &str, if_not_exists: bool) -> Result<()> {
@@ -105,6 +114,7 @@ impl LanceCatalog {
         let scoped = Self {
             namespace: self.namespace.clone(),
             database: database.to_owned(),
+            root: self.root.clone(),
         };
         scoped.create_schema(DEFAULT_SCHEMA, true).await
     }

@@ -14,7 +14,7 @@ use crate::{external, storage_options, validate_uri, LanceScan, Snapshot};
 
 /// A table pinned at registration time. Filters/limits stay in DataFusion, above
 /// the distributed scan, so no fragment-local limit can discard global results.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LanceTable {
     pub(crate) snapshot: Snapshot,
 }
@@ -33,6 +33,7 @@ impl LanceTable {
             schema: arrow_schema::Schema::from(ds.schema()),
             fragments: ds.fragments().iter().map(|f| f.id).collect(),
             mutation_id: uuid::Uuid::new_v4().to_string(),
+            fixed_mutation_id: false,
         };
         snapshot.validate()?;
         Ok(Self { snapshot })
@@ -67,7 +68,9 @@ impl TableProvider for LanceTable {
             return Err(crate::invalid("Only append INSERT is supported"));
         }
         let mut snapshot = self.snapshot.clone();
-        snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+        if !snapshot.fixed_mutation_id {
+            snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+        }
         Ok(Arc::new(crate::mutation::LanceMutation::new(
             snapshot,
             crate::mutation::MutationKind::Insert,
@@ -85,7 +88,9 @@ impl TableProvider for LanceTable {
             .reduce(|a, b| a.and(b))
             .unwrap_or_else(|| lit(true));
         let mut snapshot = self.snapshot.clone();
-        snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+        if !snapshot.fixed_mutation_id {
+            snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+        }
         Ok(Arc::new(crate::mutation::LanceMutation::new(
             snapshot,
             crate::mutation::MutationKind::Delete(predicate),

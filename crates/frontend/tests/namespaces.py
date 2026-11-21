@@ -40,7 +40,7 @@ with db.connect(args.flight, autocommit=True) as connection:
             raise AssertionError("Must reject: " + sql)
 
         try:
-            assert query("SELECT catalog_name FROM information_schema.schemata WHERE schema_name='public'") == [{"catalog_name": "erica"}]
+            assert query("SELECT catalog_name FROM information_schema.schemata WHERE schema_name='public' AND catalog_name='erica'") == [{"catalog_name": "erica"}]
             update(f"CREATE SCHEMA erica.{schema}")
             update(f"CREATE SCHEMA IF NOT EXISTS {schema}")
             reject(f"CREATE SCHEMA {schema}")

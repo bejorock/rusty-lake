@@ -17,6 +17,15 @@ async fn service() -> (tempfile::TempDir, SqlService) {
                 .unwrap(),
         ),
         max_upload_bytes: 1024,
+        execution_timeout: std::time::Duration::from_secs(5),
+        journal: std::sync::Arc::new(
+            super::journal::Journal::open(
+                &dir.path().join("journal"),
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap()
+            .into(),
+        ),
     };
     (dir, SqlService::new(app))
 }

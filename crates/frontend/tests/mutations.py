@@ -114,9 +114,12 @@ with db.connect(args.flight, autocommit=True) as connection:
             assert update(f"INSERT INTO {target} (label,id) SELECT label,id+100 FROM {source}") == 8500
             evidence(starts, "INSERT SELECT", 8500, multi_scan=True)
             assert query(f"SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS distinct_ids, SUM(id) AS total FROM {target}") == [{"n": 8501, "distinct_ids": 8501, "total": 36970751}]
-            # Failed unsupported/type/null operations must not change versions.
+            # Frontend planning rejections must not change versions. Runtime
+            # null/cast failures are covered locally: after submission they may
+            # intentionally leave a durable pending barrier, so do not inject
+            # those failures into this reusable live destination.
             version = query(f"SELECT version FROM erica.system.tables WHERE table_name='{target}'")[0]["version"]
-            for sql in [f"INSERT INTO {target} VALUES (NULL,'bad')", f"INSERT INTO {target} VALUES ('not-an-integer','bad')", f"INSERT INTO {target} VALUES (99,'x') RETURNING id", f"INSERT INTO {target} VALUES (99,'x') ON CONFLICT DO NOTHING", f"DELETE FROM {target} WHERE id=1 RETURNING id", f"DELETE FROM {target} WHERE missing=1", f"UPDATE {target} SET id=0", f"ALTER TABLE {target} ADD COLUMN extra INT"]:
+            for sql in [f"INSERT INTO {target} VALUES (99,'x') RETURNING id", f"INSERT INTO {target} VALUES (99,'x') ON CONFLICT DO NOTHING", f"DELETE FROM {target} WHERE id=1 RETURNING id", f"DELETE FROM {target} WHERE missing=1", f"UPDATE {target} SET id=0", f"ALTER TABLE {target} ADD COLUMN extra INT"]:
                 reject(sql)
             assert query(f"SELECT version FROM erica.system.tables WHERE table_name='{target}'")[0]["version"] == version
             starts = offsets()

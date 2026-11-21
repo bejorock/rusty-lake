@@ -18,7 +18,7 @@ use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
     dataframe::DataFrame,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use prost::Message;
 use tonic::{Request, Response, Status};
 
@@ -54,6 +54,8 @@ pub(crate) struct SqlService {
     app: App,
     tickets: Arc<Mutex<HashMap<String, Handle>>>,
     prepared: Arc<Mutex<HashMap<String, Handle>>>,
+    writes: crate::writes::WriteLanes,
+    namespace_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl SqlService {
@@ -62,6 +64,8 @@ impl SqlService {
             app,
             tickets: Default::default(),
             prepared: Default::default(),
+            writes: Default::default(),
+            namespace_gate: Default::default(),
         }
     }
 
@@ -82,41 +86,169 @@ impl SqlService {
             return Ok(());
         }
         let ctx = self.app.session().await.map_err(internal)?;
+        if crate::fts::is_index_statement(sql) {
+            return crate::fts::plan(&ctx, sql).await.map(|_| ());
+        }
         crate::management::mutation_plan(&ctx, sql)
             .await
             .map(|_| ())
     }
 
-    async fn execute_update(&self, sql: &str) -> Result<i64, Status> {
+    async fn execute_update(&self, sql: &str, request_id: Option<String>) -> Result<i64, Status> {
+        if let Some(id) = request_id.as_deref() {
+            if let Some(rows) = self.app.journal.request_result(id, sql).await? {
+                return Ok(rows);
+            }
+        }
+        // No session/catalog snapshot until the destination lane is held.
+        let key = crate::writes::target(sql)?;
+        let ddl = crate::management::ddl_plan(&self.app.catalog, sql)
+            .await
+            .is_ok();
+        let (shared, exclusive) = if key.is_some() && !ddl {
+            (Some(self.namespace_gate.clone().read_owned().await), None)
+        } else {
+            (None, Some(self.namespace_gate.clone().write_owned().await))
+        };
+        let guard = match key.as_ref() {
+            Some(key) => {
+                let guard = self.writes.acquire(key.clone()).await?;
+                self.app.journal.admit(key).await?;
+                Some(guard)
+            }
+            None => {
+                self.app.journal.admit_namespace_change().await?;
+                None
+            }
+        };
+        let service = self.clone();
+        let sql = sql.to_owned();
+        // Once submitted, disconnecting the caller must not release its lane
+        // while Ballista is still working. Dropping a JoinHandle detaches it.
+        tokio::spawn(async move {
+            let (_guard, _shared, _exclusive) = (guard, shared, exclusive);
+            if let Some(id) = request_id.as_deref() {
+                if let Some(rows) = service.app.journal.request_result(id, &sql).await? {
+                    return Ok(rows);
+                }
+            }
+            service.execute_update_inner(&sql, request_id).await
+        })
+        .await
+        .map_err(write_status)?
+    }
+
+    async fn execute_update_inner(
+        &self,
+        sql: &str,
+        request_id: Option<String>,
+    ) -> Result<i64, Status> {
         if crate::management::ddl_plan(&self.app.catalog, sql)
             .await
             .is_ok()
         {
-            return crate::management::update(&self.app.catalog, sql).await;
+            self.app.journal.admit_namespace_change().await?;
+            let (change, reader) =
+                crate::management::catalog_change(&self.app.catalog, sql).await?;
+            let intent = lance::prepare_catalog_write(self.app.catalog.root())
+                .await
+                .map_err(internal)?;
+            lance::validate_catalog_change(&intent, &change)
+                .await
+                .map_err(internal)?;
+            let key = crate::writes::target(sql)?
+                .unwrap_or_else(|| ["erica".into(), "system".into(), "namespace_ddl".into()]);
+            let op = self
+                .app
+                .journal
+                .begin_request(key, sql, intent.clone(), request_id)
+                .await?;
+            let rows = lance::publish_catalog_change(
+                &intent,
+                &change,
+                reader,
+                lance::WriteOptions::default(),
+            )
+            .await
+            .map_err(|e| operation_error(&op.id, e))?;
+            let rows = i64::try_from(rows).map_err(|e| operation_error(&op.id, e))?;
+            self.app
+                .journal
+                .committed(&op.id, rows)
+                .await
+                .map_err(|e| operation_error(&op.id, e))?;
+            return Ok(rows);
         }
         let ctx = self.app.session().await.map_err(internal)?;
-        let plan = crate::management::mutation_plan(&ctx, sql).await?;
-        let batches = ctx
-            .execute_logical_plan(plan)
-            .await
-            .map_err(internal)?
-            .collect()
-            .await
-            .map_err(internal)?;
-        let mut rows = 0u64;
-        for batch in batches {
-            let counts = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::UInt64Array>()
-                .ok_or_else(|| Status::internal("Unexpected mutation result"))?;
-            for count in counts.values() {
-                rows = rows
-                    .checked_add(*count)
-                    .ok_or_else(|| Status::out_of_range("Mutation count overflow"))?;
+        let plan = if crate::fts::is_index_statement(sql) {
+            crate::fts::plan(&ctx, sql).await?
+        } else {
+            crate::management::mutation_plan(&ctx, sql).await?
+        };
+        let (plan, intent) = lance::prepare_write(plan).await.map_err(internal)?;
+        let intent = intent.ok_or_else(|| Status::internal("Cannot track write target"))?;
+        let key =
+            crate::writes::target(sql)?.ok_or_else(|| Status::internal("Missing destination"))?;
+        let operation = self
+            .app
+            .journal
+            .begin_request(key, sql, intent, request_id)
+            .await?;
+        // The durable pending record exists before any remote execution.
+        let result = tokio::time::timeout(self.app.execution_timeout, async {
+            let batches = ctx
+                .execute_logical_plan(plan)
+                .await
+                .map_err(write_status)?
+                .collect()
+                .await
+                .map_err(write_status)?;
+            mutation_rows(batches)
+        }).await.unwrap_or_else(|_| Err(Status::deadline_exceeded("Scheduler/execution deadline exceeded; reconcile or fence the recorded write, never blindly resubmit")));
+        match result {
+            Ok(rows) => {
+                self.app
+                    .journal
+                    .committed(&operation.id, rows)
+                    .await
+                    .map_err(|e| operation_error(&operation.id, e))?;
+                Ok(rows)
+            }
+            Err(error) => {
+                // A matching durable transaction can resolve a lost reply.
+                // A conflict/absence cannot prove all old attempts stopped.
+                self.app
+                    .journal
+                    .reconcile(Some(&operation.key))
+                    .await
+                    .map_err(|e| operation_error(&operation.id, e))?;
+                if let Some(resolved) = self
+                    .app
+                    .journal
+                    .operations()
+                    .await?
+                    .into_iter()
+                    .find(|op| op.id == operation.id && op.state == "committed")
+                {
+                    return Ok(resolved.rows.expect("committed result"));
+                }
+                // Scheduler job graphs are volatile. Recover the WRITE outcome
+                // through its immutable Lance slot, not by resubmitting the job.
+                if let Ok(resolved) = self.app.journal.recover(&operation.id).await {
+                    if resolved.state == "committed" {
+                        return Ok(resolved.rows.expect("committed"));
+                    }
+                    if resolved.state == "fenced" {
+                        let mut status = Status::aborted(format!("Operation {} was fenced without publication after execution failure; the old task cannot commit", operation.id));
+                        status
+                            .metadata_mut()
+                            .insert("erica-operation-id", operation.id.parse().expect("UUID"));
+                        return Err(status);
+                    }
+                }
+                Err(operation_error(&operation.id, error))
             }
         }
-        i64::try_from(rows).map_err(|_| Status::out_of_range("Mutation count overflow"))
     }
 
     fn insert(map: &Mutex<HashMap<String, Handle>>, plan: ResultPlan) -> Result<String, Status> {
@@ -179,18 +311,28 @@ impl SqlService {
             .ok_or_else(|| Status::not_found("Prepared handle missing or expired"))
     }
 
-    async fn output(plan: ResultPlan) -> Result<Output, Status> {
+    async fn output(&self, plan: ResultPlan) -> Result<Output, Status> {
         let schema = plan.schema();
         let batches: std::pin::Pin<
             Box<dyn futures::Stream<Item = Result<RecordBatch, FlightError>> + Send>,
         > = match plan {
-            ResultPlan::Query(df) => Box::pin(
-                (*df)
-                    .execute_stream()
-                    .await
-                    .map_err(internal)?
-                    .map_err(|e| FlightError::ExternalError(Box::new(e))),
-            ),
+            ResultPlan::Query(df) => {
+                let timeout = self.app.execution_timeout;
+                let source = tokio::time::timeout(timeout, (*df).execute_stream()).await
+                    .map_err(|_| Status::deadline_exceeded("Scheduler unavailable; query not resumed. Submit a new read after scheduler recovery"))?
+                    .map_err(internal)?;
+                Box::pin(futures::stream::try_unfold(
+                    source,
+                    move |mut source| async move {
+                        match tokio::time::timeout(timeout, source.next()).await {
+                        Ok(Some(Ok(batch))) => Ok(Some((batch, source))),
+                        Ok(Some(Err(e))) => Err(FlightError::ExternalError(Box::new(e))),
+                        Ok(None) => Ok(None),
+                        Err(_) => Err(FlightError::from(Status::deadline_exceeded("Scheduler/result stream unavailable; partial reads are not automatically replayed"))),
+                    }
+                    },
+                ))
+            }
             ResultPlan::Metadata(batch) => Box::pin(futures::stream::once(async { Ok(batch) })),
             ResultPlan::Update(_) => {
                 return Err(Status::invalid_argument("Update has no result stream"))
@@ -272,8 +414,76 @@ impl SqlService {
     }
 }
 
+fn client_request_id(metadata: &tonic::metadata::MetadataMap) -> Result<Option<String>, Status> {
+    metadata
+        .get("erica-request-id")
+        .map(|v| {
+            let value = v
+                .to_str()
+                .map_err(|_| Status::invalid_argument("Invalid erica-request-id"))?;
+            uuid::Uuid::parse_str(value)
+                .map(|id| id.to_string())
+                .map_err(|_| Status::invalid_argument("erica-request-id must be a UUID"))
+        })
+        .transpose()
+}
+
+fn operation_error(id: &str, error: impl std::fmt::Display) -> Status {
+    let mut status = Status::unknown(format!(
+        "Operation {id} remains unresolved; do not resubmit SQL: {error}"
+    ));
+    status.metadata_mut().insert(
+        "erica-write-outcome",
+        "unknown".parse().expect("static metadata"),
+    );
+    status
+        .metadata_mut()
+        .insert("erica-operation-id", id.parse().expect("UUID metadata"));
+    status
+}
+
+fn mutation_rows(batches: Vec<RecordBatch>) -> Result<i64, Status> {
+    let mut rows = 0u64;
+    for batch in batches {
+        let counts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+            .ok_or_else(|| write_status("Unexpected mutation result after execution"))?;
+        for count in counts.values() {
+            rows = rows
+                .checked_add(*count)
+                .ok_or_else(|| write_status("Mutation count overflow after execution"))?;
+        }
+    }
+    i64::try_from(rows).map_err(|_| write_status("Mutation count overflow after execution"))
+}
+
 fn internal(error: impl std::fmt::Display) -> Status {
     Status::internal(error.to_string())
+}
+
+// Execution errors cross Ballista as text. Never interpret an unrecognized
+// transport/runtime failure as proof that a remote write did not happen.
+fn write_status(error: impl std::fmt::Display) -> Status {
+    let message = error.to_string();
+    let (mut status, outcome) = match lance::WriteFailure::from_remote_error(&message) {
+        lance::WriteFailure::Conflict => (
+            Status::aborted(format!("Write conflict; replan required: {message}")),
+            "conflict",
+        ),
+        lance::WriteFailure::OutcomeUnknown => (
+            Status::unknown(format!(
+                "Write outcome unknown; do not blindly resubmit the SQL statement: {message}"
+            )),
+            "unknown",
+        ),
+    };
+    status.metadata_mut().insert(
+        "erica-write-outcome",
+        outcome.parse().expect("static metadata value"),
+    );
+    status
 }
 
 #[tonic::async_trait]
@@ -299,7 +509,8 @@ impl FlightSqlService for SqlService {
                 ));
             }
         }
-        self.execute_update(&command.query).await
+        self.execute_update(&command.query, client_request_id(request.metadata())?)
+            .await
     }
 
     async fn do_put_statement_ingest(
@@ -327,30 +538,105 @@ impl FlightSqlService for SqlService {
                 "Only create ingestion (if_exists=FAIL, if_not_exist=CREATE) is supported",
             ));
         }
+        let request_id = client_request_id(request.metadata())?;
+        let command_identity = format!(
+            "{:?}",
+            (
+                &command.table,
+                command.catalog.as_deref().unwrap_or(lance::DATABASE),
+                command.schema.as_deref().unwrap_or(lance::DEFAULT_SCHEMA),
+                command
+                    .options
+                    .iter()
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            )
+        );
         let options = crate::management::write_options(&command.options)?;
-        let scoped = self
-            .app
-            .catalog
-            .for_database(command.catalog.as_deref().unwrap_or(lance::DATABASE))
-            .await
-            .map_err(internal)?;
-        if scoped
-            .table_names_in(command.schema.as_deref().unwrap_or(lance::DEFAULT_SCHEMA))
-            .await
-            .map_err(internal)?
-            .contains(&command.table)
-        {
-            return Err(Status::already_exists("Table already exists"));
-        }
-        crate::management::ingest_in(
-            &scoped,
-            command.schema.as_deref().unwrap_or(lance::DEFAULT_SCHEMA),
+        let shared = self.namespace_gate.clone().write_owned().await;
+        let key = crate::writes::key(
             &command.table,
-            options,
-            self.app.max_upload_bytes,
-            request.into_inner(),
-        )
+            command.catalog.as_deref(),
+            command.schema.as_deref(),
+        )?;
+        let guard = self.writes.acquire(key.clone()).await?;
+        self.app.journal.admit(&key).await?;
+        let app = self.app.clone();
+        tokio::spawn(async move {
+            let (_guard, _shared) = (guard, shared);
+            let mut reader =
+                crate::management::decode_ingest(app.max_upload_bytes, request.into_inner())
+                    .await?;
+            use sha2::{Digest, Sha256};
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = reader.get_ref().try_clone().map_err(internal)?;
+            file.seek(SeekFrom::Start(0)).map_err(internal)?;
+            let mut digest = Sha256::new();
+            let mut buffer = [0u8; 65536];
+            loop {
+                let n = file.read(&mut buffer).map_err(internal)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buffer[..n]);
+            }
+            file.seek(SeekFrom::Start(0)).map_err(internal)?;
+            // Include typed command/options and complete validated IPC bytes.
+            let identity = format!(
+                "Arrow ingest {command_identity} sha256:{:x}",
+                digest.finalize()
+            );
+            if let Some(id) = request_id.as_deref() {
+                if let Some(rows) = app.journal.request_result(id, &identity).await? {
+                    return Ok(rows);
+                }
+            }
+            // StreamReader buffered its first schema message; reset after cloning
+            // the file descriptor (which shares a cursor on Unix).
+            reader = datafusion::arrow::ipc::reader::StreamReader::try_new(file, None)
+                .map_err(internal)?;
+            let scoped = app
+                .catalog
+                .for_database(command.catalog.as_deref().unwrap_or(lance::DATABASE))
+                .await
+                .map_err(internal)?;
+            if scoped
+                .table_names_in(command.schema.as_deref().unwrap_or(lance::DEFAULT_SCHEMA))
+                .await
+                .map_err(internal)?
+                .contains(&command.table)
+            {
+                return Err(Status::already_exists("Table already exists"));
+            }
+            // Complete/validate upload before admitting effects; an interrupted
+            // upload creates no pending write and cannot publish a partial table.
+            app.journal.admit_namespace_change().await?;
+            let change = lance::CatalogChange::CreateTable {
+                path: key.to_vec(),
+                if_not_exists: false,
+            };
+            let intent = lance::prepare_catalog_write(app.catalog.root())
+                .await
+                .map_err(internal)?;
+            lance::validate_catalog_change(&intent, &change)
+                .await
+                .map_err(internal)?;
+            let op = app
+                .journal
+                .begin_request(key, &identity, intent.clone(), request_id)
+                .await?;
+            let rows =
+                lance::publish_catalog_change(&intent, &change, Some(Box::new(reader)), options)
+                    .await
+                    .map_err(|e| operation_error(&op.id, e))?;
+            let rows = i64::try_from(rows).map_err(|e| operation_error(&op.id, e))?;
+            app.journal
+                .committed(&op.id, rows)
+                .await
+                .map_err(|e| operation_error(&op.id, e))?;
+            Ok(rows)
+        })
         .await
+        .map_err(internal)?
     }
 
     async fn do_put_prepared_statement_update(
@@ -358,6 +644,7 @@ impl FlightSqlService for SqlService {
         command: CommandPreparedStatementUpdate,
         request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        let request_id = client_request_id(request.metadata())?;
         // Standard clients may send an empty parameter schema even when a
         // statement has no parameters. Decode it using the library instead of
         // treating every IPC header as a parameter binding.
@@ -383,7 +670,7 @@ impl FlightSqlService for SqlService {
                 "Prepared statement is not an update statement",
             ));
         };
-        self.execute_update(&sql).await
+        self.execute_update(&sql, request_id).await
     }
 
     async fn get_flight_info_statement(
@@ -415,7 +702,7 @@ impl FlightSqlService for SqlService {
                 .map(|h| h.plan)
                 .ok_or_else(|| Status::not_found("Query ticket missing, consumed or expired"))?
         };
-        Self::output(plan).await
+        self.output(plan).await
     }
 
     async fn do_action_create_prepared_statement(
@@ -501,7 +788,7 @@ impl FlightSqlService for SqlService {
         query: CommandGetCatalogs,
         _request: Request<Ticket>,
     ) -> Result<Output, Status> {
-        Self::output(self.catalogs(query).await?).await
+        self.output(self.catalogs(query).await?).await
     }
     async fn get_flight_info_schemas(
         &self,
@@ -515,7 +802,7 @@ impl FlightSqlService for SqlService {
         query: CommandGetDbSchemas,
         _request: Request<Ticket>,
     ) -> Result<Output, Status> {
-        Self::output(self.schemas(query).await?).await
+        self.output(self.schemas(query).await?).await
     }
     async fn get_flight_info_tables(
         &self,
@@ -529,7 +816,7 @@ impl FlightSqlService for SqlService {
         query: CommandGetTables,
         _request: Request<Ticket>,
     ) -> Result<Output, Status> {
-        Self::output(self.tables(query).await?).await
+        self.output(self.tables(query).await?).await
     }
     async fn get_flight_info_table_types(
         &self,
@@ -543,7 +830,7 @@ impl FlightSqlService for SqlService {
         query: CommandGetTableTypes,
         _request: Request<Ticket>,
     ) -> Result<Output, Status> {
-        Self::output(self.table_types(query).await?).await
+        self.output(self.table_types(query).await?).await
     }
     async fn get_flight_info_sql_info(
         &self,
@@ -557,6 +844,44 @@ impl FlightSqlService for SqlService {
         query: CommandGetSqlInfo,
         _request: Request<Ticket>,
     ) -> Result<Output, Status> {
-        Self::output(self.sql_info(query).await?).await
+        self.output(self.sql_info(query).await?).await
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn write_errors_do_not_claim_transport_failure_means_no_commit() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let unresolved = operation_error(&id, "Remote: [ERICA_WRITE_CONFLICT] version advanced");
+        assert_eq!(unresolved.code(), tonic::Code::Unknown);
+        assert_eq!(
+            unresolved.metadata().get("erica-operation-id").unwrap(),
+            id.as_str()
+        );
+        assert_eq!(
+            unresolved.metadata().get("erica-write-outcome").unwrap(),
+            "unknown"
+        );
+        let conflict = write_status("Remote: [ERICA_WRITE_CONFLICT] version advanced");
+        assert_eq!(conflict.code(), tonic::Code::Aborted);
+        assert_eq!(
+            conflict.metadata().get("erica-write-outcome").unwrap(),
+            "conflict"
+        );
+        for message in [
+            "connection reset",
+            "Remote: [ERICA_WRITE_OUTCOME_UNKNOWN] readback failed",
+        ] {
+            let unknown = write_status(message);
+            assert_eq!(unknown.code(), tonic::Code::Unknown);
+            assert_eq!(
+                unknown.metadata().get("erica-write-outcome").unwrap(),
+                "unknown"
+            );
+            assert!(unknown.message().contains("do not blindly resubmit"));
+        }
     }
 }

@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Explicit opt-in for isolated fault verification; absent from normal builds.
+recovery-test-hooks = []
+
 [dependencies]
 async-trait.workspace = true
 async-stream.workspace = true
@@ -15,6 +19,7 @@ datafusion.workspace = true
 datafusion-proto.workspace = true
 lance-sdk.workspace = true
 lance-table.workspace = true
+lance-index.workspace = true
 object_store.workspace = true
 uuid.workspace = true
 lance-namespace.workspace = true

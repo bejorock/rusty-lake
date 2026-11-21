@@ -38,12 +38,39 @@ use lance_table::{
 use std::{fmt, sync::Arc};
 
 #[derive(Debug)]
-struct FixedVersionCommit {
-    expected: u64,
-    inner: Arc<dyn CommitHandler>,
+pub(crate) struct FixedVersionCommit {
+    pub(crate) expected: u64,
+    pub(crate) inner: Arc<dyn CommitHandler>,
 }
 #[async_trait]
 impl CommitHandler for FixedVersionCommit {
+    fn is_version_not_found_definitive(&self) -> bool {
+        self.inner.is_version_not_found_definitive()
+    }
+
+    fn propagate_commit_error_after_success(&self) -> bool {
+        self.inner.propagate_commit_error_after_success()
+    }
+
+    async fn resolve_latest_location(
+        &self,
+        base: &object_store::path::Path,
+        store: &ObjectStore,
+    ) -> lance_sdk::Result<ManifestLocation> {
+        self.inner.resolve_latest_location(base, store).await
+    }
+
+    async fn resolve_version_location(
+        &self,
+        base: &object_store::path::Path,
+        version: u64,
+        store: &dyn object_store::ObjectStore,
+    ) -> lance_sdk::Result<ManifestLocation> {
+        self.inner
+            .resolve_version_location(base, version, store)
+            .await
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -161,6 +188,8 @@ impl ExecutionPlan for LanceMutation {
         let output_schema = schema.clone();
         let stream = async_stream::try_stream! {
             let inner: Arc<dyn CommitHandler> = if snapshot.uri.starts_with("s3://") { Arc::new(ConditionalPutCommitHandler) } else { Arc::new(RenameCommitHandler) };
+            #[cfg(feature = "recovery-test-hooks")]
+            let inner = crate::recovery_test_hooks::wrap(inner, &snapshot.uri);
             let handler = Arc::new(FixedVersionCommit { expected: snapshot.version + 1, inner });
             let latest = DatasetBuilder::from_uri(&snapshot.uri).with_storage_options(storage_options()).load().await.map_err(external)?;
             let mut replay = None;
@@ -168,7 +197,7 @@ impl ExecutionPlan for LanceMutation {
                 let transaction = latest.read_transaction_by_version(snapshot.version + 1).await.map_err(external)?;
                 if let Some(tx) = transaction.filter(|tx| tx.transaction_properties.as_ref().and_then(|p| p.get("erica.mutation_id")) == Some(&snapshot.mutation_id)) {
                     replay = Some(tx.transaction_properties.as_ref().and_then(|p| p.get("erica.rows")).ok_or_else(|| invalid("Missing mutation row count"))?.parse::<u64>().map_err(external)?);
-                } else { Err(invalid("Concurrent table change: replan the mutation"))?; }
+                } else { Err(crate::outcome::conflict("Concurrent table change: replan the mutation"))?; }
             }
             let rows = if let Some(rows) = replay { rows } else {
                 let dataset = Arc::new(DatasetBuilder::from_uri(&snapshot.uri).with_storage_options(storage_options()).with_version(snapshot.version).with_commit_handler(handler.clone()).load().await.map_err(external)?);
@@ -209,7 +238,7 @@ impl ExecutionPlan for LanceMutation {
                 ].into()));
                 // Even a no-op commit records its identity so replay cannot
                 // apply a predicate to a different snapshot later.
-                CommitBuilder::new(dataset).with_commit_handler(handler).with_max_retries(0).execute(transaction).await.map_err(external)?;
+                CommitBuilder::new(dataset).with_commit_handler(handler).with_max_retries(0).execute(transaction).await.map_err(crate::outcome::write_error)?;
                 rows
             };
             eprintln!("LANCE_MUTATION {}", serde_json::json!({"pid":std::process::id(),"task":context.task_id(),"uri":snapshot.uri,"read_version":snapshot.version,"mutation_id":snapshot.mutation_id,"rows":rows,"replayed":replay.is_some()}));

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{external, invalid, LanceScan, LanceTable, Snapshot};
 
+const FTS_MAGIC: &[u8] = b"erica-lance-fts-v1\0";
 const MAGIC: &[u8] = b"erica-lance-v1\0";
 const MUTATION_MAGIC: &[u8] = b"erica-lance-mutation-v1\0";
 
@@ -60,6 +61,14 @@ impl LogicalExtensionCodec for LogicalCodec {
         schema: arrow_schema::SchemaRef,
         ctx: &TaskContext,
     ) -> Result<Arc<dyn TableProvider>> {
+        if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
+            let table: crate::fts::FtsTable = serde_json::from_slice(payload).map_err(external)?;
+            table.validate()?;
+            if table.schema() != schema {
+                return Err(invalid("FTS provider schema mismatch"));
+            }
+            return Ok(Arc::new(table));
+        }
         if !buf.starts_with(MAGIC) {
             return self
                 .fallback
@@ -78,7 +87,10 @@ impl LogicalExtensionCodec for LogicalCodec {
         node: Arc<dyn TableProvider>,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        if let Some(table) = node.downcast_ref::<LanceTable>() {
+        if let Some(table) = node.downcast_ref::<crate::fts::FtsTable>() {
+            buf.extend_from_slice(FTS_MAGIC);
+            serde_json::to_writer(buf, table).map_err(external)
+        } else if let Some(table) = node.downcast_ref::<LanceTable>() {
             encode(&table.snapshot, buf)
         } else {
             self.fallback
@@ -125,6 +137,14 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         inputs: &[Arc<dyn ExecutionPlan>],
         ctx: &TaskContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
+            if !inputs.is_empty() {
+                return Err(invalid("FTS scan cannot have inputs"));
+            }
+            let (table, projection): (crate::fts::FtsTable, Option<Vec<usize>>) =
+                serde_json::from_slice(payload).map_err(external)?;
+            return Ok(Arc::new(crate::fts::FtsExec::new(table, projection)?));
+        }
         if let Some(payload) = buf.strip_prefix(MUTATION_MAGIC) {
             use crate::mutation::{LanceMutation, MutationKind};
             use datafusion_proto::bytes::Serializeable;
@@ -157,7 +177,10 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         )?))
     }
     fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
-        if let Some(mutation) = node.downcast_ref::<crate::mutation::LanceMutation>() {
+        if let Some(fts) = node.downcast_ref::<crate::fts::FtsExec>() {
+            buf.extend_from_slice(FTS_MAGIC);
+            serde_json::to_writer(buf, &(&fts.table, &fts.projection)).map_err(external)
+        } else if let Some(mutation) = node.downcast_ref::<crate::mutation::LanceMutation>() {
             use datafusion_proto::bytes::Serializeable;
             let predicate = match &mutation.kind {
                 crate::mutation::MutationKind::Insert => None,

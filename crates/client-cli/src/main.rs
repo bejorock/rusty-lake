@@ -21,6 +21,9 @@ async fn main() -> anyhow::Result<()> {
         .connect()
         .await?;
     let mut client = FlightSqlServiceClient::new(channel);
+    if let Ok(id) = std::env::var("ERICA_REQUEST_ID") {
+        client.set_header("erica-request-id", id);
+    }
     if ingest {
         use arrow_flight::sql::{
             CommandStatementIngest, TableDefinitionOptions, TableExistsOption, TableNotExistOption,

@@ -218,118 +218,108 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
     Ok(DdlPlan::Logical(Box::new(plan)))
 }
 
-pub async fn update(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<i64, Status> {
-    let plan = match ddl_plan(catalog, sql).await? {
+/// Translate validated SQL DDL to one official V2 manifest transaction.
+pub async fn catalog_change(
+    catalog: &Arc<LanceCatalog>,
+    sql: &str,
+) -> Result<
+    (
+        lance::CatalogChange,
+        Option<Box<dyn datafusion::arrow::record_batch::RecordBatchReader + Send>>,
+    ),
+    Status,
+> {
+    use lance::CatalogChange as C;
+    let (change, reader) = match ddl_plan(catalog, sql).await? {
         DdlPlan::Database {
             name,
             create,
             if_exists,
-        } => {
+        } => (
             if create {
-                catalog
-                    .create_database(&name, if_exists)
-                    .await
-                    .map_err(internal)?;
+                C::CreateNamespace {
+                    path: vec![name],
+                    if_not_exists: if_exists,
+                    database: true,
+                }
             } else {
-                catalog
-                    .drop_database(&name, if_exists)
-                    .await
-                    .map_err(internal)?;
+                C::DropNamespace {
+                    path: vec![name],
+                    if_exists,
+                    database: true,
+                }
+            },
+            None,
+        ),
+        DdlPlan::Logical(plan) => match *plan {
+            LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(c)) => {
+                let (db, schema) = schema_target(&c.schema_name)?;
+                (
+                    C::CreateNamespace {
+                        path: vec![db, schema],
+                        if_not_exists: c.if_not_exists,
+                        database: false,
+                    },
+                    None,
+                )
             }
-            return Ok(0);
-        }
-        DdlPlan::Logical(plan) => *plan,
+            LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(c)) => {
+                let (db, schema) = schema_target(&c.name.to_string())?;
+                (
+                    C::DropNamespace {
+                        path: vec![db, schema],
+                        if_exists: c.if_exists,
+                        database: false,
+                    },
+                    None,
+                )
+            }
+            LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(c)) => {
+                let path = vec![
+                    c.name.catalog().unwrap_or(lance::DATABASE).into(),
+                    c.name.schema().unwrap_or(lance::DEFAULT_SCHEMA).into(),
+                    c.name.table().into(),
+                ];
+                let schema = Arc::new(c.input.schema().as_arrow().clone());
+                let reader: Box<dyn datafusion::arrow::record_batch::RecordBatchReader + Send> =
+                    Box::new(RecordBatchIterator::new(std::iter::empty(), schema));
+                (
+                    C::CreateTable {
+                        path,
+                        if_not_exists: c.if_not_exists,
+                    },
+                    Some(reader),
+                )
+            }
+            LogicalPlan::Ddl(DdlStatement::DropTable(c)) => (
+                C::DropTable {
+                    path: vec![
+                        c.name.catalog().unwrap_or(lance::DATABASE).into(),
+                        c.name.schema().unwrap_or(lance::DEFAULT_SCHEMA).into(),
+                        c.name.table().into(),
+                    ],
+                    if_exists: c.if_exists,
+                },
+                None,
+            ),
+            _ => return Err(unsupported()),
+        },
     };
-    match plan {
-        LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(create)) => {
-            let (database, schema) = schema_target(&create.schema_name)?;
-            catalog
-                .for_database(&database)
-                .await
-                .map_err(invalid)?
-                .create_schema(&schema, create.if_not_exists)
-                .await
-                .map_err(internal)?;
-        }
-        LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(drop)) => {
-            let (database, schema) = schema_target(&drop.name.to_string())?;
-            catalog
-                .for_database(&database)
-                .await
-                .map_err(invalid)?
-                .drop_schema(&schema, drop.if_exists)
-                .await
-                .map_err(internal)?;
-        }
-        LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(create)) => {
-            target(
-                create.name.table(),
-                create.name.catalog(),
-                create.name.schema(),
-            )?;
-            if !create.constraints.is_empty()
-                || !create.column_defaults.is_empty()
-                || create.temporary
-                || create.or_replace
-            {
-                return Err(unsupported());
-            }
-            let catalog = catalog
-                .for_database(create.name.catalog().unwrap_or(lance::DATABASE))
-                .await
-                .map_err(invalid)?;
-            if catalog
-                .table_names_in(create.name.schema().unwrap_or(lance::DEFAULT_SCHEMA))
-                .await
-                .map_err(internal)?
-                .iter()
-                .any(|n| n == create.name.table())
-            {
-                if create.if_not_exists {
-                    return Ok(0);
-                }
-                return Err(Status::already_exists("Table already exists"));
-            }
-            let schema = Arc::new(create.input.schema().as_arrow().clone());
-            let reader = RecordBatchIterator::new(std::iter::empty(), schema);
-            catalog
-                .create_in(
-                    create.name.schema().unwrap_or(lance::DEFAULT_SCHEMA),
-                    create.name.table(),
-                    reader,
-                    WriteOptions::default(),
-                )
-                .await
-                .map_err(internal)?;
-        }
-        LogicalPlan::Ddl(DdlStatement::DropTable(drop)) => {
-            target(drop.name.table(), drop.name.catalog(), drop.name.schema())?;
-            let catalog = catalog
-                .for_database(drop.name.catalog().unwrap_or(lance::DATABASE))
-                .await
-                .map_err(invalid)?;
-            if !catalog
-                .table_names_in(drop.name.schema().unwrap_or(lance::DEFAULT_SCHEMA))
-                .await
-                .map_err(internal)?
-                .iter()
-                .any(|n| n == drop.name.table())
-            {
-                if drop.if_exists {
-                    return Ok(0);
-                }
-                return Err(Status::not_found("Table does not exist"));
-            }
-            catalog
-                .drop_table_in(
-                    drop.name.schema().unwrap_or(lance::DEFAULT_SCHEMA),
-                    drop.name.table(),
-                )
-                .await
-                .map_err(internal)?;
-        }
-        _ => return Err(unsupported()),
-    }
+    Ok((change, reader))
+}
+
+#[cfg(test)]
+pub async fn update(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<i64, Status> {
+    let (change, reader) = catalog_change(catalog, sql).await?;
+    let intent = lance::prepare_catalog_write(catalog.root())
+        .await
+        .map_err(internal)?;
+    lance::validate_catalog_change(&intent, &change)
+        .await
+        .map_err(invalid)?;
+    lance::publish_catalog_change(&intent, &change, reader, WriteOptions::default())
+        .await
+        .map_err(internal)?;
     Ok(0)
 }
 
@@ -358,6 +348,7 @@ where
     .await
 }
 
+#[cfg(test)]
 pub async fn ingest_in<S>(
     catalog: &Arc<LanceCatalog>,
     schema: &str,
@@ -366,6 +357,27 @@ pub async fn ingest_in<S>(
     limit: u64,
     stream: S,
 ) -> Result<i64, Status>
+where
+    S: Stream<Item = Result<FlightData, Status>> + Send + 'static,
+{
+    let reader = decode_ingest(limit, stream).await?;
+    let change = lance::CatalogChange::CreateTable {
+        path: vec![catalog.database().into(), schema.into(), table.into()],
+        if_not_exists: false,
+    };
+    let intent = lance::prepare_catalog_write(catalog.root())
+        .await
+        .map_err(internal)?;
+    lance::validate_catalog_change(&intent, &change)
+        .await
+        .map_err(invalid)?;
+    let rows = lance::publish_catalog_change(&intent, &change, Some(Box::new(reader)), options)
+        .await
+        .map_err(internal)?;
+    i64::try_from(rows).map_err(internal)
+}
+
+pub async fn decode_ingest<S>(limit: u64, stream: S) -> Result<StreamReader<std::fs::File>, Status>
 where
     S: Stream<Item = Result<FlightData, Status>> + Send + 'static,
 {
@@ -430,12 +442,7 @@ where
     })
     .await
     .map_err(internal)??;
-    let reader = StreamReader::try_new(file, None).map_err(invalid)?;
-    catalog
-        .create_in(schema, table, reader, options)
-        .await
-        .map_err(internal)?;
-    Ok(rows)
+    StreamReader::try_new(file, None).map_err(invalid)
 }
 /// Plan DML without executing it. Preserve DataFusion's INSERT casts, column
 /// mapping and DELETE predicate extraction; provider hooks create worker plans.

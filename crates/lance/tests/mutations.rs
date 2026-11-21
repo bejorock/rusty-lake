@@ -153,6 +153,39 @@ async fn append_values_select_delete_nulls_and_replay() {
 }
 
 #[tokio::test]
+async fn lost_worker_result_replays_the_same_serialized_operation_not_new_sql() {
+    let (_dir, catalog) = fixture().await;
+    for (sql, expected, remaining) in [
+        ("INSERT INTO numbers VALUES (1,'a'),(2,'b')", 2, 2),
+        ("DELETE FROM numbers WHERE id = 1", 1, 1),
+    ] {
+        let operation = plan(&catalog, sql).await;
+        // The worker finished, but pretend its result was lost in transport.
+        execute(roundtrip(operation.clone())).await.unwrap();
+        let committed_version = catalog.table("numbers").await.unwrap().version();
+        // Reconstruct the *same* serialized operation, retaining its identity.
+        // Submitting SQL anew is deliberately not covered by this guarantee.
+        assert_eq!(execute(roundtrip(operation)).await.unwrap(), expected);
+        assert_eq!(
+            catalog.table("numbers").await.unwrap().version(),
+            committed_version
+        );
+        let batches = session(&catalog)
+            .await
+            .sql("SELECT * FROM numbers")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            remaining
+        );
+    }
+}
+
+#[tokio::test]
 async fn concurrent_plans_fail_without_overwrite_and_old_snapshots_survive() {
     let (_dir, catalog) = fixture().await;
     // Same provider reused for different commands must not reuse mutation IDs.
