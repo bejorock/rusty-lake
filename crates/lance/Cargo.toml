@@ -1,0 +1,28 @@
+[package]
+name = "lance"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+async-stream.workspace = true
+arrow-schema.workspace = true
+ballista-core.workspace = true
+datafusion.workspace = true
+datafusion-proto.workspace = true
+lance-sdk.workspace = true
+lance-table.workspace = true
+object_store.workspace = true
+uuid.workspace = true
+lance-namespace.workspace = true
+lance-namespace-impls.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

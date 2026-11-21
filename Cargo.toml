@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+rust-version = "1.94"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+async-stream = "0.3"
+ballista = { version = "=54.1.0", default-features = false }
+ballista-core = "=54.1.0"
+ballista-executor = "=54.1.0"
+ballista-scheduler = "=54.1.0"
+clap = { version = "4", features = ["derive", "env"] }
+datafusion = "=54.2.0"
+datafusion-proto = "=54.2.0"
+futures = "0.3"
+lance = { path = "crates/lance" }
+lance-sdk = { package = "lance", version = "=14.0.3", default-features = false, features = ["aws"] }
+lance-table = "=14.0.3"
+object_store = "0.14"
+lance-namespace = "=14.0.3"
+lance-namespace-impls = { version = "=14.0.3", default-features = false, features = ["dir-aws"] }
+arrow = { version = "58", default-features = false, features = ["prettyprint"] }
+arrow-flight = { version = "58", features = ["flight-sql"] }
+prost = "0.14"
+tonic = "0.14"
+uuid = { version = "1", features = ["v4"] }
+arrow-schema = { version = "58", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "fs", "io-util"] }
+tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
