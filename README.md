@@ -1,5 +1,19 @@
 # erica-lake
 
+Server-side embeddings and exact/manual-IVF_FLAT vector search are deployed in the sandbox.
+See [EMBEDDING_DESIGN.md](EMBEDDING_DESIGN.md) for the
+provider-neutral batched UDF and shared PostgreSQL cache. Matching stored vectors
+are reused regardless of age; creation/update timestamps support a separate future
+retention cleanup policy. There is no cache TTL or age-based miss. An approved small
+real-provider batch and a fresh-worker cache-only repeat passed on isolated Ballista.
+The development lakehouse has been restarted with matching embedding binaries;
+basic SQL and direct NULL-only embedding queries pass. The embedding-subquery
+aggregation metadata fix is also deployed and verified through Flight SQL/Ballista
+with real OpenAI embeddings, duplicate/NULL inputs, filters, LIMIT and cache reuse.
+See `EMBEDDING_DESIGN.md` for bounded verification evidence.
+Embedding transport uses `rusty-bot-providers` 0.1.1 (with `rusty-bot-messages`
+0.1.0 supplied by the SDK), rather than a hand-written OpenAI HTTP client.
+
 Lance tables in MinIO, queried through Ballista, with **one Arrow Flight SQL endpoint** for queries, table management and ingestion. There is no REST server.
 
 ```text
@@ -13,13 +27,14 @@ client-cli / ADBC / Flight SQL client
 
 ## Components and versions
 
+- `crates/embedding`: provider-neutral batched async embedding UDF, rusty-bot OpenAI adapter and shared no-TTL PostgreSQL cache.
 - `crates/frontend`: standard Flight SQL service using the official Rust `arrow-flight` crate's `FlightSqlService`, metadata builders, decoder and encoder; served with Tonic.
 - `crates/scheduler`: Ballista scheduler with the shared Lance codecs.
 - `crates/executor`: Ballista executor with those same codecs.
 - `crates/lance`: official namespace adapter, DataFusion catalog/schema providers, fragment-partitioned scans, and logical/physical codecs. Upstream Lance is imported as `lance_sdk`.
 - `crates/client-cli`: a separate network client using the official Rust Flight SQL client; no Lance or storage credentials required.
 
-Locked versions: **Ballista 54.1.0, DataFusion 54.2.0, Lance 14.0.3, Arrow 58, arrow-flight 58.4.2**. Rust **1.94+** is required. Do not mix these services with installed Ballista 55 binaries.
+Locked versions: **Ballista 54.1.0, DataFusion 54.2.0, Lance 14.0.3, Arrow 58, arrow-flight 58.4.2**. Rust **1.98+** is required (the rusty-bot provider SDK minimum). Do not mix these services with installed Ballista 55 binaries.
 
 ## Build and test
 
@@ -428,6 +443,84 @@ uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
 ```
 
 The latest live MinIO run completed twelve FTS worker operations, including coverage before/after append, optimization, and deletion (`4/0 → 4/1 → 5/0 → 4/0` indexed/unindexed live rows), with all jobs confirmed completed by the scheduler. Coverage queries also left the table version unchanged. Earlier frontend restart validation preserved `restart_fts` and returned row 42 with score `0.28768212`. Test tables were removed afterward; existing user databases/tables were not removed.
+
+### Native exact vector search
+
+`vector_search` searches stored `FixedSizeList<Float32, D>` vectors through native Lance exact search on a Ballista executor. It does **not** call an embedding API or require an index. Index creation and maintenance are manual; IVF_FLAT ANN SQL is also available below.
+
+```sql
+CREATE TABLE points (id BIGINT, embedding REAL[2]);
+INSERT INTO points VALUES
+  (1, [1.0, 0.0]), (2, [0.0, 1.0]), (3, [2.0, 0.0]);
+
+SELECT id, _distance
+FROM vector_search('erica.public.points', 'embedding', [1.0, 0.0], 2)
+ORDER BY _distance, id;
+-- id 1: distance 0; id 3: distance 1
+
+SELECT id, _distance
+FROM vector_search('points', 'embedding', [1.0, 0.0], 2, 'cosine')
+ORDER BY _distance, id;
+```
+
+Use the client `--update` flag for CREATE/INSERT and ordinary query mode for SELECT. The query array is a **constant numeric literal**, converted to Float32; its dimension must match the column. NULL/nonfinite/overflowing query values, zero-norm cosine queries, non-Float32 fixed-size columns, and source `_distance` name collisions are rejected. `k` is an integer literal from 1 to 10000. The optional metric is `l2` (default, squared Euclidean distance), `cosine` (`1 - cosine similarity`) or `dot` (native Lance **`1 - dot product`**, not negative dot product). Smaller distances are better. Stored vectors should contain finite, non-null elements and have nonzero norm for cosine; this slice does not audit the entire stored column. NULL whole-vector rows are skipped by Lance. Nonfinite returned distances fail explicitly.
+
+The logical/physical codecs carry the query, pinned table version, metric and k. One whole-table task computes top-k across all fragments with `use_index(false)`, **even if a native ANN index already exists**. This is not fragment-parallel ANN or automatic index training. Appends/deletes are visible in fresh query sessions; already planned/prepared searches retain their pinned snapshot. Search does not publish a Lance version or create a control-plane write operation.
+
+**Filtering and ordering:** an outer `WHERE` filters the selected top-k; it does not search for k neighbors *within* that subset. Outer LIMIT is also applied afterward. No filter or limit pushdown is advertised. Use explicit `ORDER BY _distance, id` when ordering matters; ties at the k boundary are not promised deterministic. Projection, counts and joins are supported. SQL `embed(...)` as the query-vector argument, column/correlated query vectors, explicit prefiltered search, hybrid ranking and other ANN index families are not yet supported. Generate/store embeddings using the existing embedding path; literal-vector search provides the exact baseline before composing those operations.
+
+Validation:
+
+```sh
+cargo test -p lance@0.1.0 --test vector
+FLIGHT_SQL_URI=http://127.0.0.1:57060 python3 crates/frontend/tests/vector.py \
+  --executor-log /path/to/isolated-executor.log
+```
+
+Local tests cover known distances for all three metrics, NULL rows, multi-fragment global top-k, postfilter/limit/join/count semantics, snapshot pinning, append/delete visibility, logical/physical codec validation, invalid inputs and exact results with a native index present. An isolated local-storage Flight SQL → Ballista → Lance run completed **14 jobs**, including **9 executor-confirmed exact scans**; evidence is retained in ignored `.recovery-verification/vector-exact/`. After an approved matching-binary restart, the same checks also passed on the main **MinIO/PostgreSQL-backed** cluster, with nine native exact scans confirmed on executor PID `3321800`. The fuzzy FTS regression passed too: the combined run reported 29 completed jobs and one expected fuzzy-coverage rejection, two registered executors, unchanged registered tables after cleanup, and 119 committed/zero pending write operations in the SQL view. No embedding API calls were made. Restart evidence, job records, test output and running-binary hashes are retained in ignored `.recovery-verification/vector-main/`. Restart matching frontend, scheduler and executor binaries together when changing the custom codec.
+
+Approved paid end-to-end verification also passed: executor-side `embed('default', body)` generated real OpenAI `text-embedding-3-small` vectors, `INSERT … SELECT` persisted them into Lance on MinIO, and exact searches over those stored vectors matched independently calculated L2/cosine/dot distances. The run used two distinct UUID-qualified short texts (plus a duplicate and NULL), produced 1536-dimensional vectors, completed 11 Ballista jobs and confirmed three native exact scans on a worker. A separate SQL query embedded the first text through the warm cache before supplying its vector literal to search; inline `embed(...)` inside `vector_search` remains unsupported. Stored vectors matched cache Float32 hashes, search left the table version/cache timestamps unchanged, both temporary table registrations and the two exact test cache rows were removed, and no pending writes remained. Raw vectors, reference distances, jobs, worker diagnostics and binary/script hashes are retained in ignored `.recovery-verification/embedding-vector/9fd015c489724441a48bd14dbc367ae5/`. DROP unregisters tables; it does not physically vacuum their files. Reproduce only with paid-call approval:
+
+```sh
+ERICA_ALLOW_PAID_EMBEDDINGS=1 uv run --no-project --with adbc-driver-flightsql \
+  --with pyarrow --with 'psycopg[binary]' --with python-dotenv \
+  python crates/frontend/tests/embedding_vector.py
+```
+
+The initial direct `INSERT … SELECT … FROM (VALUES ...)` variant was rejected before submission by DataFusion 54's target-schema inference (`Inconsistent data length across values list: got 2 values in row 0 but expected 3`). The successful test uses a real two-column temporary source table. That planner limitation is not fixed by this verification.
+
+### Manual vector indexes and ANN search
+
+These commands run from the existing Flight SQL client. Use `--update` for `CREATE` and `CALL`, and normal query mode for `SELECT`:
+
+```sql
+CREATE INDEX points_embedding_idx ON erica.public.points
+USING IVF_FLAT (embedding) WITH (num_partitions = 1, metric = 'l2');
+
+SELECT * FROM vector_indexes('erica.public.points');
+
+SELECT id, _distance
+FROM vector_search_ann('erica.public.points', 'embedding', [1.0, 0.0], 2, 'l2', 1)
+ORDER BY _distance, id;
+
+CALL optimize_vector_index('erica.public.points', 'points_embedding_idx');
+CALL drop_vector_index('erica.public.points', 'points_embedding_idx');
+```
+
+`num_partitions` is required (1–65536); metric defaults to `l2` and also accepts `cosine` or `dot`. The final ANN argument is required `nprobes` (1–65536). One partition is useful for small correctness tests, **not a production tuning recommendation**. IVF_FLAT stores unquantized candidates but searches selected IVF partitions; fewer probes can miss neighbors. Measure recall against `vector_search`, which continues to force exact search even when an index exists. ANN rejects missing or metric-mismatched indexes rather than silently becoming an exact scan. The executor checks the native plan for an ANN node. This is still one whole-table Ballista task, not a distributed index build or fragment-parallel ANN search.
+
+Only `FixedSizeList<Float32,D>` columns and IVF_FLAT creation are exposed. One vector index per column is supported: Lance 14 otherwise selects the first column index even if another has the requested metric, and explicit segment selection suppresses uncovered-row fallback. Drop before changing metric or partition layout. Choose enough non-NULL training vectors for the requested partition count; native training errors are not hidden or automatically retried. No `IF NOT EXISTS`, replacement, retraining option, PQ/RQ/HNSW creation or automatic maintenance is exposed. Unsupported SQL modifiers/options are rejected. Runtime failures retain the existing conservative recovery/barrier rules.
+
+`vector_indexes` returns vector-only snapshot-local coverage (`index_name`, `columns`, `table_version`, indexed/unindexed rows/fragments), not a performance estimate or posting count. NULL rows in covered fragments can count as covered. `fts_indexes` retains its previous all-index coverage behavior. Vector maintenance commands verify that the named index is vector-type. Newly appended rows remain visible through Lance's indexed-plus-unindexed search; optimization adds them to the existing IVF model, without retraining. Fresh queries respect deletions. Physical garbage collection remains separate. Outer WHERE/LIMIT and snapshot semantics are the same as exact search.
+
+Create, optimize (including no-op) and drop reuse serialized index-operation identities, PostgreSQL/local write tracking, table lanes, guarded Lance publication and positive commit/fence reconciliation. Local fault tests cover actual vector operations winning/losing publication races, lost replies and replay without another commit. This is not an additional exactly-once guarantee for new SQL request IDs. No model inference is involved in these commands.
+
+Validation: 72 ordinary Rust tests pass, with external tests still opt-in. An isolated local-storage Flight SQL → Ballista → Lance run passed creation, inspection, real ANN execution, append fallback, optimization/no-op, delete masks and drop: 19 completed jobs and three expected read failures (missing index before/after drop and metric mismatch), with three ANN scans on the executor. Evidence: ignored `.recovery-verification/vector-index/`. A subsequent approved matching-binary restart deployed this increment to the persistent MinIO/PostgreSQL sandbox. The same manual vector-index test passed against MinIO (three confirmed native ANN scans), and fuzzy FTS regression passed. The combined run recorded 35 completed jobs and four expected read failures (missing/mismatched ANN index and fuzzy coverage); test table registrations were removed, the original catalog listing was restored and 144 committed/zero pending writes remained. Rollout evidence, worker diagnostics, jobs and binary hashes: ignored `.recovery-verification/vector-index-main/`. No new paid embedding calls were made.
+
+```sh
+FLIGHT_SQL_URI=grpc://127.0.0.1:58060 python3 crates/frontend/tests/vector_index.py \
+  --executor-log /path/to/isolated-executor.log
+```
 
 ### Discovery and describe
 

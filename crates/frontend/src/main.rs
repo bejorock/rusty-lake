@@ -154,7 +154,9 @@ impl App {
                 .ok_or_else(|| anyhow::anyhow!("Database disappeared during discovery"))?
                 .register_schema("system", system)?;
         }
+        lance::register_vector(&ctx, fts_tables.clone());
         lance::register_fts(&ctx, fts_tables);
+        erica_embedding::register(&ctx)?;
         Ok(ctx)
     }
 }

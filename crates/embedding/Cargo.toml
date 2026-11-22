@@ -1,0 +1,23 @@
+[package]
+name = "erica-embedding"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+arrow.workspace = true
+datafusion.workspace = true
+dotenvy = "0.15"
+rusty-bot-providers.workspace = true
+tokio-util = "0.7"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tokio-postgres = "0.7"
+
+[dev-dependencies]
+datafusion-proto.workspace = true

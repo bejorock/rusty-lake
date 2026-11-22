@@ -45,8 +45,21 @@ pub(crate) enum Operation {
         fuzziness: u32,
     },
     List,
+    ListVector,
+    CreateVector {
+        column: String,
+        name: String,
+        partitions: usize,
+        metric: String,
+    },
     Create {
         column: String,
+        name: String,
+    },
+    DropVector {
+        name: String,
+    },
+    OptimizeVector {
         name: String,
     },
     Drop {
@@ -90,12 +103,35 @@ impl FtsTable {
                     return Err(invalid("FTS requires a table without an _score column"));
                 }
             }
+            Operation::CreateVector {
+                column,
+                name,
+                partitions,
+                metric,
+            } => {
+                Self::index_name(name)?;
+                let field = snapshot.schema.field_with_name(column)?;
+                if !matches!(field.data_type(), DataType::FixedSizeList(item, d) if item.data_type() == &DataType::Float32 && *d > 0)
+                {
+                    return Err(invalid(
+                        "Vector index requires a FixedSizeList<Float32, D> column",
+                    ));
+                }
+                if !(1..=65_536).contains(partitions)
+                    || !matches!(metric.as_str(), "l2" | "cosine" | "dot")
+                {
+                    return Err(invalid("IVF_FLAT requires num_partitions from 1 to 65536 and metric l2, cosine or dot"));
+                }
+            }
             Operation::Create { column, name } => {
                 Self::text_column(&snapshot, column)?;
                 Self::index_name(name)?;
             }
-            Operation::Drop { name } | Operation::Optimize { name } => Self::index_name(name)?,
-            Operation::List => {}
+            Operation::Drop { name }
+            | Operation::Optimize { name }
+            | Operation::DropVector { name }
+            | Operation::OptimizeVector { name } => Self::index_name(name)?,
+            Operation::List | Operation::ListVector => {}
         }
         let mut snapshot = snapshot;
         if !snapshot.fixed_mutation_id {
@@ -125,6 +161,29 @@ impl FtsTable {
     pub fn create(table: &LanceTable, column: String, name: String) -> Result<Self> {
         Self::new(table.snapshot.clone(), Operation::Create { column, name })
     }
+    pub fn create_vector(
+        table: &LanceTable,
+        column: String,
+        name: String,
+        partitions: usize,
+        metric: String,
+    ) -> Result<Self> {
+        Self::new(
+            table.snapshot.clone(),
+            Operation::CreateVector {
+                column,
+                name,
+                partitions,
+                metric,
+            },
+        )
+    }
+    pub fn drop_vector_index(table: &LanceTable, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::DropVector { name })
+    }
+    pub fn optimize_vector_index(table: &LanceTable, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::OptimizeVector { name })
+    }
     pub fn drop_index(table: &LanceTable, name: String) -> Result<Self> {
         Self::new(table.snapshot.clone(), Operation::Drop { name })
     }
@@ -134,7 +193,12 @@ impl FtsTable {
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self.operation,
-            Operation::Create { .. } | Operation::Drop { .. } | Operation::Optimize { .. }
+            Operation::Create { .. }
+                | Operation::CreateVector { .. }
+                | Operation::Drop { .. }
+                | Operation::Optimize { .. }
+                | Operation::DropVector { .. }
+                | Operation::OptimizeVector { .. }
         )
     }
     pub(crate) fn validate(&self) -> Result<()> {
@@ -150,7 +214,7 @@ impl TableProvider for FtsTable {
                 fields.push(Arc::new(Field::new("_score", DataType::Float32, true)));
                 Schema::new(fields)
             }
-            Operation::List => Schema::new(vec![
+            Operation::List | Operation::ListVector => Schema::new(vec![
                 Field::new("index_name", DataType::Utf8, false),
                 Field::new("columns", DataType::Utf8, false),
                 Field::new("table_version", DataType::UInt64, false),
@@ -314,21 +378,38 @@ impl FtsExec {
                         yield if let Some(p) = &projection { batch.project(p)? } else { batch };
                     }
                 }
-                Operation::List => {
-                    let batch = index_coverage(&ds, table.schema()).await?;
+                Operation::List | Operation::ListVector => {
+                    let batch = index_coverage(&ds, table.schema(), matches!(table.operation, Operation::ListVector)).await?;
                     rows = batch.num_rows(); yield if let Some(p) = &projection { batch.project(p)? } else { batch };
                 }
                 op => {
+                    if let Operation::DropVector { name } | Operation::OptimizeVector { name } = op {
+                        if !ds.load_indices().await.map_err(external)?.iter().any(|i| &i.name == name && i.index_details.as_ref().is_some_and(|d| d.type_url.ends_with("VectorIndexDetails"))) {
+                            Err(invalid("Named vector index does not exist"))?;
+                        }
+                    }
                     let properties = HashMap::from([
                         ("erica.index_operation_id".to_owned(), snapshot.mutation_id.clone()),
                         ("erica.rows".to_owned(), "0".to_owned()),
                     ]);
                     match op {
+                        Operation::CreateVector { column, name, partitions, metric } => {
+                            // Lance 14 selects the first column index, even when another
+                            // has the requested metric. Segment pinning would suppress
+                            // uncovered-row fallback, so allow one vector index per column.
+                            let id = ds.schema().field(column).ok_or_else(|| invalid("Missing vector column"))?.id;
+                            if ds.load_indices().await.map_err(external)?.iter().any(|i| i.fields.first() == Some(&id) && i.index_details.as_ref().is_some_and(|d| d.type_url.ends_with("VectorIndexDetails"))) {
+                                Err(invalid("This column already has a vector index; drop it before creating another"))?;
+                            }
+                            let params = lance_sdk::index::vector::VectorIndexParams::ivf_flat(*partitions, metric.as_str().try_into().map_err(external)?);
+                            ds.create_index_builder(&[column.as_str()], IndexType::Vector, &params)
+                                .name(name.clone()).replace(false).transaction_properties(properties.clone()).await.map_err(crate::outcome::write_error)?;
+                        }
                         Operation::Create { column, name } => {
                             ds.create_index_builder(&[column.as_str()], IndexType::Inverted, &InvertedIndexParams::default().with_position(true))
                                 .name(name.clone()).replace(false).transaction_properties(properties.clone()).await.map_err(crate::outcome::write_error)?;
                         }
-                        Operation::Drop { name } => {
+                        Operation::Drop { name } | Operation::DropVector { name } => {
                             use lance_table::transaction::{Operation as TxOperation, Transaction};
                             let indices = ds.load_indices().await.map_err(external)?.iter().filter(|index| &index.name == name).cloned().collect::<Vec<_>>();
                             if indices.is_empty() { Err(invalid("Index does not exist"))?; }
@@ -336,7 +417,7 @@ impl FtsExec {
                             tx.transaction_properties = Some(Arc::new(properties.clone()));
                             lance_sdk::dataset::write::CommitBuilder::new(Arc::new(ds.clone())).with_max_retries(0).execute(tx).await.map_err(crate::outcome::write_error)?;
                         }
-                        Operation::Optimize { name } => {
+                        Operation::Optimize { name } | Operation::OptimizeVector { name } => {
                             if !ds.load_indices().await.map_err(external)?.iter().any(|i| &i.name == name) { Err(invalid("Index does not exist"))?; }
                             ds.optimize_indices(&OptimizeOptions::new().index_names(vec![name.clone()]).transaction_properties(properties.clone())).await.map_err(crate::outcome::write_error)?;
                             // Native optimization can succeed without a commit. Record that
@@ -362,9 +443,21 @@ impl FtsExec {
 /// Snapshot-local, read-only coverage. Union segment bitmaps so optimized/delta
 /// indexes produce one row per logical name and never count a fragment twice.
 /// Avoid index_statistics: its legacy-metadata fallback can commit a migration.
-async fn index_coverage(ds: &lance_sdk::Dataset, schema: SchemaRef) -> Result<RecordBatch> {
+async fn index_coverage(
+    ds: &lance_sdk::Dataset,
+    schema: SchemaRef,
+    vector_only: bool,
+) -> Result<RecordBatch> {
     let mut indices = BTreeMap::<String, (BTreeSet<String>, BTreeSet<u32>)>::new();
     for index in ds.load_indices().await.map_err(external)?.iter() {
+        if vector_only
+            && !index
+                .index_details
+                .as_ref()
+                .is_some_and(|d| d.type_url.ends_with("VectorIndexDetails"))
+        {
+            continue;
+        }
         let (columns, covered) = indices.entry(index.name.clone()).or_default();
         for id in &index.fields {
             let field = ds
@@ -487,6 +580,26 @@ impl TableFunctionImpl for FtsFunction {
         Ok(Arc::new(FtsTable::new(snapshot, operation)?))
     }
 }
+#[derive(Debug)]
+struct VectorIndexes {
+    tables: HashMap<String, Snapshot>,
+}
+impl TableFunctionImpl for VectorIndexes {
+    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        let base = FtsFunction {
+            tables: self.tables.clone(),
+            list: true,
+        }
+        .call_with_args(args)?;
+        let table = base
+            .downcast_ref::<FtsTable>()
+            .ok_or_else(|| invalid("Invalid vector index provider"))?;
+        Ok(Arc::new(FtsTable::new(
+            table.snapshot.clone(),
+            Operation::ListVector,
+        )?))
+    }
+}
 /// Register query-only functions over this session's pinned catalog snapshots.
 pub fn register_fts(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
     let tables: HashMap<_, _> = tables
@@ -500,5 +613,12 @@ pub fn register_fts(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>
             list: false,
         }),
     );
-    ctx.register_udtf("fts_indexes", Arc::new(FtsFunction { tables, list: true }));
+    ctx.register_udtf(
+        "fts_indexes",
+        Arc::new(FtsFunction {
+            tables: tables.clone(),
+            list: true,
+        }),
+    );
+    ctx.register_udtf("vector_indexes", Arc::new(VectorIndexes { tables }));
 }

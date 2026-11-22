@@ -30,6 +30,7 @@ struct IndexStatement {
     action: &'static str,
     column: Option<String>,
     name: String,
+    vector: Option<(usize, String)>,
 }
 pub(crate) fn target(sql: &str) -> Result<String, Status> {
     Ok(parse(sql)?.table_name)
@@ -43,18 +44,75 @@ fn parse(sql: &str) -> Result<IndexStatement, Status> {
     let Statement::Statement(ast) = &statement else {
         return Err(invalid("Unsupported index statement"));
     };
+    let mut vector = None;
     let (table_name, action, column, name, canonical) = match ast.as_ref() {
         Ast::CreateIndex(index) => {
             let index_name = index
                 .name
                 .as_ref()
                 .ok_or_else(|| invalid("Index name required"))?;
+            let method = index
+                .using
+                .as_ref()
+                .map(|v| v.to_string().to_lowercase())
+                .unwrap_or_default();
+            let mut suffix = String::new();
+            if method == "ivf_flat" {
+                let mut partitions = None;
+                let mut metric = None;
+                for option in &index.with {
+                    let Expr::BinaryOp {
+                        left,
+                        op: datafusion::sql::sqlparser::ast::BinaryOperator::Eq,
+                        right,
+                    } = option
+                    else {
+                        return Err(invalid("Use WITH (num_partitions = N, metric = 'l2')"));
+                    };
+                    match (left.as_ref(), right.as_ref()) {
+                        (Expr::Identifier(key), Expr::Value(value))
+                            if ident(key) == "num_partitions" && partitions.is_none() =>
+                        {
+                            let Value::Number(n, _) = &value.value else {
+                                return Err(invalid("num_partitions must be an integer"));
+                            };
+                            let n = n.parse::<usize>().map_err(invalid)?;
+                            if !(1..=65_536).contains(&n) {
+                                return Err(invalid("num_partitions must be from 1 to 65536"));
+                            }
+                            partitions = Some(n);
+                        }
+                        (Expr::Identifier(key), Expr::Value(value))
+                            if ident(key) == "metric" && metric.is_none() =>
+                        {
+                            let Value::SingleQuotedString(s) = &value.value else {
+                                return Err(invalid("metric must be a string"));
+                            };
+                            if !matches!(s.as_str(), "l2" | "cosine" | "dot") {
+                                return Err(invalid("metric must be l2, cosine or dot"));
+                            }
+                            metric = Some(s.clone());
+                        }
+                        _ => return Err(invalid("Unsupported or duplicate IVF_FLAT option")),
+                    }
+                }
+                vector = Some((
+                    partitions.ok_or_else(|| invalid("IVF_FLAT requires num_partitions"))?,
+                    metric.unwrap_or_else(|| "l2".into()),
+                ));
+                suffix = format!(
+                    " WITH ({})",
+                    index
+                        .with
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             if index_name.0.len() != 1
                 || index.columns.len() != 1
-                || index
-                    .using
-                    .as_ref()
-                    .is_none_or(|v| !v.to_string().eq_ignore_ascii_case("inverted"))
+                || !matches!(method.as_str(), "inverted" | "ivf_flat")
             {
                 return Err(invalid(
                     "Use CREATE INDEX name ON table USING INVERTED (column)",
@@ -91,8 +149,9 @@ fn parse(sql: &str) -> Result<IndexStatement, Status> {
                 Some(ident(column)),
                 name,
                 format!(
-                    "CREATE INDEX {index_name} ON {} USING INVERTED ({column})",
-                    index.table_name
+                    "CREATE INDEX {index_name} ON {} USING {} ({column}){suffix}",
+                    index.table_name,
+                    index.using.as_ref().unwrap()
                 ),
             )
         }
@@ -100,6 +159,8 @@ fn parse(sql: &str) -> Result<IndexStatement, Status> {
             let action = match function.name.to_string().as_str() {
                 "drop_fts_index" => "drop",
                 "optimize_fts_index" => "optimize",
+                "drop_vector_index" => "drop_vector",
+                "optimize_vector_index" => "optimize_vector",
                 _ => return Err(invalid("Unknown index operation")),
             };
             let FunctionArguments::List(list) = &function.args else {
@@ -139,6 +200,7 @@ fn parse(sql: &str) -> Result<IndexStatement, Status> {
         action,
         column,
         name,
+        vector,
     })
 }
 pub async fn plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan, Status> {
@@ -147,6 +209,7 @@ pub async fn plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan, Status
         action,
         column,
         name,
+        vector,
     } = parse(sql)?;
     let reference = datafusion::common::TableReference::parse_str(&table_name);
     let provider = ctx.table_provider(reference).await.map_err(invalid)?;
@@ -154,8 +217,16 @@ pub async fn plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan, Status
         .downcast_ref::<lance::LanceTable>()
         .ok_or_else(|| invalid("Index target must be a Lance table"))?;
     let provider = match action {
-        "create" => lance::FtsTable::create(table, column.unwrap(), name),
+        "create" => {
+            if let Some((partitions, metric)) = vector {
+                lance::FtsTable::create_vector(table, column.unwrap(), name, partitions, metric)
+            } else {
+                lance::FtsTable::create(table, column.unwrap(), name)
+            }
+        }
         "drop" => lance::FtsTable::drop_index(table, name),
+        "drop_vector" => lance::FtsTable::drop_vector_index(table, name),
+        "optimize_vector" => lance::FtsTable::optimize_vector_index(table, name),
         _ => lance::FtsTable::optimize(table, name),
     }
     .map_err(invalid)?;

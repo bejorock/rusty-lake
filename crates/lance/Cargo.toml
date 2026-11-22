@@ -11,12 +11,14 @@ publish = false
 recovery-test-hooks = []
 
 [dependencies]
+erica-embedding.workspace = true
 async-trait.workspace = true
 async-stream.workspace = true
 arrow-schema.workspace = true
 ballista-core.workspace = true
 datafusion.workspace = true
 datafusion-proto.workspace = true
+datafusion-datasource.workspace = true
 lance-sdk.workspace = true
 lance-table.workspace = true
 lance-index.workspace = true
@@ -31,3 +33,4 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+ballista.workspace = true

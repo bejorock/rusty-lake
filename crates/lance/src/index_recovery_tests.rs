@@ -11,6 +11,8 @@ async fn fixture(action: &str) -> (tempfile::TempDir, FtsTable, WriteIntent) {
 }
 async fn fixture_at(action: &str, uri: &str) -> (FtsTable, WriteIntent) {
     use datafusion::arrow::{array::StringArray, record_batch::RecordBatchIterator};
+    let vector = action.starts_with("vector_");
+    let action = action.strip_prefix("vector_").unwrap_or(action);
     let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -37,7 +39,48 @@ async fn fixture_at(action: &str, uri: &str) -> (FtsTable, WriteIntent) {
     )
     .await
     .unwrap();
-    if action != "create" {
+    if vector {
+        use datafusion::arrow::array::{ArrayRef, FixedSizeListArray};
+        let s = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+            true,
+        )]));
+        let values = Arc::new(FixedSizeListArray::from_iter_primitive::<
+            datafusion::arrow::datatypes::Float32Type,
+            _,
+            _,
+        >(
+            [
+                Some(vec![Some(1.0), Some(0.0)]),
+                Some(vec![Some(0.0), Some(1.0)]),
+            ],
+            2,
+        )) as ArrayRef;
+        let batch = RecordBatch::try_new(s.clone(), vec![values]).unwrap();
+        ds = lance_sdk::Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)].into_iter(), s),
+            uri,
+            Some(lance_sdk::dataset::WriteParams {
+                mode: lance_sdk::dataset::WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    if action != "create" && vector {
+        ds.create_index(
+            &["v"],
+            IndexType::Vector,
+            Some("idx".into()),
+            &lance_sdk::index::vector::VectorIndexParams::ivf_flat(1, "l2".try_into().unwrap()),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    if action != "create" && !vector {
         ds.create_index(
             &["body"],
             IndexType::Inverted,
@@ -52,7 +95,17 @@ async fn fixture_at(action: &str, uri: &str) -> (FtsTable, WriteIntent) {
         let schema = Arc::new(Schema::from(ds.schema()));
         let batch = RecordBatch::try_new(
             schema.clone(),
-            vec![Arc::new(StringArray::from(vec!["rust appended"]))],
+            vec![if vector {
+                Arc::new(
+                    datafusion::arrow::array::FixedSizeListArray::from_iter_primitive::<
+                        datafusion::arrow::datatypes::Float32Type,
+                        _,
+                        _,
+                    >([Some(vec![Some(2.0), Some(0.0)])], 2),
+                ) as Arc<dyn datafusion::arrow::array::Array>
+            } else {
+                Arc::new(StringArray::from(vec!["rust appended"]))
+            }],
         )
         .unwrap();
         ds.append(
@@ -64,8 +117,13 @@ async fn fixture_at(action: &str, uri: &str) -> (FtsTable, WriteIntent) {
     }
     let provider = LanceTable::open(uri, None).await.unwrap();
     let table = match action {
+        "create" if vector => {
+            FtsTable::create_vector(&provider, "v".into(), "idx".into(), 1, "l2".into())
+        }
         "create" => FtsTable::create(&provider, "body".into(), "idx".into()),
+        "drop" if vector => FtsTable::drop_vector_index(&provider, "idx".into()),
         "drop" => FtsTable::drop_index(&provider, "idx".into()),
+        _ if vector => FtsTable::optimize_vector_index(&provider, "idx".into()),
         _ => FtsTable::optimize(&provider, "idx".into()),
     }
     .unwrap();
@@ -132,6 +190,7 @@ async fn arrived(boundary: &Boundary) {
     .forget();
 }
 async fn assert_effect(intent: &WriteIntent, action: &str, committed: bool) {
+    let action = action.strip_prefix("vector_").unwrap_or(action);
     let ds = DatasetBuilder::from_uri(&intent.uri)
         .with_storage_options(crate::storage_options())
         .load()
@@ -159,7 +218,16 @@ async fn assert_effect(intent: &WriteIntent, action: &str, committed: bool) {
 }
 #[tokio::test]
 async fn index_fence_wins_after_worker_passes_guard_and_stale_codec_replay_cannot_commit() {
-    for action in ["create", "drop", "optimize", "noop"] {
+    for action in [
+        "create",
+        "drop",
+        "optimize",
+        "noop",
+        "vector_create",
+        "vector_drop",
+        "vector_optimize",
+        "vector_noop",
+    ] {
         let (_dir, table, intent) = fixture(action).await;
         let boundary = new_boundary(false);
         let worker = tokio::spawn(run(table.clone(), Some(boundary.clone())));
@@ -180,7 +248,16 @@ async fn index_fence_wins_after_worker_passes_guard_and_stale_codec_replay_canno
 }
 #[tokio::test]
 async fn index_worker_wins_while_fence_waits_and_replay_returns_zero_without_new_commit() {
-    for action in ["create", "drop", "optimize", "noop"] {
+    for action in [
+        "create",
+        "drop",
+        "optimize",
+        "noop",
+        "vector_create",
+        "vector_drop",
+        "vector_optimize",
+        "vector_noop",
+    ] {
         let (_dir, table, intent) = fixture(action).await;
         let boundary = new_boundary(false);
         let recovery = {
@@ -201,7 +278,16 @@ async fn index_worker_wins_while_fence_waits_and_replay_returns_zero_without_new
 }
 #[tokio::test]
 async fn lost_index_or_fence_reply_is_resolved_from_transaction_properties() {
-    for action in ["create", "drop", "optimize", "noop"] {
+    for action in [
+        "create",
+        "drop",
+        "optimize",
+        "noop",
+        "vector_create",
+        "vector_drop",
+        "vector_optimize",
+        "vector_noop",
+    ] {
         let (_dir, table, intent) = fixture(action).await;
         let boundary = new_boundary(true);
         boundary.release.add_permits(1);

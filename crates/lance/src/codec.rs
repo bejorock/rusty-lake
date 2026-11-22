@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{external, invalid, LanceScan, LanceTable, Snapshot};
 
+const VECTOR_MAGIC: &[u8] = b"erica-lance-vector-exact-v1\0";
 const FTS_MAGIC: &[u8] = b"erica-lance-fts-v1\0";
 const MAGIC: &[u8] = b"erica-lance-v1\0";
 const MUTATION_MAGIC: &[u8] = b"erica-lance-mutation-v1\0";
@@ -43,6 +44,27 @@ struct LogicalCodec {
 }
 
 impl LogicalExtensionCodec for LogicalCodec {
+    fn try_encode_udf(
+        &self,
+        node: &datafusion::logical_expr::ScalarUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        if erica_embedding::encode_udf(node, buf)? {
+            Ok(())
+        } else {
+            self.fallback.try_encode_udf(node, buf)
+        }
+    }
+    fn try_decode_udf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
+        match erica_embedding::decode_udf(name, buf)? {
+            Some(udf) => Ok(udf),
+            None => self.fallback.try_decode_udf(name, buf),
+        }
+    }
     fn try_decode(
         &self,
         buf: &[u8],
@@ -61,6 +83,15 @@ impl LogicalExtensionCodec for LogicalCodec {
         schema: arrow_schema::SchemaRef,
         ctx: &TaskContext,
     ) -> Result<Arc<dyn TableProvider>> {
+        if let Some(payload) = buf.strip_prefix(VECTOR_MAGIC) {
+            let table: crate::vector::VectorTable =
+                serde_json::from_slice(payload).map_err(external)?;
+            table.validate()?;
+            if table.schema() != schema {
+                return Err(invalid("Vector provider schema mismatch"));
+            }
+            return Ok(Arc::new(table));
+        }
         if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
             let table: crate::fts::FtsTable = serde_json::from_slice(payload).map_err(external)?;
             table.validate()?;
@@ -87,7 +118,10 @@ impl LogicalExtensionCodec for LogicalCodec {
         node: Arc<dyn TableProvider>,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        if let Some(table) = node.downcast_ref::<crate::fts::FtsTable>() {
+        if let Some(table) = node.downcast_ref::<crate::vector::VectorTable>() {
+            buf.extend_from_slice(VECTOR_MAGIC);
+            serde_json::to_writer(buf, table).map_err(external)
+        } else if let Some(table) = node.downcast_ref::<crate::fts::FtsTable>() {
             buf.extend_from_slice(FTS_MAGIC);
             serde_json::to_writer(buf, table).map_err(external)
         } else if let Some(table) = node.downcast_ref::<LanceTable>() {
@@ -131,12 +165,41 @@ struct PhysicalCodec {
 }
 
 impl PhysicalExtensionCodec for PhysicalCodec {
+    fn try_encode_udf(
+        &self,
+        node: &datafusion::logical_expr::ScalarUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        if erica_embedding::encode_udf(node, buf)? {
+            Ok(())
+        } else {
+            self.fallback.try_encode_udf(node, buf)
+        }
+    }
+    fn try_decode_udf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
+        match erica_embedding::decode_udf(name, buf)? {
+            Some(udf) => Ok(udf),
+            None => self.fallback.try_decode_udf(name, buf),
+        }
+    }
     fn try_decode(
         &self,
         buf: &[u8],
         inputs: &[Arc<dyn ExecutionPlan>],
         ctx: &TaskContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(payload) = buf.strip_prefix(VECTOR_MAGIC) {
+            if !inputs.is_empty() {
+                return Err(invalid("Vector scan cannot have inputs"));
+            }
+            let (table, projection): (crate::vector::VectorTable, Option<Vec<usize>>) =
+                serde_json::from_slice(payload).map_err(external)?;
+            return Ok(Arc::new(crate::vector::VectorExec::new(table, projection)?));
+        }
         if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
             if !inputs.is_empty() {
                 return Err(invalid("FTS scan cannot have inputs"));
@@ -177,7 +240,10 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         )?))
     }
     fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
-        if let Some(fts) = node.downcast_ref::<crate::fts::FtsExec>() {
+        if let Some(vector) = node.downcast_ref::<crate::vector::VectorExec>() {
+            buf.extend_from_slice(VECTOR_MAGIC);
+            serde_json::to_writer(buf, &(&vector.table, &vector.projection)).map_err(external)
+        } else if let Some(fts) = node.downcast_ref::<crate::fts::FtsExec>() {
             buf.extend_from_slice(FTS_MAGIC);
             serde_json::to_writer(buf, &(&fts.table, &fts.projection)).map_err(external)
         } else if let Some(mutation) = node.downcast_ref::<crate::mutation::LanceMutation>() {

@@ -103,6 +103,9 @@ mod tests {
             "CREATE INDEX f ON erica.public.docs USING INVERTED (body)",
             "CALL optimize_fts_index('docs','f')",
             "CALL drop_fts_index('public.docs','f')",
+            "CREATE INDEX v ON docs USING IVF_FLAT (embedding) WITH (num_partitions=1)",
+            "CALL optimize_vector_index('docs','v')",
+            "CALL drop_vector_index('public.docs','v')",
             "DROP TABLE erica.public.docs",
             "CREATE TABLE docs (id BIGINT)",
         ] {

@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
-rust-version = "1.94"
+rust-version = "1.98"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -18,7 +18,10 @@ ballista-scheduler = "=54.1.0"
 clap = { version = "4", features = ["derive", "env"] }
 datafusion = "=54.2.0"
 datafusion-proto = "=54.2.0"
+datafusion-datasource = "=54.2.0"
 futures = "0.3"
+erica-embedding = { path = "crates/embedding" }
+rusty-bot-providers = "=0.1.1"
 lance = { path = "crates/lance" }
 lance-sdk = { package = "lance", version = "=14.0.3", default-features = false, features = ["aws"] }
 lance-table = "=14.0.3"

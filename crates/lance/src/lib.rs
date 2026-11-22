@@ -4,6 +4,7 @@ mod catalog_write;
 mod codec;
 #[cfg(test)]
 mod commit_tests;
+mod compat;
 mod fts;
 mod mutation;
 mod outcome;
@@ -13,12 +14,14 @@ mod recovery;
 mod recovery_test_hooks;
 mod scan;
 mod storage;
+mod vector;
 
 pub use catalog::{validate_schema, LanceCatalog, WriteOptions, DATABASE, DEFAULT_SCHEMA};
 pub use catalog_write::{
     prepare_catalog_write, publish_catalog_change, validate_catalog_change, CatalogChange,
 };
 pub use codec::{logical_codec, physical_codec};
+pub use compat::{scheduler_session_state, SerializableMemoryProjection};
 pub use fts::{register_fts, FtsTable};
 pub use outcome::WriteFailure;
 pub use provider::LanceTable;
@@ -32,6 +35,7 @@ mod fencing_tests;
 mod minio_fencing_tests;
 pub use scan::LanceScan;
 pub use storage::storage_options;
+pub use vector::{register_vector, VectorTable};
 
 use datafusion::common::{DataFusionError, Result};
 

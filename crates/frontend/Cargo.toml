@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+erica-embedding.workspace = true
 anyhow.workspace = true
 dotenvy = "0.15"
 arrow-flight.workspace = true
