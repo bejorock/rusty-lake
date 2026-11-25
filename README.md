@@ -34,6 +34,37 @@ client-cli / ADBC / Flight SQL client
 - `crates/lance`: official namespace adapter, DataFusion catalog/schema providers, fragment-partitioned scans, and logical/physical codecs. Upstream Lance is imported as `lance_sdk`.
 - `crates/client-cli`: a separate network client using the official Rust Flight SQL client; no Lance or storage credentials required.
 
+### Shared provider and native SDK lessons
+
+Catalog tables, `fts_search`, `vector_search` and `vector_search_ann` now produce
+our SQL-facing `LanceProvider` (`crates/lance/src/table/unified_provider.rs`). Its modes
+share the provider boundary, not one execution algorithm: normal tables still
+use fragment-partitioned `LanceScan`, FTS uses `FtsExec`, and vector queries use
+`VectorExec`. Only normal-table mode accepts INSERT/DELETE, with the existing
+mutation identities, recovery and commit guards. Index commands and metadata
+remain separate; `LanceTable`, `FtsTable` and `VectorTable` are retained as typed
+operation descriptors/compatibility adapters. Existing read modes retain their wire tags;
+the new full exact-vector relation has a distinct tag. Decoded read providers also
+use `LanceProvider`.
+
+The official `lance_sdk::datafusion::LanceTableProvider` is not the same type.
+Studying its pinned 14.0.3 implementation showed that it combines filter Exprs,
+projects requested columns, applies a scanner limit and calls
+`create_plan_with_session`. It advertises exact filter pushdown because native
+Lance uses DataFusion expressions. We retain our distributed node/codecs and
+write protocol rather than assuming its native physical tree is automatically
+Ballista-serializable or fragment-sliced. A local comparison test checks ordinary
+filtering, projection, NULLs, limits and offsets against that SDK provider.
+
+The next local increment adds a **SQL-composable exact-vector relation**:
+`vector_search(table,column,query[,metric])` streams all valid scored vectors;
+normal SQL owns WHERE, ordering, projection, LIMIT and OFFSET. Legacy k-bearing
+calls still select neighbors before outer WHERE; FTS still exposes all matches.
+An optional logical rule now fuses a conservative subset into native exact top-k;
+unsupported shapes keep the scored-stream baseline. FTS score preservation and
+a separate SQL-bounded ANN overload are now also verified locally (see below).
+No persistent-service rollout is implied by these source changes.
+
 Locked versions: **Ballista 54.1.0, DataFusion 54.2.0, Lance 14.0.3, Arrow 58, arrow-flight 58.4.2**. Rust **1.98+** is required (the rusty-bot provider SDK minimum). Do not mix these services with installed Ballista 55 binaries.
 
 ## Build and test
@@ -349,7 +380,7 @@ Index tests exercise native create, drop, optimization and already-covered optim
 
 #### MinIO publication-boundary verification
 
-`crates/lance/src/minio_fencing_tests.rs` verifies the actual S3 `ConditionalPutCommitHandler` against MinIO. With the S3 environment from the configuration section set in your shell, run:
+`crates/lance/src/write/minio_fencing_tests.rs` verifies the actual S3 `ConditionalPutCommitHandler` against MinIO. With the S3 environment from the configuration section set in your shell, run:
 
 ```sh
 cargo build -p frontend
@@ -444,6 +475,139 @@ uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
 
 The latest live MinIO run completed twelve FTS worker operations, including coverage before/after append, optimization, and deletion (`4/0 → 4/1 → 5/0 → 4/0` indexed/unindexed live rows), with all jobs confirmed completed by the scheduler. Coverage queries also left the table version unchanged. Earlier frontend restart validation preserved `restart_fts` and returned row 42 with score `0.28768212`. Test tables were removed afterward; existing user databases/tables were not removed.
 
+### Vector search interface and execution boundary
+
+Vector search uses explicit `vector_search` (exact) and `vector_search_ann` (approximate) table functions. These are our Flight SQL wrappers around **native Lance nearest-neighbor search**, not native Lance SQL syntax. Ballista schedules a single whole-table search task against a pinned snapshot; Lance performs candidate selection and scoring, and Arrow Flight SQL returns the results.
+
+The **legacy k-bearing** search's `k` argument selects the nearest candidates. An outer `ORDER BY _distance` orders those results; an outer `WHERE` or `LIMIT` applies afterward. Use the explicit optional prefilter argument below to restrict candidates before search. Inline `embed('default', 'query text')` remains supported and runs once on the search executor through the existing provider/cache path.
+
+There is no registered `distance()` placeholder or mandatory analyzer rewrite of `ORDER BY distance(...) LIMIT k`. General per-row distance expressions and ordinary-table vector-SQL optimization are not implemented. Exact and ANN search, manual index lifecycle/recovery, and FTS remain separate, explicit operations. HNSW and stored-row query vectors remain deferred.
+
+### SQL-composable exact-vector relation (local, not deployed)
+
+```sql
+SELECT id, _distance
+FROM vector_search('documents', 'embedding', [1.0, 0.0], 'cosine')
+WHERE category = 'science'
+ORDER BY _distance ASC, id ASC
+LIMIT 5 OFFSET 1;
+```
+
+The new overload takes **no internal k**: `vector_search(table,column,query[,metric])`,
+with default metric `l2`. It emits all rows with valid native distances on one
+pinned dataset. SQL WHERE restricts that relation before SQL sorting/limiting;
+there is no hidden candidate truncation. Reads without LIMIT, descending or
+secondary sorts, distance predicates, projection-only reads, counts and OFFSET
+are valid. Without ORDER BY no ordering is promised. Null vectors and native
+NaN distances are excluded; nonfinite remaining distances fail rather than
+silently returning invalid scores. Metric meanings remain squared L2, cosine
+distance and `1 - dot`.
+
+`VectorExec` uses Lance 14's exported `KNNVectorDistanceExec` over a native scan;
+it does not request `nearest(k)`, select an ANN index or implement distance math
+in this service. One Ballista partition streams scored batches; DataFusion
+executes SQL filters/sorts/limits above it on the fallback path. That path may
+therefore score many rows and fetch their payloads; no late payload optimization
+is claimed. Creating an index does not change this exact mode.
+Inline `embed('default','literal query text')` works in this overload too, lazily
+once per consumed source execution, not during planning or once per document;
+LIMIT 0 does not initialize inference. Task retries can still repeat work.
+
+Legacy exact and ANN calls with explicit k retain their old semantics and wire
+tag. The new descriptor uses `erica-lance-vector-relation-v1` in both codecs;
+mode/tag mismatches fail closed. All participating binaries must be rebuilt and
+restarted together before deploying the new mode. Persistent services have not
+been restarted for this change.
+
+Local verification: **90 Rust tests passed**, 13 external opt-in tests ignored;
+workspace clippy with warnings denied, build, formatting and diff checks passed.
+`crates/lance/tests/vector_relation.rs` covers full logical/physical round trips,
+SQL filtering vs legacy post-top-k filtering, ordering/ties/offset/limits/counts,
+all metrics, pinned snapshots, append/delete visibility and exact reads with an
+index present. Offline inline tests cover lazy single inference, malformed
+responses and codec-round-tripped LIMIT 0.
+
+**Optional native exact top-k:** `ExactVectorTopK` is registered in frontend
+query contexts and the scheduler session builder. It recognizes a single ascending
+`_distance` sort with a finite fetch of at most 10,000 (including OFFSET), direct
+column projections/aliases and supported source-column predicates. It passes
+those predicates to `scanner.filter_expr(...).prefilter(true)` and runs native
+`nearest(k).use_index(false)`. Final SQL filters, sort, limit, offset and output
+schema remain intact. Secondary tie sorts, descending/non-distance sorts,
+generated-distance predicates, computed projections, unsupported predicates,
+legacy bounded sources, joins and other unrecognized shapes keep the full scored
+relation. There is no silent mandatory rewrite or rejected valid exact query.
+Equal-distance selection without a secondary sort remains unspecified; with a
+secondary sort the full relation is retained to avoid truncating the wrong tie.
+
+Tests compare rule-enabled and disabled results and optimize decoded logical
+plans using the actual scheduler builder. Offline inline inference remains once
+on both paths. An isolated local-storage Flight SQL → Ballista → Lance run passed
+**15 completed jobs**, with worker-confirmed **3 native-fused and 7 full-relation
+scans**, including append/delete with an ANN index present. The isolated services
+were stopped and their catalog/state/shuffle removed. Evidence:
+`.recovery-verification/vector-relation/`; reproduce against an isolated matching
+cluster with `python3 crates/frontend/tests/vector_relation.py --executor-log LOG`.
+No PostgreSQL, MinIO or provider APIs were accessed. Persistent services were not
+restarted, and no commit was made.
+
+### SQL-bounded ANN and FTS composition (local, not deployed)
+
+The new **five-argument ANN overload** takes its result bound from SQL:
+
+```sql
+SELECT id, _distance
+FROM vector_search_ann('documents', 'embedding', [1.0, 0.0], 'cosine', 8)
+WHERE category = 'science'
+ORDER BY _distance
+LIMIT 5 OFFSET 2;
+```
+
+Here `8` is `nprobes`, not a result count. The analyzer validates the complete
+query shape and binds native `nearest(OFFSET + LIMIT)`, applying supported
+source-column predicates with `prefilter(true)`. The executor requires an actual
+compatible native ANN index plan; it never silently substitutes exact search.
+Unindexed appended fragments are included by the normal Lance fallback branch;
+deleted rows are masked on the pinned snapshot. ANN remains approximate and may
+return fewer eligible rows than requested.
+
+This initial overload accepts one source, direct column projections/aliases,
+row-local Boolean predicates from the existing vector-filter subset, a single
+`ORDER BY _distance ASC NULLS LAST`, and a literal finite bound with
+`OFFSET + LIMIT <= 10000`. It rejects missing LIMIT, aggregates, joins, computed
+projections, distance predicates, secondary tie sorts and unsupported predicates.
+Source table aliases/subquery boundaries are also deferred (column aliases are
+supported). Secondary tie ordering is deliberately deferred rather than claiming global tie
+stability over a truncated approximate candidate set. `LIMIT 0` produces no rows
+without consuming the source. Final SQL ordering/pagination are preserved; the
+scheduler revalidates decoded plans, including already-bound descriptors.
+
+Legacy **six/seven-argument** `vector_search_ann(..., k, metric, nprobes[, filter])`
+retains its existing internal top-k and post-top-k outer-WHERE semantics. Wire
+modes have distinct tags; a SQL-bounded ANN descriptor cannot masquerade as a
+legacy or full exact relation. This analyzer binds an explicit ANN query contract;
+it does not restore the removed scalar `distance()` placeholder.
+
+FTS keeps its full matching scored relation. SQL source predicates, `_score`
+filters, joins, ordering, LIMIT and OFFSET remain above native FTS. No native
+predicate/top-k pushdown is claimed: surviving rows keep the original snapshot's
+BM25 score rather than silently redefining corpus statistics. Tests compare score
+bits through both codecs before/after appends and deletes and retain old-snapshot
+results. Fuzzy coverage restrictions and manual index upkeep are unchanged.
+
+Validation: 90 Rust tests plus formatting, Clippy and build passed. An isolated
+local-storage Flight SQL → Ballista → Lance run completed **15 jobs**, including
+**3 worker-confirmed SQL-bounded ANN scans**, FTS score-preserving filtering and
+pagination, legacy ANN and append/delete behavior. Invalid ANN shapes failed at
+planning. Offline inline-embedding tests prove no inference during binding and
+one invocation per consumed search task. Evidence is retained in
+`.recovery-verification/search-relations/`; the live script is
+`crates/frontend/tests/search_relations.py`. Test services are stopped and their
+local catalog/state/shuffle removed. No PG, MinIO or provider API access, no
+persistent-service restart, and no commit were performed.
+
+After removing the experimental ordinary-table rewrite, local verification passed 76 workspace Rust tests (13 external opt-in tests ignored), clippy with warnings denied, formatting and the workspace build. Regression tests check that `distance` is unregistered, normal ordering/joins/aggregation still work, and explicit exact/ANN search, prefilters and lazy inline embeddings survive logical/physical codec round trips. This verification did not access PostgreSQL, MinIO or a paid provider, and did not restart the persistent services.
+
 ### Native exact vector search
 
 `vector_search` searches stored `FixedSizeList<Float32, D>` vectors through native Lance exact search on a Ballista executor. It does **not** call an embedding API or require an index. Index creation and maintenance are manual; IVF_FLAT ANN SQL is also available below.
@@ -467,7 +631,76 @@ Use the client `--update` flag for CREATE/INSERT and ordinary query mode for SEL
 
 The logical/physical codecs carry the query, pinned table version, metric and k. One whole-table task computes top-k across all fragments with `use_index(false)`, **even if a native ANN index already exists**. This is not fragment-parallel ANN or automatic index training. Appends/deletes are visible in fresh query sessions; already planned/prepared searches retain their pinned snapshot. Search does not publish a Lance version or create a control-plane write operation.
 
-**Filtering and ordering:** an outer `WHERE` filters the selected top-k; it does not search for k neighbors *within* that subset. Outer LIMIT is also applied afterward. No filter or limit pushdown is advertised. Use explicit `ORDER BY _distance, id` when ordering matters; ties at the k boundary are not promised deterministic. Projection, counts and joins are supported. SQL `embed(...)` as the query-vector argument, column/correlated query vectors, explicit prefiltered search, hybrid ranking and other ANN index families are not yet supported. Generate/store embeddings using the existing embedding path; literal-vector search provides the exact baseline before composing those operations.
+### Inline query embeddings (deployed and live-verified)
+
+```sql
+SELECT id, _distance
+FROM vector_search('documents', 'embedding',
+  embed('default', 'how to maintain running shoes'), 10, 'cosine')
+ORDER BY _distance, id;
+
+SELECT id, _distance
+FROM vector_search_ann('documents', 'embedding',
+  embed('default', 'how to maintain running shoes'), 10, 'cosine', 8)
+ORDER BY _distance, id;
+```
+
+The frontend binds the non-secret embedding profile and literal query text to the pinned search plan. No inference/cache/client initialization happens during planning or serialization. The single search task generates one query vector **when consumed on an executor**, reusing the existing shared PostgreSQL cache and provider limits, then runs native Lance exact/ANN search. Retries may repeat provider calls if no completed cache row exists; there is no provider-billing exactly-once claim. NULL/empty/oversized text is rejected, profile dimensions must match the vector column, and runtime vectors must be finite with nonzero cosine norm. Correlated document columns are not accepted as search-query text. Ordinary `SELECT id, embed('default', body) FROM documents` remains the batched per-document path.
+
+Profile settings come from `.env` (existing environment wins):
+
+```dotenv
+EMBEDDING_PROVIDER=openai
+EMBEDDING_MODEL=text-embedding-3-small
+EMBEDDING_DIMENSIONS=1536
+EMBEDDING_PROFILE_VERSION=1
+# OPENAI_API_KEY is a secret supplied on executors; never put it in SQL.
+```
+
+Only the `default` profile and OpenAI adapter are currently implemented (`text-embedding-3-small` / `text-embedding-3-large`). Changing `EMBEDDING_PROVIDER` alone does not implement another provider. Frontend/executors need matching profile settings and a coordinated restart after configuration changes. Cache identity includes provider/model/dimensions/version/mode/scope. Stored vectors do not automatically record or enforce their generating model: use the same model/preprocessing for document and query vectors, not merely the same dimension. No automatic re-embedding or migration occurs on configuration changes.
+
+Offline tests use deterministic inference with the real native Lance scanner and full logical/physical codec round trips for exact and ANN search, checking lazy single invocation, invalid inputs/responses, legacy literal plans and no inference during planning. After an approved matching-binary restart, paid live verification passed through Flight SQL → Ballista → Lance on MinIO: a cold inline query created its cache entry, L2/cosine/dot matched literal-vector and independent numerical baselines, and repeated inline IVF_FLAT search matched exact results with all partitions probed. The successful run used three unique short inputs, completed 19 jobs and confirmed ten native scans (two ANN); warm searches preserved cache vectors/timestamps and dataset versions. Both test table registrations and the three exact cache rows were removed, catalog listing restored and 158 committed/zero pending writes remained. An earlier attempt stopped after successful exact checks due to ADBC cursor reuse in the test harness; its three cache rows and registrations were also cleaned before the successful rerun. This is not an independently measured HTTP/billing request count. Evidence: ignored `.recovery-verification/inline-embedding-vector/a911a2c397624f61993bd81d141b8d9f/`, with matching binary hashes and worker logs in the parent directory. Reproduce only with paid-call approval:
+
+```bash
+ERICA_ALLOW_PAID_EMBEDDINGS=1 uv run --no-project \
+  --with adbc-driver-flightsql --with pyarrow --with 'psycopg[binary]' \
+  --with python-dotenv python crates/frontend/tests/inline_embedding_vector.py
+```
+
+**Filtering and ordering:** an outer `WHERE` filters the selected top-k; it does not search for k neighbors *within* that subset. Outer LIMIT is also applied afterward. No automatic outer-filter or limit pushdown is advertised. Use explicit `ORDER BY _distance, id` when ordering matters; ties at the k boundary are not promised deterministic. Projection, counts and joins are supported. The query-vector argument also accepts `embed('default', 'literal query text')`. Column/correlated query vectors, arbitrary query-vector expressions/subqueries, hybrid ranking and other ANN index families remain unsupported.
+
+### Explicit filtered vector search
+
+Pass a final **filter string** to restrict candidates *before* native top-k selection. With exact search this finds the nearest rows within the eligible subset, rather than filtering the table-wide top-k afterward:
+
+```sql
+-- Exact: nearest 5 engineering documents (when at least 5 eligible vectors exist).
+SELECT id, body, _distance
+FROM vector_search('documents', 'embedding', [1.0, 0.0], 5, 'l2',
+                   'category = ''engineering''')
+ORDER BY _distance, id;
+
+-- ANN: same eligible subset, with IVF probing still approximate.
+SELECT id, _distance
+FROM vector_search_ann('documents', 'embedding', [1.0, 0.0], 5, 'l2', 10,
+                       'category = ''engineering'' AND published = true')
+ORDER BY _distance, id;
+```
+
+These examples assume a two-dimensional vector column; supply the correct dimension for your table. The same final argument works with `embed('default', 'literal query text')`. Exact filtered syntax is `vector_search(table,column,query,k,metric,filter)` (metric is required when supplying a filter); ANN syntax is `vector_search_ann(table,column,query,k,metric,nprobes,filter)`. Calls without a filter retain their previous behavior.
+
+The filter is a non-NULL, nonempty string literal, at most 16384 UTF-8 bytes, parsed as one SQL expression against the **source table's schema**, then serialized as a validated DataFusion expression. Column comparisons, boolean operators, `IN`, `BETWEEN`, `LIKE`, null checks and casts are supported. UDF/function calls (including `embed` inside the predicate), aggregates, subqueries, variables, unknown columns and `_distance` are rejected. SQL quotes inside the string must be doubled. NULL/unknown predicate results are not matches. It is a query restriction, **not a tenant authorization or row-level-security mechanism**.
+
+Lance applies this expression with `prefilter(true)` on the pinned snapshot, including indexed and unindexed appended rows and current deletion masks. ANN remains approximate; filtering does not guarantee exact recall or k results at every probe setting. An additional outer `WHERE` still runs **after this subset's top-k**, and may reduce the returned row count. Prepared queries retain their pinned snapshot; issue a fresh query to see later writes. Search does not commit a table version.
+
+Validation covers full logical/physical codec round trips, filtered-vs-postfiltered results, empty/NULL predicates, malformed input/payloads, snapshot pinning, append/delete visibility, exact and indexed ANN paths, and lazy inline query embedding with deterministic inference. An isolated local-storage Flight SQL → Ballista → Lance run confirmed 13 explicit-prefilter native scans on executor PID `3372827`, with both exact and ANN operations and quoted string predicates; all expected query results and rejection checks passed. No paid inference, PostgreSQL or MinIO calls were used for that verification. Evidence is retained in ignored `.recovery-verification/vector-filter/`. This filtered-search change is **not yet rolled out to the persistent sandbox**; restart matching frontend, scheduler and executor binaries together before evaluating there.
+
+```sh
+FLIGHT_SQL_URI=http://127.0.0.1:59060 python3 crates/frontend/tests/vector_filter.py \
+  --executor-log /path/to/isolated-executor.log
+```
+
+HNSW and searching with a stored row's vector are deferred pending evaluation of this filtered-search slice.
 
 Validation:
 
@@ -479,7 +712,7 @@ FLIGHT_SQL_URI=http://127.0.0.1:57060 python3 crates/frontend/tests/vector.py \
 
 Local tests cover known distances for all three metrics, NULL rows, multi-fragment global top-k, postfilter/limit/join/count semantics, snapshot pinning, append/delete visibility, logical/physical codec validation, invalid inputs and exact results with a native index present. An isolated local-storage Flight SQL → Ballista → Lance run completed **14 jobs**, including **9 executor-confirmed exact scans**; evidence is retained in ignored `.recovery-verification/vector-exact/`. After an approved matching-binary restart, the same checks also passed on the main **MinIO/PostgreSQL-backed** cluster, with nine native exact scans confirmed on executor PID `3321800`. The fuzzy FTS regression passed too: the combined run reported 29 completed jobs and one expected fuzzy-coverage rejection, two registered executors, unchanged registered tables after cleanup, and 119 committed/zero pending write operations in the SQL view. No embedding API calls were made. Restart evidence, job records, test output and running-binary hashes are retained in ignored `.recovery-verification/vector-main/`. Restart matching frontend, scheduler and executor binaries together when changing the custom codec.
 
-Approved paid end-to-end verification also passed: executor-side `embed('default', body)` generated real OpenAI `text-embedding-3-small` vectors, `INSERT … SELECT` persisted them into Lance on MinIO, and exact searches over those stored vectors matched independently calculated L2/cosine/dot distances. The run used two distinct UUID-qualified short texts (plus a duplicate and NULL), produced 1536-dimensional vectors, completed 11 Ballista jobs and confirmed three native exact scans on a worker. A separate SQL query embedded the first text through the warm cache before supplying its vector literal to search; inline `embed(...)` inside `vector_search` remains unsupported. Stored vectors matched cache Float32 hashes, search left the table version/cache timestamps unchanged, both temporary table registrations and the two exact test cache rows were removed, and no pending writes remained. Raw vectors, reference distances, jobs, worker diagnostics and binary/script hashes are retained in ignored `.recovery-verification/embedding-vector/9fd015c489724441a48bd14dbc367ae5/`. DROP unregisters tables; it does not physically vacuum their files. Reproduce only with paid-call approval:
+Approved paid end-to-end verification also passed: executor-side `embed('default', body)` generated real OpenAI `text-embedding-3-small` vectors, `INSERT … SELECT` persisted them into Lance on MinIO, and exact searches over those stored vectors matched independently calculated L2/cosine/dot distances. The run used two distinct UUID-qualified short texts (plus a duplicate and NULL), produced 1536-dimensional vectors, completed 11 Ballista jobs and confirmed three native exact scans on a worker. That historical test used a separate SQL query to embed the first text through the warm cache before supplying its vector literal to search; it did not verify the subsequent inline-search implementation. Stored vectors matched cache Float32 hashes, search left the table version/cache timestamps unchanged, both temporary table registrations and the two exact test cache rows were removed, and no pending writes remained. Raw vectors, reference distances, jobs, worker diagnostics and binary/script hashes are retained in ignored `.recovery-verification/embedding-vector/9fd015c489724441a48bd14dbc367ae5/`. DROP unregisters tables; it does not physically vacuum their files. Reproduce only with paid-call approval:
 
 ```sh
 ERICA_ALLOW_PAID_EMBEDDINGS=1 uv run --no-project --with adbc-driver-flightsql \
@@ -588,6 +821,66 @@ with db.connect("grpc://127.0.0.1:50060", autocommit=True) as conn:
 
 Configure autocommit: there are no Flight SQL transactions. Standard metadata is also available via ADBC `adbc_get_objects`.
 
+## Manual table compaction
+
+The source implementation supports manual compaction through Flight SQL updates:
+
+```sql
+CALL compact_table('erica.public.events');
+CALL compact_table('erica.public.events', 1000000);
+```
+
+The optional target is a positive integer literal from `1` to `100000000` (default `1000000` rows per fragment). This is a fragment sizing target, not a guaranteed file byte size or hard limit. Eligible small fragments are rewritten/merged and eligible deletion-bearing fragments have deleted rows physically omitted from the **new** files. Live rows and schema are preserved. It does not sort or cluster rows, clean old versions, or delete files still used by old snapshots. Nothing runs automatically.
+
+**Initial safety boundary:** tables with any index metadata or stable row IDs are rejected before durable admission; the worker repeats the check. Do not drop useful indexes just to work around this restriction without considering rebuild cost. Indexed/stable-ID compaction requires a separate address-remapping and recovery design. This command is not a replacement for `optimize_fts_index` / `optimize_vector_index`.
+
+The command uses the normal per-table write lane, durable intent/request identity, Ballista codecs, executor execution and fixed-version recovery/fencing. It is **one executor task** per table, not a distributed rewrite across executors. Native `plan_compaction` / task execution stages files; one tagged `Rewrite` transaction publishes them. We deliberately do not call native `commit_compaction`, whose fragment-ID reservation can publish an additional version. The restricted unindexed, non-stable-ID path lets the final transaction allocate fragment IDs atomically. A successful no-op records a tagged empty Append in the same next-version slot. The affected-row count is `0` (maintenance, not DML), not the number of rows rewritten. Replaying the same bound operation does not compact again; a newly submitted operation may create a new no-op version.
+
+Validation: local SQL lifecycle, deletion materialization, full logical/physical codec round trips, both publication/fence race orders, lost replies, unpublished fences and replay are covered by Rust tests. An isolated local Flight SQL → Ballista → executor run reduced two fragments to one at version `4 → 5`, preserved the two remaining rows, verified no-op publication and indexed-table rejection without a write barrier: **14 completed jobs, zero failed**. Evidence: `.recovery-verification/compaction/`; rerun against matching servers with `python3 crates/frontend/tests/compaction.py` (optional `FLIGHT_SQL_URI`). A subsequent isolated MinIO/PostgreSQL run also passed compaction and sorted rewrite through Ballista (see the maintenance verification report below). The running main cluster has **not** been restarted to deploy these additions.
+
+## Manual sorted fragment rewrite
+
+```sql
+CALL rewrite_table('erica.public.events', 'event_time');
+CALL rewrite_table('erica.public.events', 'event_time', 1000000);
+```
+
+This **whole-table rewrite** uses native Lance `Scanner.order_by` (one stored column, ascending, NULLs last), stages replacement fragments, and publishes **one guarded Rewrite**. It preserves schema/live rows and materializes deletion masks into new files. The optional fragment row target has the same bounds as compaction. Supported sort columns: Int32, Int64, Float32, Float64, Utf8 and Boolean. Multi-column, descending and Z-order clustering are not implemented; no persistent clustering declaration is installed. SQL reads still need `ORDER BY` for a guaranteed result order: Ballista can return fragments out of storage order.
+
+The same unindexed/non-stable-ID restrictions, write lane, durable identity, replay/fence rules and maintenance count `0` apply. This is one executor per table, not parallel distributed sorting; native sorting can require substantial memory/spill resources and must consume the input before returning sorted rows. Old files remain available to retained snapshots. Failed or fenced staging can leave orphan files; it is not safe to delete them blindly.
+
+## Offline retention and orphan cleanup
+
+Cleanup deletes storage objects and is **irreversible**. It is deliberately not an online SQL command: a manifest fence cannot stop an old reader or file-deletion task. Stop the normal frontend, stop/quiesce all executors, readers and external SDK writers, and use the **same catalog root and control database / local state directory**. Root ownership prevents a second participating frontend; it does not stop external clients or old workers. Explicit quiescence confirmation is an operator assertion, not automatic distributed fencing.
+
+```sh
+# Read-only preview (default 30 days; minimum 7).
+frontend --catalog-root "$CATALOG_ROOT" \
+  --cleanup-table erica.public.events --retain-days 30
+
+# Delete eligible old versions and unreferenced files after reviewing preview.
+frontend --catalog-root "$CATALOG_ROOT" \
+  --cleanup-table erica.public.events --retain-days 30 \
+  --execute-cleanup --confirm-quiescent
+
+# Orphan-only: retain every manifest version; remove eligible abandoned files.
+frontend --catalog-root "$CATALOG_ROOT" \
+  --cleanup-table erica.public.events --orphans-only \
+  --execute-cleanup --confirm-quiescent
+```
+
+Local mode also needs `--state-dir /same/persistent/state`. The frontend loads its normal `.env` / control configuration; no separate server runs during these commands. JSON reports list protected/eligible versions, estimated bytes/versions, native candidate paths (possibly truncated), warnings, removed bytes and failed deletes. Execution recalculates candidates; a changed dataset generation or version is rejected.
+
+Safety and limitations:
+
+- Preserve version 1 (dataset identity), latest, native tags, and every transaction with an `erica.*` property **plus its read version**. Missing transaction evidence fails closed. Cleanup cannot erase recovery/idempotency evidence just because it is old. For lakehouse-written tables this can retain most history and substantially limit reclaimed space.
+- `--retain-days` controls old manifest eligibility, not a universal file-age override. Native Lance keeps its separate safety window for unverified files; recent staged files are not forcibly removed. Orphan-only retains all snapshots and removes only unreferenced eligible files inside this dataset.
+- No branch-cascade cleanup, arbitrary directory sweeping, or garbage collection of datasets unregistered by `DROP TABLE`. This is not secure erasure of deleted rows from all history.
+- Before deletion, persist an opaque **global write barrier**. Only complete success clears it; partial deletion, storage error or a crash leaves it pending. Ordinary writes then remain blocked. Automatic `--recover-write` cannot resolve this operation: establish quiescence and investigate the partial deletion before any operator repair. Do not delete/edit the journal as a shortcut.
+- Preview is read-only and does not create a write operation. Nothing runs on a timer; no automatic compaction, sorting, retention or orphan sweeping is enabled.
+
+Validation: 109 local Rust tests pass (13 external opt-ins ignored), including sorted storage order/deletions/empty tables, both publication/fence race orders, replay, deletion of an aged unprotected snapshot, preservation of native tags and recovery evidence, dataset-replacement rejection, aged/recent orphan handling, and a pending cleanup barrier surviving restart. An isolated local Flight SQL → Ballista test verified rewrite, indexed-table rejection without a barrier, actual offline preview/retention/orphan commands, owner exclusion, and successful reads/writes after reopening. Evidence: `.recovery-verification/maintenance/` and [maintenance verification](docs/architecture/MAINTENANCE_VERIFICATION.md). A subsequent isolated MinIO/PostgreSQL run passed compaction, sorted rewrite, offline preview/cleanup, ownership exclusion and reads/writes after reopening: **16 completed jobs, zero failed; 13 committed control operations**. The initial remote cleanup reclaimed zero bytes because every fresh snapshot was protected. A separately approved synthetic aged MinIO fixture then proved actual retention deletion: **three objects / 739 bytes removed**, nine protected/live objects unchanged, no failed deletes. The test backdated only disposable manifest timestamps; production policy and S3 object timestamps were unchanged. Unverified aged-orphan deletion is still tested locally, not on MinIO. The test prefix and control rows were removed; main data/control state and services stayed unchanged. These additions are **not deployed** to the running main servers.
+
 ## Execution and handle semantics
 
 - Lance's Directory Namespace persists catalog metadata independently of the frontend.
@@ -667,3 +960,21 @@ The migration uses the official [`FlightSqlService`](https://docs.rs/arrow-fligh
 - An invalid table entry can currently prevent session creation because system-view discovery opens every table. Repair tooling is not implemented.
 
 See `RESEARCH.md` for broader DataFusion/Ballista/Lance research.
+
+## Source organization and coordinated planning
+
+Use [the pinned architecture baseline](docs/architecture/PINNED_BASELINE.md)
+and its [five-page Draw.io diagram](docs/architecture/lakehouse-baseline.drawio)
+as the reference for future work. See [the code map](docs/architecture/CODE_MAP.md)
+for module responsibilities and [architecture navigation](docs/architecture/README.md)
+for the shared query pipeline.
+`SearchBoundaryAnalyzer` validates ANN bounds per subtree, allowing independently
+bounded ANN results to join FTS, ordinary tables or other bounded ANN results.
+An outer limit never supplies a missing bound through a join. Existing exact
+fallbacks, FTS scoring, codec identities and write-recovery safeguards remain.
+
+The current source passed 101 local tests and strict workspace Clippy; 13
+external-service tests remained opt-in. Separate isolated MinIO/PostgreSQL
+verification and matching main-cluster deployment also passed, including mixed
+search joins, EXPLAIN, write/restart checks and ordinary joins. See the architecture
+verification reports for the bounded evidence; those runs made no paid-provider calls.

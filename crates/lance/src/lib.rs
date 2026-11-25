@@ -1,20 +1,29 @@
 //! Shared Lance integration. All services must install the same codecs.
 mod catalog;
-mod catalog_write;
-mod codec;
+mod maintenance;
 #[cfg(test)]
-mod commit_tests;
-mod compat;
-mod fts;
-mod mutation;
-mod outcome;
-mod provider;
-mod recovery;
-#[cfg(feature = "recovery-test-hooks")]
-mod recovery_test_hooks;
-mod scan;
+mod maintenance_tests;
+#[cfg(test)]
+mod minio_cleanup_tests;
+use catalog::write as catalog_write;
+pub use maintenance::{cleanup_table, prepare_cleanup, CleanupReport, CleanupTarget};
+mod codec;
+mod planning;
+mod search;
 mod storage;
-mod vector;
+mod table;
+mod write;
+
+use planning::{ann_planner, compat, vector_optimizer};
+use search::{fts, vector};
+use table::{provider, scan, unified_provider};
+#[cfg(feature = "recovery-test-hooks")]
+use write::recovery_test_hooks;
+#[cfg(test)]
+use write::{fencing_tests, minio_fencing_tests};
+use write::{mutation, outcome, recovery};
+
+pub use vector_optimizer::ExactVectorTopK;
 
 pub use catalog::{validate_schema, LanceCatalog, WriteOptions, DATABASE, DEFAULT_SCHEMA};
 pub use catalog_write::{
@@ -29,12 +38,9 @@ pub use recovery::{
     committed_rows, fence_write, prepare_write, resolve_write, WriteIntent, WriteKind,
     WriteResolution,
 };
-#[cfg(test)]
-mod fencing_tests;
-#[cfg(test)]
-mod minio_fencing_tests;
 pub use scan::LanceScan;
 pub use storage::storage_options;
+pub use unified_provider::LanceProvider;
 pub use vector::{register_vector, VectorTable};
 
 use datafusion::common::{DataFusionError, Result};

@@ -1,0 +1,312 @@
+//! Durable evidence and fixed-slot fencing for one pinned DML or index operation.
+//! Absence alone never proves failure. A tagged, data-preserving transaction
+//! must win the exact same atomic manifest slot as the old worker.
+use crate::{external, invalid, storage_options, LanceTable};
+use datafusion::{
+    common::Result,
+    datasource::{provider_as_source, source_as_provider},
+    logical_expr::LogicalPlan,
+};
+use lance_sdk::dataset::builder::DatasetBuilder;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WriteKind {
+    #[default]
+    Dml,
+    Index,
+    Catalog,
+    Compaction,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WriteIntent {
+    /// Old journal records default to DML; legacy index records had empty IDs
+    /// and remain deliberately unrecoverable rather than being upgraded.
+    #[serde(default)]
+    pub kind: WriteKind,
+    pub uri: String,
+    pub read_version: u64,
+    pub mutation_id: String,
+    /// First transaction UUID distinguishes a replacement dataset at the same URI.
+    pub creation_transaction: String,
+}
+
+/// Bind the logical target's identity before it is serialized/submitted. Normal
+/// unbound providers still generate a different ID for each physical mutation.
+pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option<WriteIntent>)> {
+    let LogicalPlan::Dml(dml) = &mut plan else {
+        if let LogicalPlan::TableScan(scan) = &plan {
+            let provider = source_as_provider(&scan.source)?;
+            if let Some(fts) = provider.downcast_ref::<crate::FtsTable>() {
+                if !fts.is_write() {
+                    return Ok((plan, None));
+                }
+                let mut fts = fts.clone();
+                fts.snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+                fts.snapshot.fixed_mutation_id = true;
+                let snapshot = &fts.snapshot;
+                let ds = DatasetBuilder::from_uri(&snapshot.uri)
+                    .with_version(snapshot.version)
+                    .with_storage_options(storage_options())
+                    .load()
+                    .await
+                    .map_err(external)?;
+                let creation = ds
+                    .read_transaction_by_version(1)
+                    .await
+                    .map_err(external)?
+                    .ok_or_else(|| invalid("Missing creation transaction"))?;
+                let intent = WriteIntent {
+                    kind: fts.write_kind(),
+                    uri: snapshot.uri.clone(),
+                    read_version: snapshot.version,
+                    mutation_id: snapshot.mutation_id.clone(),
+                    creation_transaction: creation.uuid,
+                };
+                fts.creation_transaction = Some(intent.creation_transaction.clone());
+                if let LogicalPlan::TableScan(scan) = &mut plan {
+                    scan.source = provider_as_source(Arc::new(fts));
+                }
+                return Ok((plan, Some(intent)));
+            }
+        }
+        return Ok((plan, None));
+    };
+    let provider = source_as_provider(&dml.target)?;
+    let unified = provider.downcast_ref::<crate::LanceProvider>();
+    let table = unified
+        .and_then(crate::LanceProvider::as_table)
+        .or_else(|| provider.downcast_ref::<LanceTable>())
+        .ok_or_else(|| invalid("Write target is not a Lance table"))?;
+    let mut table = table.clone();
+    table.snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+    table.snapshot.fixed_mutation_id = true;
+    let ds = DatasetBuilder::from_uri(&table.snapshot.uri)
+        .with_version(table.snapshot.version)
+        .with_storage_options(storage_options())
+        .load()
+        .await
+        .map_err(external)?;
+    let creation = ds
+        .read_transaction_by_version(1)
+        .await
+        .map_err(external)?
+        .ok_or_else(|| {
+            invalid("Missing creation transaction: cannot safely journal this dataset")
+        })?;
+    let intent = WriteIntent {
+        kind: WriteKind::Dml,
+        uri: table.snapshot.uri.clone(),
+        read_version: table.snapshot.version,
+        mutation_id: table.snapshot.mutation_id.clone(),
+        creation_transaction: creation.uuid,
+    };
+    dml.target = if unified.is_some() {
+        provider_as_source(Arc::new(crate::LanceProvider::table(table)))
+    } else {
+        provider_as_source(Arc::new(table))
+    };
+    Ok((plan, Some(intent)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteResolution {
+    Committed(u64),
+    Fenced,
+    Unresolved,
+}
+
+/// Positive proof only; foreign commits, missing history and replacement tables
+/// do not authorize a new write. Fences use a separate property, never a result ID.
+pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
+    crate::validate_uri(&intent.uri)?;
+    // Legacy index actions had no identity; never invent recovery evidence.
+    if intent.mutation_id.is_empty() {
+        return Ok(WriteResolution::Unresolved);
+    }
+    let candidate = intent
+        .read_version
+        .checked_add(1)
+        .ok_or_else(|| invalid("Version overflow"))?;
+    let ds = DatasetBuilder::from_uri(&intent.uri)
+        .with_storage_options(storage_options())
+        .load()
+        .await
+        .map_err(external)?;
+    let Some(creation) = ds.read_transaction_by_version(1).await.map_err(external)? else {
+        return Ok(WriteResolution::Unresolved);
+    };
+    if creation.uuid != intent.creation_transaction || ds.version_id() < candidate {
+        return Ok(WriteResolution::Unresolved);
+    }
+    let Some(tx) = ds
+        .read_transaction_by_version(candidate)
+        .await
+        .map_err(external)?
+    else {
+        return Ok(WriteResolution::Unresolved);
+    };
+    let Some(properties) = tx.transaction_properties else {
+        return Ok(WriteResolution::Unresolved);
+    };
+    if tx.read_version != intent.read_version {
+        return Ok(WriteResolution::Unresolved);
+    }
+    if properties.get("erica.fenced_mutation_id") == Some(&intent.mutation_id)
+        && matches!(&tx.operation, lance_table::transaction::Operation::Append { fragments } if fragments.is_empty())
+    {
+        return Ok(WriteResolution::Fenced);
+    }
+    if intent.kind == WriteKind::Catalog {
+        return Ok(
+            if matches!(
+                &tx.operation,
+                lance_table::transaction::Operation::Overwrite { .. }
+            ) && properties.get("erica.catalog_operation_id") == Some(&intent.mutation_id)
+            {
+                match properties.get("erica.rows") {
+                    Some(rows) => WriteResolution::Committed(rows.parse().map_err(external)?),
+                    None => WriteResolution::Unresolved,
+                }
+            } else {
+                WriteResolution::Unresolved
+            },
+        );
+    }
+    if intent.kind == WriteKind::Compaction {
+        let operation = matches!(
+            &tx.operation,
+            lance_table::transaction::Operation::Rewrite { .. }
+        ) || matches!(&tx.operation, lance_table::transaction::Operation::Append { fragments } if fragments.is_empty());
+        return Ok(
+            if operation
+                && properties.get("erica.compaction_operation_id") == Some(&intent.mutation_id)
+                && properties.get("erica.rows").map(String::as_str) == Some("0")
+            {
+                WriteResolution::Committed(0)
+            } else {
+                WriteResolution::Unresolved
+            },
+        );
+    }
+    if intent.kind == WriteKind::Index {
+        let index_operation = matches!(
+            &tx.operation,
+            lance_table::transaction::Operation::CreateIndex { .. }
+        ) || matches!(&tx.operation, lance_table::transaction::Operation::Append { fragments } if fragments.is_empty());
+        return Ok(
+            if index_operation
+                && properties.get("erica.index_operation_id") == Some(&intent.mutation_id)
+                && properties.get("erica.rows").map(String::as_str) == Some("0")
+            {
+                WriteResolution::Committed(0)
+            } else {
+                WriteResolution::Unresolved
+            },
+        );
+    }
+    if properties.get("erica.mutation_id") != Some(&intent.mutation_id) {
+        return Ok(WriteResolution::Unresolved);
+    }
+    match properties.get("erica.rows") {
+        Some(rows) => Ok(WriteResolution::Committed(rows.parse().map_err(external)?)),
+        None => Ok(WriteResolution::Unresolved),
+    }
+}
+
+pub async fn committed_rows(intent: &WriteIntent) -> Result<Option<u64>> {
+    Ok(match resolve_write(intent).await? {
+        WriteResolution::Committed(rows) => Some(rows),
+        _ => None,
+    })
+}
+
+/// Explicit operator recovery, not a timeout or a SQL retry. The old worker is
+/// restricted to read_version + 1 by FixedVersionCommit. An empty Append races
+/// it for that SAME immutable manifest. If our fence wins, every stale attempt
+/// loses that slot and is forbidden from rebasing to the following version.
+/// This is only valid with Erica's fixed-slot DML/index protocol and retained history.
+pub async fn fence_write(intent: &WriteIntent) -> Result<WriteResolution> {
+    fence_with_handler(intent, None).await
+}
+
+pub(crate) async fn fence_with_handler(
+    intent: &WriteIntent,
+    inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
+) -> Result<WriteResolution> {
+    use crate::mutation::FixedVersionCommit;
+    use lance_sdk::dataset::write::CommitBuilder;
+    use lance_table::{
+        io::commit::{ConditionalPutCommitHandler, RenameCommitHandler},
+        transaction::{Operation, Transaction},
+    };
+    uuid::Uuid::parse_str(&intent.mutation_id).map_err(external)?;
+    let outcome = resolve_write(intent).await?;
+    if outcome != WriteResolution::Unresolved {
+        return Ok(outcome);
+    }
+    let expected = intent
+        .read_version
+        .checked_add(1)
+        .ok_or_else(|| invalid("Version overflow"))?;
+    let latest = DatasetBuilder::from_uri(&intent.uri)
+        .with_storage_options(storage_options())
+        .load()
+        .await
+        .map_err(external)?;
+    let creation = latest
+        .read_transaction_by_version(1)
+        .await
+        .map_err(external)?;
+    if creation.is_none_or(|tx| tx.uuid != intent.creation_transaction) {
+        return Err(invalid("Dataset identity changed; cannot fence"));
+    }
+    // A foreign slot is not our recovery evidence. Preserve the barrier rather
+    // than changing a table on the basis of unrelated or incomplete history.
+    if latest.version_id() != intent.read_version {
+        return resolve_write(intent).await;
+    }
+    let inner = inner.unwrap_or_else(|| {
+        if intent.uri.starts_with("s3://") {
+            Arc::new(ConditionalPutCommitHandler)
+        } else {
+            Arc::new(RenameCommitHandler)
+        }
+    });
+    let handler = Arc::new(FixedVersionCommit { expected, inner });
+    let ds = DatasetBuilder::from_uri(&intent.uri)
+        .with_version(intent.read_version)
+        .with_storage_options(storage_options())
+        .with_commit_handler(handler.clone())
+        .load()
+        .await
+        .map_err(external)?;
+    let mut tx = Transaction::new(
+        intent.read_version,
+        Operation::Append { fragments: vec![] },
+        None,
+    );
+    tx.transaction_properties = Some(Arc::new(
+        [(
+            "erica.fenced_mutation_id".to_owned(),
+            intent.mutation_id.clone(),
+        )]
+        .into(),
+    ));
+    let attempt = CommitBuilder::new(Arc::new(ds))
+        .with_commit_handler(handler)
+        .with_max_retries(0)
+        .execute(tx)
+        .await;
+    // Never infer success/failure from the RPC. Read durable evidence even when
+    // the publish reply was lost. Read errors or foreign evidence stay blocked.
+    let outcome = resolve_write(intent).await?;
+    if outcome != WriteResolution::Unresolved {
+        return Ok(outcome);
+    }
+    if let Err(e) = attempt {
+        return Err(crate::outcome::write_error(e));
+    }
+    Ok(WriteResolution::Unresolved)
+}

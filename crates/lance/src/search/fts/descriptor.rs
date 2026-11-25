@@ -1,0 +1,288 @@
+#[allow(unused_imports)]
+use super::*;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum Operation {
+    Search {
+        column: String,
+        query: String,
+        #[serde(default)]
+        fuzziness: u32,
+    },
+    List,
+    ListVector,
+    Compact {
+        target_rows: u64,
+    },
+    SortedRewrite {
+        column: String,
+        target_rows: u64,
+    },
+    CreateVector {
+        column: String,
+        name: String,
+        partitions: usize,
+        metric: String,
+    },
+    Create {
+        column: String,
+        name: String,
+    },
+    DropVector {
+        name: String,
+    },
+    OptimizeVector {
+        name: String,
+    },
+    Drop {
+        name: String,
+    },
+    Optimize {
+        name: String,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtsTable {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) operation: Operation,
+    #[serde(default)]
+    pub(crate) creation_transaction: Option<String>,
+}
+impl FtsTable {
+    pub(super) fn new(snapshot: Snapshot, operation: Operation) -> Result<Self> {
+        snapshot.validate()?;
+        match &operation {
+            Operation::Search {
+                column,
+                query,
+                fuzziness,
+            } => {
+                if *fuzziness > 2 {
+                    return Err(invalid(
+                        "FTS fuzziness must be an integer literal from 0 to 2",
+                    ));
+                }
+                if query.trim().is_empty() {
+                    return Err(invalid("FTS query must not be empty"));
+                }
+                Self::text_column(&snapshot, column)?;
+                if snapshot
+                    .schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.name() == "_score")
+                {
+                    return Err(invalid("FTS requires a table without an _score column"));
+                }
+            }
+            Operation::CreateVector {
+                column,
+                name,
+                partitions,
+                metric,
+            } => {
+                Self::index_name(name)?;
+                let field = snapshot.schema.field_with_name(column)?;
+                if !matches!(field.data_type(), DataType::FixedSizeList(item, d) if item.data_type() == &DataType::Float32 && *d > 0)
+                {
+                    return Err(invalid(
+                        "Vector index requires a FixedSizeList<Float32, D> column",
+                    ));
+                }
+                if !(1..=65_536).contains(partitions)
+                    || !matches!(metric.as_str(), "l2" | "cosine" | "dot")
+                {
+                    return Err(invalid("IVF_FLAT requires num_partitions from 1 to 65536 and metric l2, cosine or dot"));
+                }
+            }
+            Operation::Create { column, name } => {
+                Self::text_column(&snapshot, column)?;
+                Self::index_name(name)?;
+            }
+            Operation::Drop { name }
+            | Operation::Optimize { name }
+            | Operation::DropVector { name }
+            | Operation::OptimizeVector { name } => Self::index_name(name)?,
+            Operation::SortedRewrite { column, .. } => {
+                if !matches!(
+                    snapshot.schema.field_with_name(column)?.data_type(),
+                    DataType::Int64
+                        | DataType::Int32
+                        | DataType::Float32
+                        | DataType::Float64
+                        | DataType::Utf8
+                        | DataType::Boolean
+                ) {
+                    return Err(invalid("Sorted rewrite requires an Int32/Int64, Float32/Float64, Utf8 or Boolean column"));
+                }
+                if let Operation::SortedRewrite { target_rows, .. } = &operation {
+                    if !(1..=100_000_000).contains(target_rows) {
+                        return Err(invalid("Rewrite target rows must be from 1 to 100000000"));
+                    }
+                }
+            }
+            Operation::Compact { target_rows } => {
+                if !(1..=100_000_000).contains(target_rows) {
+                    return Err(invalid(
+                        "Compaction target rows must be from 1 to 100000000",
+                    ));
+                }
+            }
+            Operation::List | Operation::ListVector => {}
+        }
+        let mut snapshot = snapshot;
+        if !snapshot.fixed_mutation_id {
+            snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
+        }
+        Ok(Self {
+            snapshot,
+            operation,
+            creation_transaction: None,
+        })
+    }
+    fn text_column(snapshot: &Snapshot, name: &str) -> Result<()> {
+        let field = snapshot.schema.field_with_name(name)?;
+        if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+            return Err(invalid("FTS column must be a text column"));
+        }
+        Ok(())
+    }
+    fn index_name(name: &str) -> Result<()> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(invalid(
+                "Index name must contain letters, digits or underscores",
+            ));
+        }
+        Ok(())
+    }
+    pub fn create(table: &LanceTable, column: String, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::Create { column, name })
+    }
+    pub fn create_vector(
+        table: &LanceTable,
+        column: String,
+        name: String,
+        partitions: usize,
+        metric: String,
+    ) -> Result<Self> {
+        Self::new(
+            table.snapshot.clone(),
+            Operation::CreateVector {
+                column,
+                name,
+                partitions,
+                metric,
+            },
+        )
+    }
+    pub fn drop_vector_index(table: &LanceTable, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::DropVector { name })
+    }
+    pub fn optimize_vector_index(table: &LanceTable, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::OptimizeVector { name })
+    }
+    pub fn drop_index(table: &LanceTable, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::Drop { name })
+    }
+    /// Read-only preflight before the frontend records a durable intent.
+    /// Execution repeats the check on the pinned dataset.
+    pub async fn check_compaction(table: &LanceTable) -> Result<()> {
+        let ds = DatasetBuilder::from_uri(&table.snapshot.uri)
+            .with_version(table.snapshot.version)
+            .with_storage_options(storage_options())
+            .load()
+            .await
+            .map_err(external)?;
+        if ds.manifest().uses_stable_row_ids() {
+            return Err(invalid(
+                "Compaction with stable row IDs is not yet supported",
+            ));
+        }
+        if ds.manifest().index_section.is_some()
+            || !ds.load_indices().await.map_err(external)?.is_empty()
+        {
+            return Err(invalid(
+                "Compaction currently requires a table without indexes",
+            ));
+        }
+        Ok(())
+    }
+    pub fn compact(table: &LanceTable, target_rows: u64) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::Compact { target_rows })
+    }
+    pub fn rewrite(table: &LanceTable, column: String, target_rows: u64) -> Result<Self> {
+        Self::new(
+            table.snapshot.clone(),
+            Operation::SortedRewrite {
+                column,
+                target_rows,
+            },
+        )
+    }
+    pub(crate) fn write_kind(&self) -> crate::WriteKind {
+        if matches!(
+            self.operation,
+            Operation::Compact { .. } | Operation::SortedRewrite { .. }
+        ) {
+            crate::WriteKind::Compaction
+        } else {
+            crate::WriteKind::Index
+        }
+    }
+    pub fn optimize(table: &LanceTable, name: String) -> Result<Self> {
+        Self::new(table.snapshot.clone(), Operation::Optimize { name })
+    }
+    pub(crate) fn is_search(&self) -> bool {
+        matches!(self.operation, Operation::Search { .. })
+    }
+
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::Compact { .. }
+                | Operation::SortedRewrite { .. }
+                | Operation::Create { .. }
+                | Operation::CreateVector { .. }
+                | Operation::Drop { .. }
+                | Operation::Optimize { .. }
+                | Operation::DropVector { .. }
+                | Operation::OptimizeVector { .. }
+        )
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        Self::new(self.snapshot.clone(), self.operation.clone()).map(|_| ())
+    }
+}
+#[async_trait]
+impl TableProvider for FtsTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::new(match &self.operation {
+            Operation::Search { .. } => {
+                let mut fields = self.snapshot.schema.fields().to_vec();
+                fields.push(Arc::new(Field::new("_score", DataType::Float32, true)));
+                Schema::new(fields)
+            }
+            Operation::List | Operation::ListVector => Schema::new(vec![
+                Field::new("index_name", DataType::Utf8, false),
+                Field::new("columns", DataType::Utf8, false),
+                Field::new("table_version", DataType::UInt64, false),
+                Field::new("indexed_rows", DataType::UInt64, false),
+                Field::new("unindexed_rows", DataType::UInt64, false),
+                Field::new("indexed_fragments", DataType::UInt64, false),
+                Field::new("unindexed_fragments", DataType::UInt64, false),
+            ]),
+            _ => Schema::new(vec![Field::new("count", DataType::UInt64, false)]),
+        })
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(FtsExec::new(self.clone(), projection.cloned())?))
+    }
+}

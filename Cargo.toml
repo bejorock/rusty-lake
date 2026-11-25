@@ -46,3 +46,11 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+# datafusion-proto 54.2's large recursive logical-plan match reserves ~193 KiB
+# per call at opt-level=0, overflowing a normal 2 MiB worker stack for modest
+# plans (including mixed-search EXPLAIN). Optimize this dependency only; keep
+# application debug/test behavior and normal thread stacks unchanged.
+# Package overrides on dev are inherited by test, including opt-level.
+[profile.dev.package.datafusion-proto]
+opt-level = 1

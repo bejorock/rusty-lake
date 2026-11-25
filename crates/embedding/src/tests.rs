@@ -1,6 +1,16 @@
 use super::*;
+use crate::{
+    cache,
+    codec::MAGIC,
+    provider::*,
+    udf::{output_type, udf},
+};
+use arrow::{array::Array, datatypes::DataType};
+use async_trait::async_trait;
+use datafusion::prelude::SessionContext;
 use provider::{validate_vectors, EmbeddingProvider};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[test]
 fn profile_and_cache_identity_are_complete() {

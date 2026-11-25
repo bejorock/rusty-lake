@@ -108,6 +108,48 @@ fn rows(batches: &[RecordBatch]) -> Vec<(i64, f32)> {
         .collect()
 }
 #[tokio::test]
+async fn vector_registration_keeps_normal_sql_and_has_no_distance_placeholder() {
+    let (_dir, catalog) = fixture().await;
+    let ctx = context(&catalog).await;
+    for sql in [
+        "SELECT distance(v, ARRAY[1.0,0.0]) FROM points",
+        "SELECT id FROM points ORDER BY distance(v, ARRAY[1.0,0.0]) LIMIT 2",
+    ] {
+        let error = ctx.sql(sql).await.unwrap_err().to_string();
+        assert!(error.contains("Invalid function 'distance'"), "{error}");
+    }
+    // Registration must not replace ordinary ordering, joins or aggregation.
+    for (sql, expected) in [
+        (
+            "SELECT id FROM points ORDER BY id DESC LIMIT 2 OFFSET 1",
+            vec![4, 3],
+        ),
+        (
+            "SELECT p.id FROM points p JOIN points q ON p.id=q.id WHERE p.id<=2 ORDER BY p.id",
+            vec![1, 2],
+        ),
+        (
+            "SELECT id FROM points GROUP BY id HAVING id=2 ORDER BY id",
+            vec![2],
+        ),
+    ] {
+        let batches = wire(&ctx, sql).await;
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn manual_ivf_flat_search_coverage_and_maintenance() {
     let (_dir, catalog) = fixture().await;
     let ctx = context(&catalog).await;
@@ -471,4 +513,133 @@ async fn pinned_search_survives_appends_deletes_and_validates_payloads() {
     )
     .await;
     assert_eq!(catalog.table("points").await.unwrap().version(), before);
+}
+
+#[tokio::test]
+async fn explicit_prefilter_selects_neighbors_inside_subset_and_roundtrips() {
+    let (_dir, catalog) = fixture().await;
+    let ctx = context(&catalog).await;
+    let query = "SELECT id,_distance FROM vector_search('points','v',[1,0],2,'l2','id IN (2,3)') ORDER BY _distance,id";
+    assert_eq!(rows(&wire(&ctx, query).await), vec![(2, 2.0), (3, 4.0)]);
+    // Outer filtering still applies AFTER the explicit subset's top-k.
+    assert!(rows(&wire(&ctx,"SELECT id,_distance FROM vector_search('points','v',[1,0],1,'l2','id IN (2,3)') WHERE id=3").await).is_empty());
+    for (predicate, expected) in [
+        ("id BETWEEN 2 AND 3 AND NOT (id = 3)", vec![(2, 2.0)]),
+        ("id IS NULL", vec![]),
+        ("false", vec![]),
+        ("v IS NOT NULL AND id >= 3", vec![(4, 1.0), (3, 4.0)]),
+    ] {
+        let sql = format!("SELECT id,_distance FROM vector_search('points','v',[1,0],2,'l2','{predicate}') ORDER BY _distance,id");
+        assert_eq!(rows(&wire(&ctx, &sql).await), expected);
+    }
+    let old = ctx
+        .sql(query)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    use lance_sdk::index::{vector::VectorIndexParams, DatasetIndexExt};
+    let table = catalog.table("points").await.unwrap();
+    let json = serde_json::to_value(
+        VectorTable::exact(&table, "v".into(), vec![1.0, 0.0], 2, "l2".into()).unwrap(),
+    )
+    .unwrap();
+    let mut ds = lance_sdk::Dataset::open(json["snapshot"]["uri"].as_str().unwrap())
+        .await
+        .unwrap();
+    ds.create_index(
+        &["v"],
+        lance_index::IndexType::Vector,
+        Some("filtered_idx".into()),
+        &VectorIndexParams::ivf_flat(1, "l2".try_into().unwrap()),
+        false,
+    )
+    .await
+    .unwrap();
+    context(&catalog)
+        .await
+        .sql("INSERT INTO points VALUES (6,[0.9,0.0])")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    context(&catalog)
+        .await
+        .sql("DELETE FROM points WHERE id=2")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ctx = context(&catalog).await;
+    let before = catalog.table("points").await.unwrap().version();
+    for function in ["vector_search", "vector_search_ann"] {
+        let probes = if function.ends_with("ann") { ",1" } else { "" };
+        // Includes unindexed appended id6, excludes deleted id2. Filter column
+        // isn't projected, so projection pruning must not remove it.
+        let sql = format!("SELECT id,_distance FROM {function}('points','v',[1,0],2,'l2'{probes},'id IN (2,3,6)') ORDER BY _distance,id");
+        let got = rows(&wire(&ctx, &sql).await);
+        assert_eq!(got.iter().map(|r| r.0).collect::<Vec<_>>(), vec![6, 3]);
+        assert!((got[0].1 - 0.01).abs() < 1e-6);
+        assert_eq!(got[1].1, 4.0);
+        for predicate in ["false", "id IS NULL", "id = 999"] {
+            let sql = format!("SELECT id,_distance FROM {function}('points','v',[1,0],2,'l2'{probes},'{predicate}')");
+            assert!(rows(&wire(&ctx, &sql).await).is_empty());
+        }
+    }
+    assert_eq!(
+        rows(&collect(old, ctx.task_ctx()).await.unwrap()),
+        vec![(2, 2.0), (3, 4.0)]
+    );
+    assert_eq!(catalog.table("points").await.unwrap().version(), before);
+    for predicate in [
+        "",
+        "id",
+        "unknown_col = 1",
+        "_distance < 1",
+        "id=1; DELETE FROM points",
+        "id = (SELECT 1)",
+        "random() > 0",
+        "embed(''default'',''x'') IS NOT NULL",
+        "count(*) > 0",
+    ] {
+        let sql = format!("SELECT * FROM vector_search('points','v',[1,0],2,'l2','{predicate}')");
+        assert!(ctx.sql(&sql).await.is_err(), "accepted {predicate}");
+    }
+    assert!(ctx
+        .sql("SELECT * FROM vector_search('points','v',[1,0],2,'l2',NULL)")
+        .await
+        .is_err());
+    assert!(ctx
+        .sql("SELECT * FROM vector_search('points','v',[1,0],2,'l2',42)")
+        .await
+        .is_err());
+    // Invalid serialized predicates are rejected, not silently ignored.
+    let mut value = json.clone();
+    value["prefilter"] = serde_json::json!([255, 255]);
+    let provider: VectorTable = serde_json::from_value(value).unwrap();
+    assert!(ctx
+        .read_table(Arc::new(provider))
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .is_err());
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("prefilter");
+    let provider: VectorTable = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        rows(
+            &ctx.read_table(Arc::new(provider))
+                .unwrap()
+                .select_columns(&["id", "_distance"])
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        )[0]
+        .0,
+        1
+    );
 }

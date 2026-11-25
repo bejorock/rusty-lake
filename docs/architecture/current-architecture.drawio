@@ -1,0 +1,174 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="1 Runtime — current implementation" id="1">
+    <mxGraphModel adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="1 Runtime — current implementation" style="text;html=1;fontSize=20;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="5" width="850" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="client" value="SQL clients&lt;br&gt;Rust CLI / ADBC" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#B8C0CC;" vertex="1" parent="1">
+          <mxGeometry x="340" y="60" width="200" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="fe" value="Frontend&lt;br&gt;Flight SQL / catalog / control" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="185" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="pg" value="PostgreSQL&lt;br&gt;Control ledger + owner&lt;br&gt;Embedding cache (separate role)" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F3EEFF;strokeColor=#B9A6F0;shape=cylinder3;size=10;" vertex="1" parent="1">
+          <mxGeometry x="20" y="185" width="220" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="sched" value="Scheduler&lt;br&gt;Ballista / DataFusion&lt;br&gt;physical plans and tasks" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="340" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="embed" value="Executor embedding module&lt;br&gt;SDK / cache-first / provider adapter" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="650" y="340" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="worker" value="Executor processes A / B&lt;br&gt;DataFusion + our execution nodes" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="495" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="api" value="OpenAI API&lt;br&gt;Embedding cache misses only" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#B8C0CC;" vertex="1" parent="1">
+          <mxGeometry x="650" y="495" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="sdk" value="Native Lance SDK&lt;br&gt;Inside executor process" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="650" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="s3" value="MinIO / S3&lt;br&gt;Catalog / tables / indices / versions" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F3EEFF;strokeColor=#B9A6F0;shape=cylinder3;size=10;" vertex="1" parent="1">
+          <mxGeometry x="650" y="650" width="220" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" source="client" target="fe" value="Flight SQL / Arrow" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge1" source="fe" target="sched" value="logical plan" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge2" source="sched" target="worker" value="tasks / status" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge3" source="worker" target="sdk" value="native calls" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge4" source="sdk" target="s3" value="read / commit" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge5" source="fe" target="pg" value="owner / ledger" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge6" source="worker" target="embed" value="embed()" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge7" source="embed" target="pg" value="cache" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge8" source="embed" target="api" value="HTTP on miss" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge9" source="fe" target="s3" value="catalog / DDL / ingest / recovery" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge10" source="worker" target="fe" value="Arrow results" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;dashed=1;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="Solid = main path; dashed = dependency / side path. Results return through frontend, not all through scheduler.&lt;br&gt;Source-code architecture, not a proposed redesign; latest search planning is local-verified, not fully rolled out.&lt;br&gt;All app servers stopped. Frontend also uses Lance SDK directly for catalog operations and recovery." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#FFF9DB;strokeColor=#E9D58A;" vertex="1" parent="1">
+          <mxGeometry x="20" y="800" width="850" height="110" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="2 Query — planning to execution" id="2">
+    <mxGraphModel adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="2 Query — planning to execution" style="text;html=1;fontSize=20;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="5" width="850" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="sql" value="Frontend: Flight SQL&lt;br&gt;Input: SQL string" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="30" y="70" width="210" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="df" value="DataFusion SQL planner&lt;br&gt;Output: logical plan tree" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#B8C0CC;" vertex="1" parent="1">
+          <mxGeometry x="330" y="70" width="230" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="src" value="Catalog + search functions&lt;br&gt;catalog.rs / fts.rs / vector.rs&lt;br&gt;Supply provider + schema" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="205" width="230" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="rule" value="Our analyzer / optimizer&lt;br&gt;ann_planner.rs&lt;br&gt;vector_optimizer.rs" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="650" y="70" width="220" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="wire" value="Scheduler: decode + revalidate&lt;br&gt;codec.rs / compat.rs" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="650" y="370" width="220" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="phy" value="DataFusion physical planning&lt;br&gt;provider.scan() returns&lt;br&gt;ExecutionPlan node" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="370" width="230" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="task" value="Ballista scheduler&lt;br&gt;stages and task assignments" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#B8C0CC;" vertex="1" parent="1">
+          <mxGeometry x="30" y="370" width="210" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="decode" value="Executor: decode task&lt;br&gt;codec.rs" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="30" y="650" width="210" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="run" value="Execute DataFusion operators&lt;br&gt;plus native Lance nodes" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#EEF4FF;strokeColor=#9DB8F2;" vertex="1" parent="1">
+          <mxGeometry x="330" y="650" width="230" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="result" value="Arrow record batches&lt;br&gt;Result stream to frontend" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F3EEFF;strokeColor=#B9A6F0;shape=cylinder3;size=10;" vertex="1" parent="1">
+          <mxGeometry x="650" y="650" width="220" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" source="sql" target="df" value="SQL" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge1" source="src" target="df" value="source + schema" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge2" source="df" target="rule" value="logical tree" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge3" source="rule" target="wire" value="encoded logical plan" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge4" source="wire" target="phy" value="validated tree" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge5" source="phy" target="task" value="physical tree" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge6" source="task" target="decode" value="task plan bytes" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge7" source="decode" target="run" value="execution tree" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="edge8" source="run" target="result" value="stream" edge="1" parent="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#8A94A6;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="note" value="Blue = our integration (sometimes calling upstream engine); gray = upstream engine directly.&lt;br&gt;Rules transform logical trees; provider.scan() returns a physical plan, NOT rows.&lt;br&gt;FTS keeps SQL filter/order/limit above its native scored relation. Shared crates/lance is a library, not a server." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#FFF9DB;strokeColor=#E9D58A;" vertex="1" parent="1">
+          <mxGeometry x="20" y="800" width="850" height="110" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="Coordinated query foundation" id="3">
+<mxGraphModel adaptiveColors="auto"><root><mxCell id="0" /><mxCell id="1" parent="0" />
+<mxCell id="title" value="3 Coordinated foundation — one query pipeline" style="text;html=1;fontSize=22;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="20" y="10" width="1120" height="40" as="geometry" /></mxCell>
+<mxCell id="legend" value="OWNERSHIP: BLUE = DataFusion · PURPLE = Ballista · GREEN = our code · GRAY = native SDK&lt;br&gt;Locally implemented and tested; application servers remain stopped." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#9CA3AF;" vertex="1" parent="1"><mxGeometry x="20" y="55" width="1145" height="60" as="geometry" /></mxCell>
+<mxCell id="input" value="SQL: ordinary tables, FTS, exact vectors, ANN — including mixed sources" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#9CA3AF;" vertex="1" parent="1"><mxGeometry x="30" y="145" width="630" height="60" as="geometry" /></mxCell>
+<mxCell id="logical" value="1 · DATAFUSION — one complete logical tree&lt;br&gt;&lt;b&gt;SessionState::create_logical_plan / statement_to_plan → SqlToRel&lt;/b&gt;&lt;br&gt;Owns Join / Filter / Projection / Sort / Limit composition." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E3F2FD;strokeColor=#1976D2;" vertex="1" parent="1"><mxGeometry x="30" y="250" width="630" height="110" as="geometry" /></mxCell>
+<mxCell id="bind" value="OUR CODE — entry and source binding during stage 1&lt;br&gt;&lt;b&gt;App::session · read_query&lt;/b&gt;&lt;br&gt;&lt;b&gt;CatalogSchema::table · FtsFunction::call_with_args&lt;br&gt;VectorFunction::call_with_args · LanceProvider&lt;/b&gt;&lt;br&gt;Supply source schemas and pinned descriptors.&lt;br&gt;Delegates are not separate whole-query planners." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E8F5E9;strokeColor=#388E3C;" vertex="1" parent="1"><mxGeometry x="720" y="225" width="445" height="155" as="geometry" /></mxCell>
+<mxCell id="analyze" value="2 · DATAFUSION — analyzer pipeline&lt;br&gt;&lt;b&gt;AnalyzerRule&lt;/b&gt; framework and built-in rules&lt;br&gt;Visits / validates / resolves the complete logical tree.&lt;br&gt;Runs our registered search-boundary rule alongside engine rules." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E3F2FD;strokeColor=#1976D2;" vertex="1" parent="1"><mxGeometry x="30" y="415" width="630" height="115" as="geometry" /></mxCell>
+<mxCell id="boundary" value="OUR CODE — local search-boundary validation&lt;br&gt;&lt;b&gt;SearchBoundaryAnalyzer::analyze&lt;/b&gt; [IMPLEMENTED]&lt;br&gt;Bind each ANN subtree independently.&lt;br&gt;Bounded ANN results can join FTS / ordinary / other ANN.&lt;br&gt;Never infer a bound through a join or alias.&lt;br&gt;Dedicated logical node remains optional." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=2;" vertex="1" parent="1"><mxGeometry x="720" y="405" width="445" height="155" as="geometry" /></mxCell>
+<mxCell id="opt" value="3 · DATAFUSION — logical optimizer pipeline&lt;br&gt;&lt;b&gt;OptimizerRule&lt;/b&gt; framework and built-in rules&lt;br&gt;Optimize the shared tree with semantic guarantees.&lt;br&gt;Our registered rules may transform eligible subtrees." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E3F2FD;strokeColor=#1976D2;" vertex="1" parent="1"><mxGeometry x="30" y="605" width="630" height="115" as="geometry" /></mxCell>
+<mxCell id="physical" value="4 · DATAFUSION — whole-tree physical planning&lt;br&gt;&lt;b&gt;DefaultPhysicalPlanner::create_physical_plan&lt;/b&gt;&lt;br&gt;Build standard join / filter / projection / sort / limit operators.&lt;br&gt;Request physical source subplans from our provider." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E3F2FD;strokeColor=#1976D2;" vertex="1" parent="1"><mxGeometry x="30" y="775" width="630" height="120" as="geometry" /></mxCell>
+<mxCell id="example" value="OUR CODE — physical source / extension adapters&lt;br&gt;&lt;b&gt;LanceProvider::scan → LanceScan / FtsExec / VectorExec&lt;/b&gt;&lt;br&gt;Supply source subplans, not whole-query planners.&lt;br&gt;&lt;b&gt;ExtensionPlanner::plan_extension&lt;/b&gt; [CONDITIONAL PROPOSAL]&lt;br&gt;Only if we introduce a dedicated logical search node.&lt;br&gt;Engine joins combine these source subplans." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E8F5E9;strokeColor=#388E3C;" vertex="1" parent="1"><mxGeometry x="720" y="765" width="445" height="150" as="geometry" /></mxCell>
+<mxCell id="distribute" value="5 · BALLISTA — distributed scheduling / execution plumbing&lt;br&gt;Scheduler: stage boundaries, exchanges, task assignment.&lt;br&gt;Executor processes: decode and launch assigned physical plans.&lt;br&gt;There is no separate FTS scheduler or vector scheduler." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F3E5F5;strokeColor=#8E24AA;" vertex="1" parent="1"><mxGeometry x="30" y="960" width="630" height="120" as="geometry" /></mxCell>
+<mxCell id="runtime" value="6 · DATAFUSION — execute physical operator trees&lt;br&gt;&lt;b&gt;ExecutionPlan::execute(partition, context)&lt;/b&gt;&lt;br&gt;Run standard operators and invoke our custom operators.&lt;br&gt;Produce Arrow record-batch streams; Ballista transports&lt;br&gt;distributed results and our Flight SQL service returns them." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E3F2FD;strokeColor=#1976D2;" vertex="1" parent="1"><mxGeometry x="30" y="1130" width="630" height="130" as="geometry" /></mxCell>
+<mxCell id="contracts" value="OUR CODE — wire contracts and engine registration&lt;br&gt;&lt;b&gt;LogicalCodec · PhysicalCodec&lt;/b&gt;&lt;br&gt;&lt;b&gt;scheduler_session_state&lt;/b&gt;&lt;br&gt;Register matching rules and preserve schema / snapshot / search&lt;br&gt;semantics through scheduler reanalysis and task serialization." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E8F5E9;strokeColor=#388E3C;" vertex="1" parent="1"><mxGeometry x="720" y="955" width="445" height="130" as="geometry" /></mxCell>
+<mxCell id="files" value="CODE ANCHORS (repository-relative)&lt;br&gt;Entry: crates/frontend/src/configuration/app.rs; Flight SQL: crates/frontend/src/flight/&lt;br&gt;Binding: crates/lance/src/catalog/registration.rs; table/unified_provider.rs; search/{fts,vector}/function*.rs&lt;br&gt;Rules: crates/lance/src/planning/{ann_planner,vector_optimizer,compat}.rs&lt;br&gt;Execution: crates/lance/src/table/scan.rs; search/{fts,vector}/execution.rs; codecs: crates/lance/src/codec/&lt;br&gt;&lt;b&gt;See docs/architecture/CODE_MAP.md. Locally verified; no deployment, cloud calls or commit.&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#9CA3AF;" vertex="1" parent="1"><mxGeometry x="30" y="1430" width="1135" height="145" as="geometry" /></mxCell>
+<mxCell id="e1" edge="1" parent="1" source="input" target="logical" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e2" edge="1" parent="1" source="logical" target="analyze" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e3" edge="1" parent="1" source="analyze" target="opt" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e4" edge="1" parent="1" source="opt" target="physical" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e5" edge="1" parent="1" source="physical" target="distribute" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e6" edge="1" parent="1" source="distribute" target="runtime" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e7" edge="1" parent="1" source="bind" target="logical" value="source binding" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e8" edge="1" parent="1" source="boundary" target="analyze" value="registered rule" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="e9" edge="1" parent="1" source="example" target="physical" value="source subplans" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell>
+<mxCell id="our_opt" vertex="1" parent="1" value="OUR CODE — native search optimization&lt;br&gt;&lt;b&gt;ExactVectorTopK::rewrite&lt;/b&gt;&lt;br&gt;Optional safe native top-k; full exact fallback otherwise.&lt;br&gt;Preserve FTS scores and surrounding joins / limits.&lt;br&gt;Never truncate across joins without equivalence proof." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E8F5E9;strokeColor=#388E3C;"><mxGeometry as="geometry" x="720" y="600" width="445" height="125" /></mxCell><mxCell id="our_runtime" vertex="1" parent="1" value="OUR CODE — custom source execution&lt;br&gt;&lt;b&gt;LanceScan::execute · FtsExec::execute · VectorExec::execute&lt;/b&gt;&lt;br&gt;Invoke native SDK operations with pinned descriptors.&lt;br&gt;Ordinary reads: fragment partitions.&lt;br&gt;Current FTS / vector sources: whole-table search partitions.&lt;br&gt;Composability does not imply multi-host native search." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#E8F5E9;strokeColor=#388E3C;"><mxGeometry as="geometry" x="720" y="1125" width="445" height="145" /></mxCell><mxCell id="sdk" vertex="1" parent="1" value="NATIVE DEPENDENCIES (not our implementation)&lt;br&gt;Official Lance SDK: scan / full_text_search / nearest / distance execution&lt;br&gt;Apache Arrow: schemas, arrays and record batches. No SDK fork proposed." style="rounded=1;whiteSpace=wrap;html=1;fontSize=14;fillColor=#F2F4F7;strokeColor=#9CA3AF;"><mxGeometry as="geometry" x="30" y="1310" width="1135" height="80" /></mxCell><mxCell id="e10" edge="1" parent="1" source="our_opt" target="opt" value="registered rule" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="e11" edge="1" parent="1" source="contracts" target="distribute" value="codecs + registration" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="e12" edge="1" parent="1" source="our_runtime" target="runtime" value="custom operators" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;dashed=1;"><mxGeometry relative="1" as="geometry" /></mxCell><mxCell id="e13" edge="1" parent="1" source="runtime" target="sdk" value="native calls through our operators" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#8A94A6;"><mxGeometry relative="1" as="geometry" /></mxCell></root></mxGraphModel>
+  </diagram>
+</mxfile>

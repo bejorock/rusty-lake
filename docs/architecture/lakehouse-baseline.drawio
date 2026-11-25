@@ -1,0 +1,382 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net" version="24.7.17" type="device">
+  <diagram id="baseline-runtime" name="1 · Lakehouse overview">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1000" pageHeight="900" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="1 · Lakehouse overview" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=24;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="20" width="920" height="40" />
+        </mxCell>
+        <mxCell id="subtitle" value="Pinned baseline v1 · implemented and live-verified · 25 Nov 2026 · color indicates ownership, not separate query engines" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=15;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="65" width="920" height="50" />
+        </mxCell>
+        <mxCell id="client" value="SQL clients / ADBC&lt;br&gt;Arrow Flight SQL" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="340" y="125" width="280" height="65" />
+        </mxCell>
+        <mxCell id="front" value="Frontend process · our service" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="225" width="580" height="185" />
+        </mxCell>
+        <mxCell id="api" value="Flight SQL + catalog&lt;br&gt;One DataFusion query tree" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="front">
+          <mxGeometry as="geometry" x="20" y="55" width="260" height="90" />
+        </mxCell>
+        <mxCell id="control" value="Write admission / recovery&lt;br&gt;Single active owner per root" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="front">
+          <mxGeometry as="geometry" x="310" y="55" width="250" height="90" />
+        </mxCell>
+        <mxCell id="pg" value="PostgreSQL control&lt;br&gt;Durable intents + outcomes" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;shape=cylinder3;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="280" width="240" height="90" />
+        </mxCell>
+        <mxCell id="frontsdk" value="Frontend native Lance SDK&lt;br&gt;Catalog publish / recovery" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="450" width="240" height="90" />
+        </mxCell>
+        <mxCell id="scheduler" value="Ballista scheduler&lt;br&gt;Physical plans → stages/tasks" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F3E5F5;strokeColor=#8E24AA;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="460" width="260" height="80" />
+        </mxCell>
+        <mxCell id="workers" value="Executor processes × N&lt;br&gt;DataFusion operators + our nodes" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F3E5F5;strokeColor=#8E24AA;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="460" width="280" height="80" />
+        </mxCell>
+        <mxCell id="sdk" value="Native Lance SDK&lt;br&gt;Read, search, atomic publish" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="600" width="280" height="70" />
+        </mxCell>
+        <mxCell id="minio" value="MinIO / object storage&lt;br&gt;Lance data, indexes, manifests" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;shape=cylinder3;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="600" width="240" height="90" />
+        </mxCell>
+        <mxCell id="return" value="Arrow results → frontend&lt;br&gt;→ Flight SQL client" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="600" width="260" height="70" />
+        </mxCell>
+        <mxCell id="e1" value="SQL / Arrow" source="client" target="api" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e2" value="logical plan" source="api" target="scheduler" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e3" value="tasks" source="scheduler" target="workers" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e4" value="" source="workers" target="sdk" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e5" value="read / publish" source="sdk" target="minio" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e6" value="Arrow batches" source="workers" target="return" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e7" value="writes" source="api" target="control" parent="front" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e8" value="journal / ownership" source="control" target="pg" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e9" value="catalog / recovery" source="control" target="frontsdk" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e10" value="publish / inspect" source="frontsdk" target="minio" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="footer" value="BLUE DataFusion · PURPLE Ballista · GREEN our adapters · GRAY clients / native storage / SDK&lt;br&gt;Queries and DML/index writes use workers. Catalog DDL, create-ingestion and recovery also publish directly from frontend. Embeddings are optional: see page 5." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FFF9DB;strokeColor=#C9A227;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="790" width="920" height="85" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="baseline-query" name="2 · One coordinated query pipeline">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1000" pageHeight="900" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="2 · One coordinated query pipeline" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=24;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="20" width="920" height="40" />
+        </mxCell>
+        <mxCell id="subtitle" value="One SQL tree joins normal tables, FTS and vector relations. A provider describes a source; it does not plan the whole query." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=15;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="65" width="920" height="50" />
+        </mxCell>
+        <mxCell id="sql" value="1. SQL → whole LogicalPlan&lt;br&gt;DataFusion SQL planner" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="140" width="260" height="80" />
+        </mxCell>
+        <mxCell id="bind" value="2. Bind sources&lt;br&gt;Catalog / FTS / vector functions" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="140" width="280" height="80" />
+        </mxCell>
+        <mxCell id="provider" value="Shared LanceProvider&lt;br&gt;Normal / FTS / vector descriptors" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="140" width="240" height="80" />
+        </mxCell>
+        <mxCell id="analyze" value="3. Validate local ANN bounds&lt;br&gt;SearchBoundaryAnalyzer" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="300" width="260" height="85" />
+        </mxCell>
+        <mxCell id="opt" value="4. Optimize SQL tree&lt;br&gt;DF + optional ExactVectorTopK" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="300" width="280" height="85" />
+        </mxCell>
+        <mxCell id="wire" value="5. Versioned logical codec&lt;br&gt;Scheduler revalidates bounds" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="300" width="240" height="85" />
+        </mxCell>
+        <mxCell id="physical" value="6. Physical planning&lt;br&gt;DefaultPhysicalPlanner + scan()" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="460" width="240" height="80" />
+        </mxCell>
+        <mxCell id="sources" value="Source-specific plan nodes&lt;br&gt;LanceScan / FtsExec / VectorExec" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="460" width="280" height="80" />
+        </mxCell>
+        <mxCell id="tasks" value="7. Ballista stages / tasks&lt;br&gt;Physical codec → executors" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F3E5F5;strokeColor=#8E24AA;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="460" width="260" height="80" />
+        </mxCell>
+        <mxCell id="exec" value="8. Execute complete task tree&lt;br&gt;Join / filter / sort / source nodes" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="620" width="260" height="90" />
+        </mxCell>
+        <mxCell id="native" value="Native Lance → Arrow batches&lt;br&gt;Snapshot pinned per source" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="620" width="280" height="90" />
+        </mxCell>
+        <mxCell id="result" value="Frontend streams result&lt;br&gt;One Flight SQL response" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="620" width="240" height="90" />
+        </mxCell>
+        <mxCell id="e1" value="" source="sql" target="bind" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e2" value="" source="bind" target="provider" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e3" value="" source="bind" target="analyze" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e4" value="" source="analyze" target="opt" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e5" value="" source="opt" target="wire" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e6" value="" source="wire" target="physical" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e7" value="" source="physical" target="sources" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e8" value="" source="sources" target="tasks" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e9" value="" source="tasks" target="exec" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e10" value="" source="exec" target="native" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e11" value="" source="native" target="result" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e12" value="pinned source descriptor" source="provider" target="physical" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;dashed=1;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="footer" value="Ordinary reads partition by fragments. Each FTS/vector source currently has one whole-table search partition; independent sources can run on different executors.&lt;br&gt;Specialized reusable delegates remain beneath LanceProvider. No distance-placeholder function or three independent whole-query planners." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FFF9DB;strokeColor=#C9A227;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="790" width="920" height="85" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="baseline-mixed" name="3 · Mixed tables: what a join means">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1000" pageHeight="900" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="3 · Mixed tables: what a join means" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=24;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="20" width="920" height="40" />
+        </mxCell>
+        <mxCell id="subtitle" value="Example: find vector neighbors, match rust text, attach a normal-table label. Search results become ordinary relations in one SQL plan." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=15;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="65" width="920" height="50" />
+        </mxCell>
+        <mxCell id="ann" value="A · locally bounded ANN input" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="140" width="280" height="310" />
+        </mxCell>
+        <mxCell id="avec" value="vector_search_ann(points, v, q, l2, 4)&lt;br&gt;WHERE id ≥ 2" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="ann">
+          <mxGeometry as="geometry" x="20" y="55" width="240" height="95" />
+        </mxCell>
+        <mxCell id="abound" value="ORDER BY _distance&lt;br&gt;LIMIT 2" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="ann">
+          <mxGeometry as="geometry" x="20" y="190" width="240" height="75" />
+        </mxCell>
+        <mxCell id="e1" value="eligible → top 2" source="avec" target="abound" parent="ann" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="fts" value="B · scored text input" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="140" width="280" height="310" />
+        </mxCell>
+        <mxCell id="bfts" value="fts_search(docs, body, 'rust')&lt;br&gt;Native BM25 scores" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="fts">
+          <mxGeometry as="geometry" x="20" y="55" width="240" height="95" />
+        </mxCell>
+        <mxCell id="brows" value="Matching rows + _score&lt;br&gt;Scores retained through joins" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="fts">
+          <mxGeometry as="geometry" x="20" y="190" width="240" height="75" />
+        </mxCell>
+        <mxCell id="e2" value="" source="bfts" target="brows" parent="fts" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="ordinary" value="C · ordinary table input" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="680" y="140" width="280" height="310" />
+        </mxCell>
+        <mxCell id="ctable" value="labels table&lt;br&gt;id, label" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="ordinary">
+          <mxGeometry as="geometry" x="20" y="55" width="240" height="95" />
+        </mxCell>
+        <mxCell id="crows" value="Distributed fragment reads&lt;br&gt;Arrow rows" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="ordinary">
+          <mxGeometry as="geometry" x="20" y="190" width="240" height="75" />
+        </mxCell>
+        <mxCell id="e3" value="" source="ctable" target="crows" parent="ordinary" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="join" value="DataFusion JOIN by id&lt;br&gt;Executed inside Ballista task plans" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E3F2FD;strokeColor=#1976D2;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="340" y="510" width="320" height="80" />
+        </mxCell>
+        <mxCell id="output" value="Live-verified result: id / _score / label&lt;br&gt;2 / 0.35667497 / two&lt;br&gt;3 / 0.44839141 / three" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="340" y="640" width="320" height="105" />
+        </mxCell>
+        <mxCell id="e4" value="A rows" source="abound" target="join" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e5" value="B rows" source="brows" target="join" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e6" value="C rows" source="crows" target="join" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e7" value="" source="join" target="output" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="footer" value="Bound belongs to the ANN input, not to the outer join. A LIMIT above a join cannot legalize unbounded ANN.&lt;br&gt;Joining top-k results ≠ finding top-k after join-based eligibility. Two independent ANN inputs retain separate bounds; duplicate keys can multiply result rows." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FFF9DB;strokeColor=#C9A227;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="790" width="920" height="85" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="baseline-write" name="4 · Writes, ownership and recovery">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1000" pageHeight="900" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="4 · Writes, ownership and recovery" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=24;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="20" width="920" height="40" />
+        </mxCell>
+        <mxCell id="subtitle" value="PostgreSQL records intent and outcomes. Lance manifest publication is the durable evidence of storage commit. They are not one cross-system transaction." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=15;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="65" width="920" height="50" />
+        </mxCell>
+        <mxCell id="request" value="Write request&lt;br&gt;Optional stable request ID" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="140" width="260" height="80" />
+        </mxCell>
+        <mxCell id="admit" value="Admit + serialize&lt;br&gt;PG owner / table lane / barriers" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="140" width="280" height="80" />
+        </mxCell>
+        <mxCell id="pending" value="Persist PENDING intent&lt;br&gt;Identity + pinned dataset/version" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;shape=cylinder3;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="140" width="240" height="80" />
+        </mxCell>
+        <mxCell id="execute" value="Execute permitted operation&lt;br&gt;Worker DML/index or frontend catalog" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="300" width="240" height="90" />
+        </mxCell>
+        <mxCell id="commit" value="Lance atomic fixed-slot commit&lt;br&gt;Data + operation identity" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="300" width="280" height="90" />
+        </mxCell>
+        <mxCell id="ack" value="Persist COMMITTED outcome&lt;br&gt;Then acknowledge count" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="300" width="260" height="90" />
+        </mxCell>
+        <mxCell id="ambiguous" value="Lost reply / owner restart&lt;br&gt;Do NOT blindly rerun SQL" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FDECEC;strokeColor=#C9302C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="700" y="490" width="240" height="90" />
+        </mxCell>
+        <mxCell id="reconcile" value="Inspect Lance evidence&lt;br&gt;Same generation + operation ID" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="490" width="280" height="90" />
+        </mxCell>
+        <mxCell id="resolved" value="Proven commit → stored result&lt;br&gt;Proven fence → operation failed;&lt;br&gt;old publication attempt blocked" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="490" width="260" height="110" />
+        </mxCell>
+        <mxCell id="unresolved" value="Unresolved / legacy operation&lt;br&gt;Keep write barrier; no timed unlock" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FDECEC;strokeColor=#C9302C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="650" width="280" height="90" />
+        </mxCell>
+        <mxCell id="e1" value="" source="request" target="admit" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e2" value="" source="admit" target="pending" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e3" value="" source="pending" target="execute" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e4" value="" source="execute" target="commit" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e5" value="" source="commit" target="ack" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e6" value="uncertain" source="execute" target="ambiguous" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e7" value="" source="ambiguous" target="reconcile" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e8" value="proof / fence" source="reconcile" target="resolved" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e9" value="no safe proof" source="reconcile" target="unresolved" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="footer" value="One active frontend per exact root; not active-active. Request IDs deduplicate matching operations, not arbitrary SQL without IDs.&lt;br&gt;Owner-lock loss does not stop old workers. Supported fixed-slot fencing prevents stale publication; it is not a universal exactly-once guarantee. DROP unregisters; physical GC is separate." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FFF9DB;strokeColor=#C9A227;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="790" width="920" height="85" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="baseline-embedding" name="5 · Embeddings and extension boundaries">
+    <mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1000" pageHeight="900" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="5 · Embeddings and extension boundaries" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=24;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="20" width="920" height="40" />
+        </mxCell>
+        <mxCell id="subtitle" value="Optional server-side inference is separate from Lance vector storage/search. Literal-vector and FTS queries need no model API." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;text;fillColor=none;strokeColor=none;fontSize=15;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="65" width="920" height="50" />
+        </mxCell>
+        <mxCell id="sql" value="SQL embed(profile, text)&lt;br&gt;or inline vector query embedding" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="140" width="280" height="90" />
+        </mxCell>
+        <mxCell id="profile" value="Plan binds non-secret profile&lt;br&gt;Model / version / dimension / scope" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="140" width="280" height="90" />
+        </mxCell>
+        <mxCell id="worker" value="Worker execution only&lt;br&gt;Async batched UDF / query once" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F3E5F5;strokeColor=#8E24AA;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="680" y="140" width="280" height="90" />
+        </mxCell>
+        <mxCell id="cache" value="Shared PostgreSQL cache&lt;br&gt;Exact input + profile identity" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;shape=cylinder3;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="680" y="310" width="280" height="90" />
+        </mxCell>
+        <mxCell id="api" value="Provider adapter → SDK API&lt;br&gt;Only on coordinated cache miss" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="360" y="310" width="280" height="90" />
+        </mxCell>
+        <mxCell id="vectors" value="Validated Float32 vectors&lt;br&gt;Store in Lance / run native search" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="310" width="280" height="90" />
+        </mxCell>
+        <mxCell id="e1" value="" source="sql" target="profile" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e2" value="" source="profile" target="worker" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e3" value="lookup" source="worker" target="cache" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e4" value="miss" source="cache" target="api" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e5" value="validate / cache" source="api" target="vectors" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="e6" value="hit" source="cache" target="vectors" parent="1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontSize=13;endArrow=classic;strokeColor=#64748B;defaultLabelBackgroundColor=page;">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="principles" value="Pinned extension rules" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="490" width="920" height="250" />
+        </mxCell>
+        <mxCell id="p1" value="Keep protocol, planning,&lt;br&gt;execution and storage separate" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="principles">
+          <mxGeometry as="geometry" x="20" y="55" width="270" height="140" />
+        </mxCell>
+        <mxCell id="p2" value="Extend versioned codecs + tests&lt;br&gt;Preserve score / bound / snapshot&lt;br&gt;Use existing write recovery" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="principles">
+          <mxGeometry as="geometry" x="325" y="55" width="270" height="140" />
+        </mxCell>
+        <mxCell id="p3" value="Deferred, not implied:&lt;br&gt;automatic index upkeep / HNSW SQL&lt;br&gt;ANN over joined eligibility&lt;br&gt;production security hardening" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FFF9DB;strokeColor=#C9A227;strokeWidth=1.5;" vertex="1" parent="principles">
+          <mxGeometry as="geometry" x="630" y="55" width="270" height="140" />
+        </mxCell>
+        <mxCell id="footer" value="Cache hits do not expire by age; external retention can delete rows later. No API call during planning; no keys in SQL plans or metadata.&lt;br&gt;API retry/lost-response billing is not exactly-once. Current search is native Lance; model inference and SQL dialect are service integrations, not format features." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#FFF9DB;strokeColor=#C9A227;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry as="geometry" x="40" y="790" width="920" height="85" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

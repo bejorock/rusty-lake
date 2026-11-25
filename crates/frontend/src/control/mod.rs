@@ -1,0 +1,10 @@
+//! Durable write control: the ledger interface, its local/PostgreSQL backends,
+//! and the per-table write lanes that serialize a single frontend.
+pub(crate) mod journal;
+mod ledger;
+pub(crate) mod postgres;
+pub(crate) mod writes;
+
+pub(crate) use journal::Journal;
+pub(crate) use ledger::Control;
+pub(crate) use postgres::Postgres;
