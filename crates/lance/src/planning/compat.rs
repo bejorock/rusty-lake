@@ -83,6 +83,7 @@ pub fn scheduler_session_state(
 ) -> Result<datafusion::execution::SessionState> {
     let state = ballista_core::utils::default_session_builder(config)?;
     Ok(datafusion::execution::SessionStateBuilder::from(state)
+        .with_optimizer_rule(Arc::new(super::not_in::NullAwareAntiJoin))
         .with_optimizer_rule(Arc::new(crate::ExactVectorTopK))
         .with_analyzer_rule(Arc::new(crate::ann_planner::SearchBoundaryAnalyzer))
         .with_physical_optimizer_rule(Arc::new(SerializableMemoryProjection))
