@@ -81,8 +81,9 @@ pub(crate) fn target(sql: &str) -> Result<Option<Key>, Status> {
             }
         }
         Ast::CreateTable(create) => Some(create.name.to_string()),
+        Ast::CreateView(view) => Some(view.name.to_string()),
         Ast::Drop {
-            object_type: ObjectType::Table,
+            object_type: ObjectType::Table | ObjectType::View,
             names,
             ..
         } if names.len() == 1 => Some(names[0].to_string()),

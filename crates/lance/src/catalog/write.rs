@@ -87,7 +87,7 @@ async fn publish_with_handler(
     {
         return Err(invalid("Catalog generation changed"));
     }
-    let (batch, mut additions, keep, stage) = change_rows(intent, change).await?;
+    let (batch, mut additions, keep, stage, updates) = change_rows(intent, change).await?;
     let mut count = 0;
     if stage {
         let root = intent
@@ -114,9 +114,27 @@ async fn publish_with_handler(
     let retained = RecordBatch::try_new(
         batch.schema(),
         batch
-            .columns()
+            .schema()
+            .fields()
             .iter()
-            .map(|a| take(a.as_ref(), &indices, None).map_err(external))
+            .zip(batch.columns())
+            .map(|(field, array)| {
+                if field.name() == "metadata" && !updates.is_empty() {
+                    let metadata = array
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| invalid("Unsupported catalog metadata"))?;
+                    let values = indices.values().iter().map(|&row| {
+                        let row = row as usize;
+                        updates
+                            .get(&row)
+                            .map_or_else(|| super::views::text(metadata, row), |v| v.as_deref())
+                    });
+                    Ok(Arc::new(StringArray::from_iter(values)) as ArrayRef)
+                } else {
+                    take(array.as_ref(), &indices, None).map_err(external)
+                }
+            })
             .collect::<Result<Vec<_>>>()?,
     )
     .map_err(external)?;

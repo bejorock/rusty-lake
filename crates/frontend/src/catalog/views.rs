@@ -1,0 +1,207 @@
+//! Read-only SQL views over base tables. Definitions are bound to their home
+//! schema and rebuilt from fresh, per-query Lance providers when referenced.
+use datafusion::{
+    common::{tree_node::TreeNodeRecursion, TableReference},
+    datasource::{source_as_provider, ViewTable},
+    execution::{context::SQLOptions, session_state::SessionStateBuilder},
+    logical_expr::LogicalPlan,
+    prelude::{SessionConfig, SessionContext},
+};
+use lance::{LanceCatalog, LanceProvider, ViewDefinition, ViewPath};
+use std::{collections::BTreeMap, sync::Arc};
+use tonic::Status;
+
+fn bound_context(ctx: &SessionContext, path: &ViewPath) -> SessionContext {
+    let state = ctx.state();
+    let config = state
+        .config()
+        .clone()
+        .with_default_catalog_and_schema(&path[0], &path[1])
+        .with_create_default_catalog_and_schema(false);
+    SessionContext::new_with_state(SessionStateBuilder::from(state).with_config(config).build())
+}
+
+async fn plan(
+    ctx: &SessionContext,
+    path: &ViewPath,
+    query: &str,
+) -> anyhow::Result<(LogicalPlan, ViewDefinition)> {
+    anyhow::ensure!(
+        !query.is_empty() && query.len() <= 65536,
+        "Invalid view query size"
+    );
+    let ctx = bound_context(ctx, path);
+    let state = ctx.state();
+    let plan = state.create_logical_plan(query).await?;
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+        .verify_plan(&plan)?;
+    anyhow::ensure!(
+        plan.get_parameter_types()?.is_empty(),
+        "View queries cannot have parameters"
+    );
+    let mut dependencies = std::collections::BTreeSet::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let provider = source_as_provider(&scan.source)?;
+            if !provider
+                .downcast_ref::<LanceProvider>()
+                .is_some_and(|p| p.as_table().is_some())
+            {
+                return Err(datafusion::common::DataFusionError::Plan(
+                    "Views support only ordinary Lance base tables".into(),
+                ));
+            }
+            let name = scan.table_name.clone().resolve(&path[0], &path[1]);
+            dependencies.insert([
+                name.catalog.to_string(),
+                name.schema.to_string(),
+                name.table.to_string(),
+            ]);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    // Keep the analyzed but unoptimized body. The SQL planner inlines a view
+    // as a subquery and recognizes an explicit Limit when preserving its Sort.
+    // Pre-optimizing here can fold Limit into Sort.fetch and cause that later
+    // SQL planning step to discard the top-k boundary altogether.
+    let plan = state
+        .analyzer()
+        .execute_and_check(plan, state.config_options(), |_, _| {})?;
+    Ok((
+        plan,
+        ViewDefinition {
+            query: query.to_owned(),
+            dependencies,
+        },
+    ))
+}
+
+pub(crate) async fn definition(
+    catalog: &Arc<LanceCatalog>,
+    path: &ViewPath,
+    query: &str,
+) -> Result<ViewDefinition, Status> {
+    let ctx = base_context(catalog)
+        .await
+        .map_err(super::management::internal)?;
+    let (_, definition) = plan(&ctx, path, query)
+        .await
+        .map_err(super::management::invalid)?;
+    Ok(definition)
+}
+
+/// Resolve referenced relations using DataFusion's own SQL reference resolver.
+/// Ordinary queries naming only base tables need no view catalog read or replan.
+pub(crate) async fn register_referenced(
+    ctx: &SessionContext,
+    root: &str,
+    sql: &str,
+) -> anyhow::Result<()> {
+    use std::collections::BTreeSet;
+
+    let state = ctx.state();
+    let config = state.config_options();
+    let statement = state.sql_to_statement(sql, &config.sql_parser.dialect)?;
+    let mut missing = BTreeSet::new();
+    let mut discover_all = false;
+    for reference in state.resolve_table_references(&statement)? {
+        let name = reference.resolve(
+            &config.catalog.default_catalog,
+            &config.catalog.default_schema,
+        );
+        if name.schema.as_ref() == "information_schema" {
+            discover_all = true;
+        } else {
+            let reference = TableReference::full(
+                name.catalog.clone(),
+                name.schema.clone(),
+                name.table.clone(),
+            );
+            if !ctx.table_exist(reference).unwrap_or(false) {
+                missing.insert([
+                    name.catalog.to_string(),
+                    name.schema.to_string(),
+                    name.table.to_string(),
+                ]);
+            }
+        }
+    }
+    if !discover_all && missing.is_empty() {
+        return Ok(());
+    }
+    let mut definitions = lance::view_definitions(root).await?;
+    if !discover_all {
+        definitions.retain(|path, _| missing.contains(path));
+    }
+    register(ctx, definitions, |path| missing.contains(path)).await
+}
+
+/// Compile selected definitions against one base-only catalog before registering
+/// any view. A broken definition only fails queries that explicitly reference it.
+async fn register(
+    ctx: &SessionContext,
+    definitions: BTreeMap<ViewPath, ViewDefinition>,
+    required: impl Fn(&ViewPath) -> bool,
+) -> anyhow::Result<()> {
+    let mut views = Vec::with_capacity(definitions.len());
+    for (path, definition) in definitions {
+        let compiled = async {
+            let (plan, observed) = plan(ctx, &path, &definition.query).await?;
+            anyhow::ensure!(
+                observed.dependencies == definition.dependencies,
+                "View dependencies changed"
+            );
+            Ok::<_, anyhow::Error>(plan)
+        }
+        .await;
+        let plan = match compiled {
+            Ok(plan) => plan,
+            Err(err) if required(&path) => {
+                return Err(err.context(format!("Cannot plan view {}", path.join("."))));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Skipping invalid view during metadata discovery: {}: {err}",
+                    path.join(".")
+                );
+                continue;
+            }
+        };
+        let [db, schema, view] = path;
+        let name = TableReference::full(db, schema, view);
+        let ddl = format!(
+            "CREATE VIEW {} AS {}",
+            name.to_quoted_string(),
+            definition.query
+        );
+        views.push((name, Arc::new(ViewTable::new(plan, Some(ddl)))));
+    }
+    for (name, view) in views {
+        ctx.register_table(name, view)?;
+    }
+    Ok(())
+}
+
+async fn base_context(catalog: &Arc<LanceCatalog>) -> anyhow::Result<SessionContext> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_default_catalog_and_schema(lance::DATABASE, lance::DEFAULT_SCHEMA)
+            .with_create_default_catalog_and_schema(false),
+    );
+    catalog.register(&ctx).await?;
+    Ok(ctx)
+}
+
+pub(crate) async fn metadata_context(
+    catalog: &Arc<LanceCatalog>,
+) -> anyhow::Result<SessionContext> {
+    let ctx = base_context(catalog).await?;
+    register(&ctx, lance::view_definitions(catalog.root()).await?, |_| {
+        false
+    })
+    .await?;
+    Ok(ctx)
+}

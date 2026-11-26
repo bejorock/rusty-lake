@@ -8,7 +8,7 @@ mod mutation;
 
 #[cfg(test)]
 pub(crate) use ddl::update;
-pub(crate) use ddl::{catalog_change, ddl_plan, target, write_options};
+pub(crate) use ddl::{catalog_change, ddl_plan, is_catalog_ddl, target, write_options};
 pub(crate) use ingest::decode_ingest;
 #[cfg(test)]
 pub(crate) use ingest::ingest;
@@ -16,10 +16,10 @@ pub(crate) use mutation::mutation_plan;
 
 use tonic::Status;
 
-fn invalid(e: impl std::fmt::Display) -> Status {
+pub(super) fn invalid(e: impl std::fmt::Display) -> Status {
     Status::invalid_argument(e.to_string())
 }
-fn internal(e: impl std::fmt::Display) -> Status {
+pub(super) fn internal(e: impl std::fmt::Display) -> Status {
     Status::internal(e.to_string())
 }
 fn unsupported() -> Status {

@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock},
+};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -29,6 +32,7 @@ impl LanceCatalog {
                 namespace: name.clone(),
                 names: self.table_names_in(&name).await?,
                 tables: Mutex::new(HashMap::new()),
+                views: RwLock::new(BTreeMap::new()),
             });
             catalog.register_schema(&name, schema)?;
         }
@@ -43,17 +47,42 @@ struct CatalogSchema {
     namespace: String,
     names: Vec<String>,
     tables: Mutex<HashMap<String, Arc<dyn TableProvider>>>,
+    views: RwLock<BTreeMap<String, Arc<dyn TableProvider>>>,
 }
 #[async_trait]
 impl SchemaProvider for CatalogSchema {
     fn table_names(&self) -> Vec<String> {
-        self.names.clone()
+        self.names
+            .iter()
+            .cloned()
+            .chain(self.views.read().unwrap().keys().cloned())
+            .collect()
     }
     fn table_exist(&self, name: &str) -> bool {
-        self.names.iter().any(|n| n == name)
+        self.names.iter().any(|n| n == name) || self.views.read().unwrap().contains_key(name)
+    }
+    fn register_table(
+        &self,
+        name: String,
+        table: Arc<dyn TableProvider>,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        let mut views = self.views.write().unwrap();
+        if !table.is::<datafusion::datasource::ViewTable>()
+            || self.names.contains(&name)
+            || views.contains_key(&name)
+        {
+            return Err(crate::invalid(
+                "Only a new view can be registered in a query catalog",
+            ));
+        }
+        views.insert(name, table);
+        Ok(None)
     }
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        if !self.table_exist(name) {
+        if let Some(view) = self.views.read().unwrap().get(name).cloned() {
+            return Ok(Some(view));
+        }
+        if !self.names.iter().any(|n| n == name) {
             return Ok(None);
         }
         let mut tables = self.tables.lock().await;

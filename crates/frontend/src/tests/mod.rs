@@ -8,3 +8,4 @@ mod management_tests;
 mod namespace_tests;
 mod postgres_extra_tests;
 mod postgres_tests;
+mod views_tests;

@@ -85,6 +85,89 @@ async fn catalog_fence_beats_old_publisher_and_database_public_is_atomic() {
     );
 }
 #[tokio::test]
+async fn view_publication_is_fenced_or_reconciled_in_the_same_catalog_slot() {
+    let (_dir, root, _) = fixture().await;
+    let path = ["erica".into(), "public".into(), "answer".into()];
+    let create = CatalogChange::CreateView {
+        path: path.to_vec(),
+        definition: crate::ViewDefinition {
+            query: "SELECT 42 AS answer".into(),
+            dependencies: Default::default(),
+        },
+    };
+    let intent = prepare_catalog_write(&root).await.unwrap();
+    let boundary = Boundary::with_inner(false, Arc::new(RenameCommitHandler));
+    let (i, c, b) = (intent.clone(), create.clone(), boundary.clone());
+    let task = tokio::spawn(async move {
+        publish_with_handler(&i, &c, None, WriteOptions::default(), Some(b)).await
+    });
+    boundary.arrived.acquire().await.unwrap().forget();
+    assert_eq!(fence_write(&intent).await.unwrap(), WriteResolution::Fenced);
+    boundary.release.add_permits(1);
+    assert!(task.await.unwrap().is_err());
+    assert!(crate::view_definitions(&root).await.unwrap().is_empty());
+
+    let intent = prepare_catalog_write(&root).await.unwrap();
+    let boundary = Boundary::with_inner(true, Arc::new(RenameCommitHandler));
+    boundary.release.add_permits(1);
+    assert_eq!(
+        publish_with_handler(
+            &intent,
+            &create,
+            None,
+            WriteOptions::default(),
+            Some(boundary)
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        resolve_write(&intent).await.unwrap(),
+        WriteResolution::Committed(0)
+    );
+    assert!(crate::view_definitions(&root)
+        .await
+        .unwrap()
+        .contains_key(&path));
+    assert_eq!(
+        publish_catalog_change(&intent, &create, None, WriteOptions::default())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        prepare_catalog_write(&root).await.unwrap().read_version,
+        intent.read_version + 1
+    );
+
+    let drop = CatalogChange::DropView {
+        path: path.to_vec(),
+        if_exists: false,
+    };
+    let intent = prepare_catalog_write(&root).await.unwrap();
+    let boundary = Boundary::with_inner(true, Arc::new(RenameCommitHandler));
+    boundary.release.add_permits(1);
+    assert_eq!(
+        publish_with_handler(
+            &intent,
+            &drop,
+            None,
+            WriteOptions::default(),
+            Some(boundary)
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        resolve_write(&intent).await.unwrap(),
+        WriteResolution::Committed(0)
+    );
+    assert!(crate::view_definitions(&root).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn lost_catalog_reply_has_positive_evidence_and_drop_does_not_delete_data() {
     let (_dir, root, change) = fixture().await;
     let intent = prepare_catalog_write(&root).await.unwrap();

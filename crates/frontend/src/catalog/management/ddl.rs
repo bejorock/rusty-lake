@@ -60,6 +60,21 @@ pub enum DdlPlan {
         create: bool,
         if_exists: bool,
     },
+    View(lance::CatalogChange),
+}
+
+/// Route by syntax only; definition/dependency resolution happens under the
+/// exclusive namespace gate, not while choosing a destination lane.
+pub fn is_catalog_ddl(sql: &str) -> bool {
+    let Ok(statements) = DFParser::parse_sql(sql) else {
+        return false;
+    };
+    matches!(statements.front(), Some(Statement::Statement(ast)) if matches!(ast.as_ref(),
+        Ast::CreateDatabase { .. } | Ast::CreateSchema { .. } | Ast::CreateTable(_) |
+        Ast::CreateView(_) | Ast::Drop { object_type: datafusion::sql::sqlparser::ast::ObjectType::Table |
+            datafusion::sql::sqlparser::ast::ObjectType::Schema |
+            datafusion::sql::sqlparser::ast::ObjectType::Database |
+            datafusion::sql::sqlparser::ast::ObjectType::View, .. }))
 }
 
 pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan, Status> {
@@ -83,6 +98,7 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
             if *if_not_exists { "IF NOT EXISTS " } else { "" },
             db_name
         ),
+        Ast::CreateView(view) => format!("CREATE VIEW {} AS {}", view.name, view.query),
         Ast::CreateTable(create) if create.query.is_none() && !create.columns.is_empty() => {
             format!(
                 "CREATE TABLE {}{} ({})",
@@ -118,7 +134,7 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
             ..
         } if matches!(
             object_type.to_string().as_str(),
-            "TABLE" | "SCHEMA" | "DATABASE"
+            "TABLE" | "SCHEMA" | "DATABASE" | "VIEW"
         ) && names.len() == 1 =>
         {
             format!(
@@ -133,6 +149,27 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
     let expected = DFParser::parse_sql(&supported).map_err(invalid)?;
     if expected.front() != Some(&statement) {
         return Err(unsupported());
+    }
+    if let Ast::CreateView(view) = ast.as_ref() {
+        let path = view_path(&view.name)?;
+        let definition =
+            crate::catalog::views::definition(catalog, &path, &view.query.to_string()).await?;
+        return Ok(DdlPlan::View(lance::CatalogChange::CreateView {
+            path: path.into(),
+            definition,
+        }));
+    }
+    if let Ast::Drop {
+        object_type: datafusion::sql::sqlparser::ast::ObjectType::View,
+        names,
+        if_exists,
+        ..
+    } = ast.as_ref()
+    {
+        return Ok(DdlPlan::View(lance::CatalogChange::DropView {
+            path: view_path(&names[0])?.into(),
+            if_exists: *if_exists,
+        }));
     }
     // DataFusion 54 has no DROP DATABASE logical plan. Retain the typed,
     // parser-validated operation rather than inventing an execution node.
@@ -224,6 +261,7 @@ pub async fn catalog_change(
 > {
     use lance::CatalogChange as C;
     let (change, reader) = match ddl_plan(catalog, sql).await? {
+        DdlPlan::View(change) => (change, None),
         DdlPlan::Database {
             name,
             create,
@@ -314,6 +352,20 @@ pub async fn update(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<i64, Statu
         .await
         .map_err(internal)?;
     Ok(0)
+}
+
+fn view_path(
+    name: &datafusion::sql::sqlparser::ast::ObjectName,
+) -> Result<lance::ViewPath, Status> {
+    if !(1..=3).contains(&name.0.len()) || name.0.iter().any(|part| part.as_ident().is_none()) {
+        return Err(invalid(
+            "Use VIEW name, schema.name or database.schema.name",
+        ));
+    }
+    let name = datafusion::common::TableReference::parse_str(&name.to_string());
+    let path = crate::control::writes::key(name.table(), name.catalog(), name.schema())?;
+    lance::validate_schema(&path[2]).map_err(invalid)?;
+    Ok(path)
 }
 
 fn schema_target(name: &str) -> Result<(String, String), Status> {

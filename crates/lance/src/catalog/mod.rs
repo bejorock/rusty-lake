@@ -2,7 +2,10 @@ mod change;
 mod options;
 mod registration;
 mod tables;
+mod views;
 pub(crate) mod write;
+
+pub use views::{view_definitions, ViewDefinition, ViewPath};
 
 use std::sync::Arc;
 

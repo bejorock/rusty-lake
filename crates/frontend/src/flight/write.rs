@@ -13,7 +13,11 @@ use super::{
 
 impl SqlService {
     pub(super) async fn plan(&self, sql: &str) -> Result<ResultPlan, Status> {
+        let _catalog = self.namespace_gate.read().await;
         let ctx = self.app.session().await.map_err(internal)?;
+        crate::catalog::views::register_referenced(&ctx, self.app.catalog.root(), sql)
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         Ok(ResultPlan::Query(Box::new(
             crate::configuration::read_query(&ctx, sql)
                 .await
@@ -22,16 +26,19 @@ impl SqlService {
     }
 
     pub(super) async fn update_plan(&self, sql: &str) -> Result<(), Status> {
-        if crate::catalog::management::ddl_plan(&self.app.catalog, sql)
-            .await
-            .is_ok()
-        {
-            return Ok(());
+        let _catalog = self.namespace_gate.read().await;
+        if crate::catalog::management::is_catalog_ddl(sql) {
+            return crate::catalog::management::ddl_plan(&self.app.catalog, sql)
+                .await
+                .map(|_| ());
         }
         let ctx = self.app.session().await.map_err(internal)?;
         if crate::catalog::indexes::is_index_statement(sql) {
             return crate::catalog::indexes::plan(&ctx, sql).await.map(|_| ());
         }
+        crate::catalog::views::register_referenced(&ctx, self.app.catalog.root(), sql)
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         crate::catalog::management::mutation_plan(&ctx, sql)
             .await
             .map(|_| ())
@@ -102,9 +109,7 @@ impl SqlService {
         }
         // No session/catalog snapshot until the destination lane is held.
         let key = crate::control::writes::target(sql)?;
-        let ddl = crate::catalog::management::ddl_plan(&self.app.catalog, sql)
-            .await
-            .is_ok();
+        let ddl = crate::catalog::management::is_catalog_ddl(sql);
         let (shared, exclusive) = if key.is_some() && !ddl {
             (Some(self.namespace_gate.clone().read_owned().await), None)
         } else {
@@ -143,10 +148,7 @@ impl SqlService {
         sql: &str,
         request_id: Option<String>,
     ) -> Result<i64, Status> {
-        if crate::catalog::management::ddl_plan(&self.app.catalog, sql)
-            .await
-            .is_ok()
-        {
+        if crate::catalog::management::is_catalog_ddl(sql) {
             self.app.journal.admit_namespace_change().await?;
             let (change, reader) =
                 crate::catalog::management::catalog_change(&self.app.catalog, sql).await?;
@@ -183,6 +185,9 @@ impl SqlService {
         let plan = if crate::catalog::indexes::is_index_statement(sql) {
             crate::catalog::indexes::plan(&ctx, sql).await?
         } else {
+            crate::catalog::views::register_referenced(&ctx, self.app.catalog.root(), sql)
+                .await
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
             crate::catalog::management::mutation_plan(&ctx, sql).await?
         };
         let (plan, intent) = lance::prepare_write(plan).await.map_err(internal)?;

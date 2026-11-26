@@ -25,7 +25,10 @@ use write::{mutation, outcome, recovery};
 
 pub use vector_optimizer::ExactVectorTopK;
 
-pub use catalog::{validate_schema, LanceCatalog, WriteOptions, DATABASE, DEFAULT_SCHEMA};
+pub use catalog::{
+    validate_schema, view_definitions, LanceCatalog, ViewDefinition, ViewPath, WriteOptions,
+    DATABASE, DEFAULT_SCHEMA,
+};
 pub use catalog_write::{
     prepare_catalog_write, publish_catalog_change, validate_catalog_change, CatalogChange,
 };

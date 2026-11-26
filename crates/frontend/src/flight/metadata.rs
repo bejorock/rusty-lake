@@ -32,20 +32,36 @@ impl SqlService {
     }
 
     pub(super) async fn tables(&self, query: CommandGetTables) -> Result<ResultPlan, Status> {
-        use datafusion::catalog::TableProvider;
+        use datafusion::logical_expr::TableType;
+        let _catalog = self.namespace_gate.read().await;
+        let ctx = crate::catalog::views::metadata_context(&self.app.catalog)
+            .await
+            .map_err(internal)?;
         let mut builder = query.into_builder();
-        for database in self.app.catalog.database_names().await.map_err(internal)? {
-            let scoped = self
-                .app
-                .catalog
-                .for_database(&database)
-                .await
-                .map_err(internal)?;
-            for schema in scoped.schema_names().await.map_err(internal)? {
-                for name in scoped.table_names_in(&schema).await.map_err(internal)? {
-                    let table = scoped.table_in(&schema, &name).await.map_err(internal)?;
+        for database in ctx.catalog_names() {
+            let catalog = ctx
+                .catalog(&database)
+                .ok_or_else(|| Status::internal("Missing SQL catalog"))?;
+            for schema in catalog.schema_names() {
+                let provider = catalog
+                    .schema(&schema)
+                    .ok_or_else(|| Status::internal("Missing SQL schema"))?;
+                for name in provider.table_names() {
+                    let table =
+                        provider
+                            .table(&name)
+                            .await
+                            .map_err(internal)?
+                            .ok_or_else(|| {
+                                Status::internal("Relation changed during metadata discovery")
+                            })?;
+                    let kind = if table.table_type() == TableType::View {
+                        "VIEW"
+                    } else {
+                        "TABLE"
+                    };
                     builder
-                        .append(&database, &schema, name, "TABLE", &table.schema())
+                        .append(&database, &schema, name, kind, &table.schema())
                         .map_err(internal)?;
                 }
             }
@@ -59,6 +75,7 @@ impl SqlService {
     ) -> Result<ResultPlan, Status> {
         let mut builder = query.into_builder();
         builder.append("TABLE");
+        builder.append("VIEW");
         Ok(ResultPlan::Metadata(builder.build().map_err(internal)?))
     }
 
