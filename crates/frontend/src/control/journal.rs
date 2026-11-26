@@ -107,12 +107,14 @@ impl Journal {
                     || (op.state == "committed" && op.rows.is_some_and(|rows| rows >= 0)),
                 "Invalid operation result"
             );
-            for component in &op.key {
+            // Schema is a reversible projection of the namespace suffix.
+            for (i, component) in op.key.iter().enumerate() {
                 anyhow::ensure!(
-                    !component.is_empty()
-                        && component
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    component
+                        .split(if i == 1 { '.' } else { '\0' })
+                        .all(|part| !part.is_empty()
+                            && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                        && !component.contains('\0'),
                     "Invalid destination key"
                 );
             }

@@ -21,7 +21,7 @@ pub async fn mutation_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPla
             "Exactly one statement is required",
         ));
     }
-    let statement = statements.pop_front().unwrap();
+    let mut statement = statements.pop_front().unwrap();
     let Statement::Statement(ast) = &statement else {
         return Err(unsupported());
     };
@@ -62,6 +62,7 @@ pub async fn mutation_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPla
     if DFParser::parse_sql(&canonical).map_err(invalid)?.front() != Some(&statement) {
         return Err(Status::unimplemented("Unsupported INSERT/DELETE modifiers"));
     }
+    crate::catalog::names::adapt(&mut statement).map_err(invalid)?;
     let plan = ctx
         .state()
         .statement_to_plan(statement)

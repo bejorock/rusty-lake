@@ -102,13 +102,18 @@ impl SqlService {
     }
 
     async fn execute_update(&self, sql: &str, request_id: Option<String>) -> Result<i64, Status> {
+        let key = crate::control::writes::target(sql)?;
         if let Some(id) = request_id.as_deref() {
-            if let Some(rows) = self.app.journal.request_result(id, sql).await? {
+            if let Some(rows) = self
+                .app
+                .journal
+                .request_result(id, sql, key.as_ref())
+                .await?
+            {
                 return Ok(rows);
             }
         }
         // No session/catalog snapshot until the destination lane is held.
-        let key = crate::control::writes::target(sql)?;
         let ddl = crate::catalog::management::is_catalog_ddl(sql);
         let (shared, exclusive) = if key.is_some() && !ddl {
             (Some(self.namespace_gate.clone().read_owned().await), None)
@@ -133,7 +138,12 @@ impl SqlService {
         tokio::spawn(async move {
             let (_guard, _shared, _exclusive) = (guard, shared, exclusive);
             if let Some(id) = request_id.as_deref() {
-                if let Some(rows) = service.app.journal.request_result(id, &sql).await? {
+                if let Some(rows) = service
+                    .app
+                    .journal
+                    .request_result(id, &sql, key.as_ref())
+                    .await?
+                {
                     return Ok(rows);
                 }
             }

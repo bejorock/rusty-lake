@@ -159,11 +159,16 @@ pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
         return Ok(WriteResolution::Fenced);
     }
     if intent.kind == WriteKind::Catalog {
+        use lance_table::transaction::Operation;
+        let catalog_operation = matches!(&tx.operation, Operation::Overwrite { .. })
+            || matches!(&tx.operation, Operation::UpdateConfig {
+                config_updates: None, table_metadata_updates: Some(update),
+                schema_metadata_updates: None, field_metadata_updates,
+            } if !update.replace && field_metadata_updates.is_empty()
+                && matches!(update.update_entries.as_slice(), [entry] if entry.key == "erica.sql_views.v1"));
         return Ok(
-            if matches!(
-                &tx.operation,
-                lance_table::transaction::Operation::Overwrite { .. }
-            ) && properties.get("erica.catalog_operation_id") == Some(&intent.mutation_id)
+            if catalog_operation
+                && properties.get("erica.catalog_operation_id") == Some(&intent.mutation_id)
             {
                 match properties.get("erica.rows") {
                     Some(rows) => WriteResolution::Committed(rows.parse().map_err(external)?),

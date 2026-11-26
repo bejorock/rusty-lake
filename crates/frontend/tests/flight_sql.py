@@ -59,7 +59,7 @@ with db.connect(args.flight, autocommit=True) as connection:
             update(f"CREATE TABLE {empty} (id BIGINT NOT NULL, label VARCHAR)")
             update(f"CREATE TABLE IF NOT EXISTS {empty} (id BIGINT)")
             assert query(f"SELECT * FROM {empty}").num_rows == 0
-            assert len(query(f"SELECT * FROM erica.system.tables WHERE table_name='{empty}'").to_pylist()) == 1
+            assert len(query(f"SELECT * FROM system.tables WHERE table_name='{empty}'").to_pylist()) == 1
             reject(f"CREATE TABLE {empty} (id BIGINT)")
             for sql in [f"CREATE OR REPLACE TABLE {empty} (id BIGINT)", f"DROP TABLE {empty} CASCADE", f"CREATE TABLE {invalid} AS SELECT 1", f"CREATE TABLE {invalid} (id BIGINT DEFAULT 1)", f"CREATE TABLE {invalid} (id BIGINT PRIMARY KEY)", f"UPDATE {empty} SET id=1", f"ALTER TABLE {empty} ADD COLUMN extra INT", "SET datafusion.execution.target_partitions=2"]:
                 reject(sql)
@@ -89,9 +89,9 @@ with db.connect(args.flight, autocommit=True) as connection:
                 assert "Ingested rows: 8500" in rust("--ingest", name, upload.name, "1000")
                 rust("--ingest", name, upload.name, "1000", success=False)
                 rust("--ingest", invalid, upload.name, "0", success=False)
-            storage = query(f"SELECT version, fragments FROM erica.system.tables WHERE table_name='{name}'").to_pylist()
+            storage = query(f"SELECT version, fragments FROM system.tables WHERE table_name='{name}'").to_pylist()
             assert storage == [{"version": 1, "fragments": 9}], storage
-            objects = connection.adbc_get_objects(depth="all", catalog_filter="erica", db_schema_filter="public", table_name_filter=name).read_all().to_pylist()
+            objects = connection.adbc_get_objects(depth="all", catalog_filter="__erica_root", db_schema_filter="__root", table_name_filter=name).read_all().to_pylist()
             assert name in str(objects) and "payload" in str(objects), objects
             offsets = {path: path.stat().st_size for path in args.executor_log}
             assert query(f"SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS unique_ids, SUM(id) AS total FROM {name}").to_pylist() == [{"n": 8500, "unique_ids": 8500, "total": 36120750}]
@@ -113,7 +113,7 @@ with db.connect(args.flight, autocommit=True) as connection:
                 assert len(jobs) == 1 and {s["version"] for s in scans} == {1}
                 assert sum(s["rows"] for s in scans) == 8500
                 print("Distributed Flight SQL job:", next(iter(jobs)), "workers:", sorted({s["pid"] for s in scans}))
-            assert query(f"SELECT id,kind FROM erica.public.{name} WHERE id < 3 ORDER BY id").to_pylist() == [{"id": 0, "kind": "even"}, {"id": 1, "kind": None}, {"id": 2, "kind": "even"}]
+            assert query(f"SELECT id,kind FROM __erica_root.__root.{name} WHERE id < 3 ORDER BY id").to_pylist() == [{"id": 0, "kind": "even"}, {"id": 1, "kind": None}, {"id": 2, "kind": "even"}]
             assert query(f"SELECT COUNT(*) AS n FROM {name} a JOIN {name} b ON a.id=b.id WHERE a.id<100").to_pylist() == [{"n": 100}]
             assert query(f"SELECT * FROM {name} WHERE id < 0").schema == schema
             typed = query("SELECT CAST(9007199254740993 AS BIGINT) AS exact, CAST(1.25 AS DECIMAL(10,2)) AS amount")

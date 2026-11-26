@@ -21,6 +21,7 @@ type Changes = (
     Vec<u32>,
     bool,
     BTreeMap<usize, Option<String>>,
+    Option<Option<String>>,
 );
 
 #[derive(Debug, Clone)]
@@ -103,12 +104,21 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
     let mut view_rows = BTreeMap::new();
     for row in 0..ids.len() {
         if kinds.value(row) == "namespace" {
-            if let Some(path) = views::schema_path(ids.value(row)) {
-                view_rows.insert(path, (row, views::decode(views::text(metadata, row))?));
-            }
+            view_rows.insert(
+                views::namespace_path(ids.value(row)),
+                (Some(row), views::decode(views::text(metadata, row))?),
+            );
         }
     }
+    view_rows.insert(
+        vec![],
+        (
+            None,
+            views::decode_views(ds.metadata().get(views::PROPERTY).map(String::as_str))?,
+        ),
+    );
     let mut updates = BTreeMap::new();
+    let mut root_update = None;
     let (path, create, if_exists, namespace, database, view) = match change {
         CatalogChange::CreateNamespace {
             path,
@@ -132,13 +142,12 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
             (path, false, *if_exists, false, false, true)
         }
     };
-    for part in path {
-        crate::catalog::validate_schema(part)?;
+    if namespace {
+        super::path::validate_namespace_path(path)?;
+    } else {
+        super::validate_path(path)?;
     }
-    if path.is_empty()
-        || (namespace && (path.len() > 2 || (database != (path.len() == 1))))
-        || (!namespace && path.len() != 3)
-    {
+    if database && path.len() != 1 {
         return Err(invalid("Invalid catalog path"));
     }
     if ids.len() > u32::MAX as usize {
@@ -146,15 +155,15 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
     }
     let id = path.join("$");
     let existing = (0..ids.len()).find(|&i| ids.value(i) == id);
-    let view_holder = (!namespace).then(|| (path[0].as_str(), path[1].as_str()));
-    let existing_view = view_holder
-        .and_then(|key| view_rows.get(&key))
-        .is_some_and(|(_, definitions)| definitions.contains_key(&path[2]));
+    let (name, parent) = path.split_last().unwrap();
+    let existing_view = view_rows
+        .get(parent)
+        .is_some_and(|(_, definitions)| definitions.contains_key(name));
     if view {
         if existing.is_some() {
             return Err(invalid("Catalog name held by a table"));
         }
-        if let Some((row, definitions)) = view_holder.and_then(|key| view_rows.get_mut(&key)) {
+        if let Some((row, definitions)) = view_rows.get_mut(parent) {
             match change {
                 CatalogChange::CreateView { definition, .. } => {
                     if existing_view {
@@ -164,30 +173,32 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
                         return Err(invalid("Invalid view query size"));
                     }
                     for dependency in &definition.dependencies {
+                        super::validate_path(dependency)?;
                         let dep = dependency.join("$");
                         if !(0..ids.len()).any(|i| ids.value(i) == dep && kinds.value(i) == "table")
                         {
                             return Err(invalid("View dependency must be an existing base table"));
                         }
                     }
-                    definitions.insert(path[2].clone(), definition.clone());
+                    definitions.insert(name.clone(), definition.clone());
                 }
                 CatalogChange::DropView { .. } => {
-                    if definitions.remove(&path[2]).is_none() && !if_exists {
+                    if definitions.remove(name).is_none() && !if_exists {
                         return Err(invalid("View does not exist"));
                     }
                 }
                 _ => unreachable!(),
             }
-            updates.insert(
-                *row,
-                views::encode(views::text(metadata, *row), definitions)?,
-            );
+            if let Some(row) = *row {
+                updates.insert(row, views::encode(views::text(metadata, row), definitions)?);
+            } else {
+                root_update = Some(views::encode_views(definitions)?);
+            }
         } else if create || !if_exists {
-            return Err(invalid("View schema does not exist"));
+            return Err(invalid("View namespace does not exist"));
         }
         let keep = (0..ids.len()).map(|i| i as u32).collect();
-        return Ok((batch, vec![], keep, false, updates));
+        return Ok((batch, vec![], keep, false, updates, root_update));
     }
     if existing_view {
         return Err(invalid("Catalog name held by a view"));
@@ -215,9 +226,9 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
     }
     if !create
         && namespace
-        && view_rows.iter().any(|((db, schema), (_, definitions))| {
-            *db == path[0] && (database || *schema == path[1]) && !definitions.is_empty()
-        })
+        && view_rows
+            .iter()
+            .any(|(ns, (_, definitions))| ns.starts_with(path) && !definitions.is_empty())
     {
         return Err(invalid("Namespace contains views; drop the views first"));
     }
@@ -253,11 +264,6 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
             }
         }
     } else {
-        if (database && path[0] == crate::DATABASE)
-            || (namespace && !database && path[1] == crate::DEFAULT_SCHEMA)
-        {
-            return Err(invalid("Default database/public schema cannot be dropped"));
-        }
         if existing.is_none() && !if_exists {
             return Err(invalid("Catalog object does not exist"));
         }
@@ -284,5 +290,5 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
         .filter(|i| !removed.contains(i))
         .map(|i| i as u32)
         .collect();
-    Ok((batch, additions, keep, stage, updates))
+    Ok((batch, additions, keep, stage, updates, root_update))
 }

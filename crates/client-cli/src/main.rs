@@ -43,16 +43,21 @@ async fn main() -> anyhow::Result<()> {
             reader.map(|batch| batch.map_err(arrow_flight::error::FlightError::from)),
         );
         let parts: Vec<_> = name.split('.').collect();
+        if parts.iter().any(|part| part.is_empty()) {
+            anyhow::bail!("Use TABLE or a dot-separated namespace path ending in TABLE");
+        }
         let (catalog, schema, table) = match parts.as_slice() {
-            [table] => ("erica", "public", *table),
-            [schema, table] => ("erica", *schema, *table),
-            [catalog, schema, table] => (*catalog, *schema, *table),
-            _ => anyhow::bail!("Use TABLE, SCHEMA.TABLE or erica.SCHEMA.TABLE"),
+            [table] => (None, None, *table),
+            [namespace, table] => (None, Some((*namespace).to_owned()), *table),
+            [catalog, schemas @ .., table] => {
+                (Some((*catalog).to_owned()), Some(schemas.join(".")), *table)
+            }
+            [] => unreachable!(),
         };
         let command = CommandStatementIngest {
             table: table.into(),
-            catalog: Some(catalog.into()),
-            schema: Some(schema.into()),
+            catalog,
+            schema,
             table_definition_options: Some(TableDefinitionOptions {
                 if_not_exist: TableNotExistOption::Create as i32,
                 if_exists: TableExistsOption::Fail as i32,

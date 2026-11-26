@@ -11,7 +11,8 @@ async fn persisted_schemas_isolate_tables_and_resolve_qualified_mutations() {
             .await
             .unwrap(),
     );
-    assert_eq!(catalog.schema_names().await.unwrap(), ["public"]);
+    assert!(catalog.schema_names().await.unwrap().is_empty());
+    update(&catalog, "CREATE DATABASE erica").await.unwrap();
     update(&catalog, "CREATE SCHEMA analytics").await.unwrap();
     update(&catalog, "CREATE SCHEMA IF NOT EXISTS erica.analytics")
         .await
@@ -22,7 +23,6 @@ async fn persisted_schemas_isolate_tables_and_resolve_qualified_mutations() {
         "CREATE SCHEMA information_schema",
         "CREATE SCHEMA other.bad",
         "CREATE SCHEMA bad AUTHORIZATION somebody",
-        "DROP SCHEMA public",
         "DROP SCHEMA analytics CASCADE",
     ] {
         assert!(update(&catalog, sql).await.is_err(), "{sql}");
@@ -34,7 +34,7 @@ async fn persisted_schemas_isolate_tables_and_resolve_qualified_mutations() {
         catalog.schema_names().await.unwrap(),
         ["analytics", "public"]
     );
-    update(&catalog, "CREATE TABLE public.events (id BIGINT)")
+    update(&catalog, "CREATE TABLE erica.public.events (id BIGINT)")
         .await
         .unwrap();
     update(&catalog, "CREATE TABLE erica.analytics.events (id BIGINT)")
@@ -78,7 +78,7 @@ async fn persisted_schemas_isolate_tables_and_resolve_qualified_mutations() {
         .await
         .unwrap();
     assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
-    update(&reopened, "DROP TABLE analytics.events")
+    update(&reopened, "DROP TABLE erica.analytics.events")
         .await
         .unwrap();
     update(&reopened, "DROP SCHEMA erica.analytics")

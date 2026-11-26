@@ -87,18 +87,23 @@ async fn publish_with_handler(
     {
         return Err(invalid("Catalog generation changed"));
     }
-    let (batch, mut additions, keep, stage, updates) = change_rows(intent, change).await?;
+    let (batch, mut additions, keep, stage, updates, root_update) =
+        change_rows(intent, change).await?;
     let mut count = 0;
     if stage {
         let root = intent
             .uri
             .strip_suffix("/__manifest")
             .ok_or_else(|| invalid("Invalid catalog URI"))?;
-        let relative = format!(
-            "{}_{}",
-            uuid::Uuid::new_v4().simple(),
-            additions[0][0].as_ref().unwrap()
-        );
+        let object_id = additions[0][0].as_deref().unwrap();
+        let generation = uuid::Uuid::new_v4().simple();
+        // Logical paths need not fit in a single filesystem component (or
+        // the remaining bytes of an object-store key).
+        let relative = if object_id.len() <= 180 {
+            format!("{generation}_{object_id}")
+        } else {
+            format!("{generation}_table")
+        };
         let uri = format!("{root}/{relative}");
         let ds = Dataset::write(
             reader.ok_or_else(|| invalid("Create requires Arrow data/schema"))?,
@@ -185,14 +190,34 @@ async fn publish_with_handler(
             .await
             .map_err(external)?,
     );
-    let mut tx = InsertBuilder::new(ds.clone())
-        .with_params(&WriteParams {
-            mode: WriteMode::Overwrite,
-            ..Default::default()
-        })
-        .execute_uncommitted(all)
-        .await
-        .map_err(external)?;
+    let mut tx = if let Some(value) = root_update {
+        use lance_table::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
+        Transaction::new(
+            intent.read_version,
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![UpdateMapEntry {
+                        key: super::views::PROPERTY.into(),
+                        value,
+                    }],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: Default::default(),
+            },
+            None,
+        )
+    } else {
+        InsertBuilder::new(ds.clone())
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            })
+            .execute_uncommitted(all)
+            .await
+            .map_err(external)?
+    };
     tx.transaction_properties = Some(Arc::new(
         [
             (

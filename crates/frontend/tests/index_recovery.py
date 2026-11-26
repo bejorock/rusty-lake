@@ -46,7 +46,7 @@ if a.phase == 'prepare':
             update(f'CREATE INDEX body_fts ON {name} USING INVERTED(body)')
         if action == 'optimize':
             update(f"INSERT INTO {name} VALUES ('rust appended')")
-        evidence = query(f"SELECT dataset_uri,read_version FROM erica.system.write_operations WHERE table_name='{name}' ORDER BY read_version DESC")[0]
+        evidence = query(f"SELECT dataset_uri,read_version FROM system.write_operations WHERE table_name='{name}' ORDER BY read_version DESC")[0]
         stats = query(f"SELECT * FROM fts_indexes('{name}')")
         version = stats[0]['table_version'] if stats else evidence['read_version'] + 1
         sql = (f'CREATE INDEX body_fts ON {name} USING INVERTED(body)' if action == 'create' else
@@ -87,7 +87,7 @@ elif a.phase == 'verify':
     for case in json.loads(cases_path.read_text()):
         name,action = case['name'],case['action']
         expected = 'fenced' if a.mode == 'before' else 'committed'
-        records = query(f"SELECT state,read_version,affected_rows FROM erica.system.write_operations WHERE table_name='{name}' ORDER BY read_version DESC")
+        records = query(f"SELECT state,read_version,affected_rows FROM system.write_operations WHERE table_name='{name}' ORDER BY read_version DESC")
         assert records[0]['state'] == expected, records
         stats = query(f"SELECT * FROM fts_indexes('{name}')")
         indexed = (action != 'create') if a.mode == 'before' else (action != 'drop')

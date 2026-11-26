@@ -29,11 +29,11 @@ async fn ddl_is_persistent_and_rejects_unsupported_semantics() {
         .unwrap(),
         0
     );
-    assert!(catalog.table("numbers").await.is_ok());
+    assert!(catalog.table_at(&["numbers".into()]).await.is_ok());
     let reopened = LanceCatalog::open(dir.path().to_str().unwrap())
         .await
         .unwrap();
-    assert!(reopened.table("numbers").await.is_ok());
+    assert!(reopened.table_at(&["numbers".into()]).await.is_ok());
     assert!(update(&catalog, "CREATE TABLE numbers (id BIGINT)")
         .await
         .is_err());
@@ -53,10 +53,8 @@ async fn ddl_is_persistent_and_rejects_unsupported_semantics() {
     ] {
         assert!(update(&catalog, sql).await.is_err(), "{sql}");
     }
-    assert_eq!(catalog.table_names().await.unwrap(), ["numbers"]);
-    update(&catalog, "DROP TABLE erica.public.numbers")
-        .await
-        .unwrap();
+    assert_eq!(catalog.table_names_at(&[]).await.unwrap(), ["numbers"]);
+    update(&catalog, "DROP TABLE numbers").await.unwrap();
     update(&catalog, "DROP TABLE IF EXISTS numbers")
         .await
         .unwrap();
@@ -79,6 +77,7 @@ fn encoded() -> impl futures::Stream<Item = Result<arrow_flight::FlightData, ton
 #[tokio::test]
 async fn standard_decoder_ingests_with_rollover_and_protects_failed_uploads() {
     let (_dir, catalog) = catalog().await;
+    catalog.create_database("erica", true).await.unwrap();
     let options = WriteOptions {
         max_rows_per_file: Some(1000),
         ..Default::default()

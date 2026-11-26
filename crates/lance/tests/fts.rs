@@ -110,6 +110,7 @@ async fn native_index_lifecycle_search_snapshot_and_codec() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("body", DataType::Utf8, true),
@@ -414,6 +415,7 @@ async fn optional_fuzziness_validation_codecs_and_visibility() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("body", DataType::Utf8, true),

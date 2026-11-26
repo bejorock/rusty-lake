@@ -22,6 +22,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<LanceCatalog>, SessionContext) {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("body", DataType::Utf8, true),

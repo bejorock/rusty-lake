@@ -38,7 +38,7 @@ def cells(sql):
 
 
 def search(metric="l2", k=10, suffix="ORDER BY _distance,id"):
-    return cells(f"SELECT id,_distance FROM vector_search('erica.public.{name}','v',[1.0,0.0],{k},'{metric}') {suffix}")
+    return cells(f"SELECT id,_distance FROM vector_search('{name}','v',[1.0,0.0],{k},'{metric}') {suffix}")
 
 
 try:

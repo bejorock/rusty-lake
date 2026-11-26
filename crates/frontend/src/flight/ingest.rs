@@ -18,16 +18,22 @@ impl SqlService {
         command: CommandStatementIngest,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        let request_id = client_request_id(request.metadata())?;
+        self.ingest_stream(command, request_id, request.into_inner())
+            .await
+    }
+
+    async fn ingest_stream(
+        &self,
+        command: CommandStatementIngest,
+        request_id: Option<String>,
+        stream: impl futures::Stream<Item = Result<arrow_flight::FlightData, Status>> + Send + 'static,
+    ) -> Result<i64, Status> {
         if command.transaction_id.is_some() || command.temporary {
             return Err(Status::unimplemented(
                 "Transactions and temporary tables are not supported",
             ));
         }
-        crate::catalog::management::target(
-            &command.table,
-            command.catalog.as_deref(),
-            command.schema.as_deref(),
-        )?;
         let definition = command
             .table_definition_options
             .ok_or_else(|| Status::invalid_argument("Table definition options are required"))?;
@@ -38,13 +44,18 @@ impl SqlService {
                 "Only create ingestion (if_exists=FAIL, if_not_exist=CREATE) is supported",
             ));
         }
-        let request_id = client_request_id(request.metadata())?;
+        let path = crate::catalog::management::target(
+            &command.table,
+            command.catalog.as_deref(),
+            command.schema.as_deref(),
+        )?;
+        let key = lance::ledger_key(&path);
         let command_identity = format!(
             "{:?}",
             (
-                &command.table,
-                command.catalog.as_deref().unwrap_or(lance::DATABASE),
-                command.schema.as_deref().unwrap_or(lance::DEFAULT_SCHEMA),
+                &key[2],
+                key[0].as_str(),
+                key[1].as_str(),
                 command
                     .options
                     .iter()
@@ -52,68 +63,35 @@ impl SqlService {
             )
         );
         let options = crate::catalog::management::write_options(&command.options)?;
-        let shared = self.namespace_gate.clone().write_owned().await;
-        let key = crate::control::writes::key(
-            &command.table,
-            command.catalog.as_deref(),
-            command.schema.as_deref(),
-        )?;
-        let guard = self.writes.acquire(key.clone()).await?;
-        self.app.journal.admit(&key).await?;
+        // Submission is cancellable until the complete body has been received.
+        // Do not hold a catalog gate or destination lane across client I/O.
+        let (reader, digest) =
+            crate::catalog::management::decode_ingest(self.app.max_upload_bytes, stream)
+                .await?
+                .into_parts();
+        let identity = format!("Arrow ingest {command_identity} sha256:{digest}");
+        let catalog_guard = self.namespace_gate.clone().write_owned().await;
+        let destination_guard = self.writes.acquire(key.clone()).await?;
         let app = self.app.clone();
+        // After admission the task owns the guards through publication, even
+        // if the client disconnects before receiving the result.
         tokio::spawn(async move {
-            let (_guard, _shared) = (guard, shared);
-            let mut reader = crate::catalog::management::decode_ingest(
-                app.max_upload_bytes,
-                request.into_inner(),
-            )
-            .await?;
-            use sha2::{Digest, Sha256};
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = reader.get_ref().try_clone().map_err(internal)?;
-            file.seek(SeekFrom::Start(0)).map_err(internal)?;
-            let mut digest = Sha256::new();
-            let mut buffer = [0u8; 65536];
-            loop {
-                let n = file.read(&mut buffer).map_err(internal)?;
-                if n == 0 {
-                    break;
-                }
-                digest.update(&buffer[..n]);
-            }
-            file.seek(SeekFrom::Start(0)).map_err(internal)?;
-            // Include typed command/options and complete validated IPC bytes.
-            let identity = format!(
-                "Arrow ingest {command_identity} sha256:{:x}",
-                digest.finalize()
-            );
+            let (_destination, _catalog) = (destination_guard, catalog_guard);
             if let Some(id) = request_id.as_deref() {
-                if let Some(rows) = app.journal.request_result(id, &identity).await? {
+                if let Some(rows) = app
+                    .journal
+                    .request_result(id, &identity, Some(&key))
+                    .await?
+                {
                     return Ok(rows);
                 }
             }
-            // StreamReader buffered its first schema message; reset after cloning
-            // the file descriptor (which shares a cursor on Unix).
-            reader = datafusion::arrow::ipc::reader::StreamReader::try_new(file, None)
-                .map_err(internal)?;
-            let scoped = app
-                .catalog
-                .for_database(command.catalog.as_deref().unwrap_or(lance::DATABASE))
-                .await
-                .map_err(internal)?;
-            if scoped
-                .table_names_in(command.schema.as_deref().unwrap_or(lance::DEFAULT_SCHEMA))
-                .await
-                .map_err(internal)?
-                .contains(&command.table)
-            {
-                return Err(Status::already_exists("Table already exists"));
-            }
-            // Complete/validate upload before admitting effects; an interrupted
-            // upload creates no pending write and cannot publish a partial table.
+            // Check the current catalog and ledger, not their state at the
+            // beginning of the upload. Publication changes the shared manifest.
+            app.journal.admit(&key).await?;
             app.journal.admit_namespace_change().await?;
             let change = lance::CatalogChange::CreateTable {
-                path: key.to_vec(),
+                path,
                 if_not_exists: false,
             };
             let intent = lance::prepare_catalog_write(app.catalog.root())
@@ -139,5 +117,97 @@ impl SqlService {
         })
         .await
         .map_err(internal)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_flight::{
+        encode::FlightDataEncoderBuilder, sql::server::FlightSqlService, FlightDescriptor,
+    };
+    use datafusion::arrow::{array::Int64Array, record_batch::RecordBatch};
+    use futures::{stream, StreamExt, TryStreamExt};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn stalled_upload_leaves_catalog_free_and_rechecks_destination() {
+        let (dir, service) = crate::tests::flight_tests::service().await;
+        let command = CommandStatementIngest {
+            table_definition_options: Some(TableDefinitionOptions {
+                if_not_exist: TableNotExistOption::Create as i32,
+                if_exists: TableExistsOption::Fail as i32,
+            }),
+            table: "upload".into(),
+            ..Default::default()
+        };
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![7])) as _)]).unwrap();
+        let (arrived, receiving) = oneshot::channel();
+        let (finish, end) = oneshot::channel();
+        let stream = stream::once(async { Ok(batch) }).chain(
+            stream::once(async move {
+                arrived.send(()).unwrap();
+                end.await.unwrap();
+                None
+            })
+            .filter_map(|item| async move { item }),
+        );
+        let stream = FlightDataEncoderBuilder::new()
+            .build(stream)
+            .map_err(Status::from);
+        let upload = tokio::spawn({
+            let service = service.clone();
+            async move { service.ingest_stream(command, None, stream).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), receiving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!upload.is_finished());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            service.get_flight_info_catalogs(
+                CommandGetCatalogs {},
+                Request::new(FlightDescriptor::default()),
+            ),
+        )
+        .await
+        .expect("stalled upload must not block metadata")
+        .unwrap();
+        {
+            let _gate = service
+                .namespace_gate
+                .try_write()
+                .expect("stalled upload must not block catalog writes");
+            crate::catalog::management::update(
+                &service.app.catalog,
+                "CREATE TABLE upload (id BIGINT)",
+            )
+            .await
+            .unwrap();
+        }
+        finish.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), upload)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "finished upload must not overwrite the intervening create"
+        );
+        assert!(service.app.journal.operations().await.unwrap().is_empty());
+        assert_eq!(
+            service
+                .app
+                .catalog
+                .table_at(&["upload".into()])
+                .await
+                .unwrap()
+                .version(),
+            1
+        );
+        drop(dir);
     }
 }

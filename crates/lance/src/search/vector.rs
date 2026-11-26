@@ -23,7 +23,7 @@ use datafusion::{
     catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider},
     common::{
         tree_node::{TreeNode, TreeNodeRecursion},
-        DFSchema, ExprSchema, Result, ScalarValue, TableReference,
+        DFSchema, ExprSchema, Result, ScalarValue,
     },
     execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{Expr, ExprSchemable, TableType},

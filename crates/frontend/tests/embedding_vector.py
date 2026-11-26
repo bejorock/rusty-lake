@@ -84,7 +84,7 @@ try:
             assert probe == [{'v': None}]
             dimension = int(os.getenv('EMBEDDING_DIMENSIONS', '1536'))
             evidence['dimensions'] = dimension
-            evidence['before_tables'] = query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+            evidence['before_tables'] = query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
             assert update(f'CREATE TABLE {name} (id BIGINT, body VARCHAR, v REAL[{dimension}])') == 0
             created = True
             assert update(f'CREATE TABLE {source_name} (id BIGINT, body VARCHAR)') == 0
@@ -115,7 +115,7 @@ try:
             literal = '[' + ','.join(repr(v) for v in q) + ']'
             evidence['vectors'] = stored
             evidence['query_vector'] = q
-            version = query(f"SELECT version FROM erica.system.tables WHERE table_schema='public' AND table_name='{name}'")[0]['version']
+            version = query(f"SELECT version FROM system.tables WHERE table_schema='__root' AND table_name='{name}'")[0]['version']
             evidence['searches'] = {}
             for metric in ('l2', 'cosine', 'dot'):
                 sql = f"SELECT id,_distance FROM vector_search('{name}','v',{literal},3,'{metric}') ORDER BY _distance,id"
@@ -133,16 +133,16 @@ try:
                     assert math.isfinite(got) and abs(got-d) < 2e-5, (metric, got, d)
                 evidence['searches'][metric] = {'results': rows, 'reference': expected}
             assert cache_rows() == cached, 'Search or warm query changed cache/timestamps'
-            assert query(f"SELECT version FROM erica.system.tables WHERE table_schema='public' AND table_name='{name}'")[0]['version'] == version
+            assert query(f"SELECT version FROM system.tables WHERE table_schema='__root' AND table_name='{name}'")[0]['version'] == version
             evidence['table_version'] = version
             evidence['cache_unchanged'] = True
             assert update(f'DROP TABLE {name}') == 0
             created = False
             assert update(f'DROP TABLE {source_name}') == 0
             source_created = False
-            evidence['after_tables'] = query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+            evidence['after_tables'] = query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
             assert evidence['before_tables'] == evidence['after_tables']
-            evidence['ledger'] = query('SELECT state,COUNT(*) AS n FROM erica.system.write_operations GROUP BY state ORDER BY state')
+            evidence['ledger'] = query('SELECT state,COUNT(*) AS n FROM system.write_operations GROUP BY state ORDER BY state')
             assert all(row['state'] != 'pending' for row in evidence['ledger'])
     evidence['jobs'] = [j for j in jobs() if j['job_id'] not in start]
     assert evidence['jobs'] and all(j['status'] == 'Completed' for j in evidence['jobs'])

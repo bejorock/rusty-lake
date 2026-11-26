@@ -66,7 +66,7 @@ try:
                     statement.adbc_statement.set_sql_query(sql)
                     return statement.adbc_statement.execute_update()
             dimension = int(os.getenv('EMBEDDING_DIMENSIONS', '1536'))
-            before = query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+            before = query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
             assert update(f'CREATE TABLE {name} (id BIGINT,body VARCHAR,v REAL[{dimension}])') == 0
             active.append(name)
             assert update(f'CREATE TABLE {source} (id BIGINT,body VARCHAR)') == 0
@@ -76,7 +76,7 @@ try:
             assert len(cached()) == 2
             stored = query(f'SELECT id,v FROM {name} ORDER BY id')
             assert stored[3]['v'] is None and stored[0]['v'] == stored[2]['v']
-            version_sql = f"SELECT version FROM erica.system.tables WHERE table_schema='public' AND table_name='{name}'"
+            version_sql = f"SELECT version FROM system.tables WHERE table_schema='__root' AND table_name='{name}'"
             version = query(version_sql)[0]['version']
             # A truly cold query text: inference must execute inside vector search.
             expression = f"embed('default','{texts[2]}')"
@@ -121,8 +121,8 @@ try:
             for table in list(active):
                 assert update(f'DROP TABLE {table}') == 0
                 active.remove(table)
-            assert query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name') == before
-            evidence['ledger'] = query('SELECT state,COUNT(*) AS n FROM erica.system.write_operations GROUP BY state ORDER BY state')
+            assert query('SELECT * FROM system.tables ORDER BY table_schema,table_name') == before
+            evidence['ledger'] = query('SELECT state,COUNT(*) AS n FROM system.write_operations GROUP BY state ORDER BY state')
             assert all(r['state'] != 'pending' for r in evidence['ledger'])
     evidence['jobs'] = [j for j in jobs() if j['job_id'] not in start]
     assert evidence['jobs'] and all(j['status']=='Completed' for j in evidence['jobs'])

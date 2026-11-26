@@ -11,7 +11,7 @@ A frontend accepts SQL and manages the catalog, a scheduler distributes query ta
 | Feature | What you can do |
 | --- | --- |
 | SQL analytics | Filter, join, group, aggregate and use window functions across tables and databases. |
-| Databases and schemas | Organize persistent Lance tables with `database.schema.table` names. |
+| Optional namespaces | Create tables and views at the root or organize them in explicit, nested Lance namespaces. |
 | Table writes | Create and drop tables, insert rows or query results, and delete matching rows. |
 | Persistent views | Save read-only SQL queries over Lance tables and query them by name. |
 | Arrow ingestion | Create tables from Arrow IPC streams through Flight SQL. |
@@ -117,24 +117,24 @@ The Rust client connects to `http://127.0.0.1:50060` by default. Use `FLIGHT_SQL
 
 The remaining SQL examples use the same query/update distinction. Arrow Flight SQL clients, including the ADBC Flight SQL driver, can also connect. Use autocommit mode; general transactions are not supported.
 
-### Databases, schemas and tables
+### Tables and optional namespaces
 
-The default database is `erica`, and its default schema is `public`. An unqualified name such as `events` resolves to `erica.public.events`.
+A fresh warehouse has an implicit root and **no prebuilt namespaces**. `orders` means a root table; `sales.orders` means a table inside `sales`. There is no namespace search or fallback.
 
 ```sql
-CREATE DATABASE sales;
-CREATE SCHEMA sales.analytics;
+CREATE NAMESPACE sales;
+CREATE NAMESPACE sales.analytics;
 CREATE TABLE sales.analytics.orders (id BIGINT, amount DECIMAL(12, 2));
 
 INSERT INTO sales.analytics.orders VALUES (1, 19.50), (2, 42.00);
 SELECT * FROM sales.analytics.orders ORDER BY id;
 
 DROP TABLE sales.analytics.orders;
-DROP SCHEMA sales.analytics;
-DROP DATABASE sales;
+DROP NAMESPACE sales.analytics;
+DROP NAMESPACE sales;
 ```
 
-Databases and schemas are persisted as Lance namespaces. Dropping a table unregisters it; it does not immediately reclaim its stored files.
+Create parents explicitly and empty a namespace before dropping it. Existing objects keep their paths. If you previously relied on the implicit `erica.public` default, qualify those names (for example, `erica.public.orders`). The explicit `CREATE DATABASE` and `CREATE SCHEMA` commands remain available for compatibility. Dropping a table unregisters it; it does not immediately reclaim its stored files. Upgrade the frontend, scheduler and executors together before using the new naming model.
 
 ### Insert, delete, join and aggregate
 
@@ -161,7 +161,7 @@ Queries also support CTEs, subqueries, outer/semi/anti joins, window functions a
 ### Persistent SQL views
 
 ```sql
-CREATE VIEW erica.public.customer_totals AS
+CREATE VIEW customer_totals AS
 SELECT customer_id, SUM(amount) AS total
 FROM orders
 GROUP BY customer_id;
@@ -170,21 +170,21 @@ SELECT * FROM customer_totals WHERE total > 100 ORDER BY total DESC;
 DROP VIEW IF EXISTS customer_totals;
 ```
 
-Run `CREATE VIEW` and `DROP VIEW` with `client-cli --update`. A view stores its definition, not query results. Unqualified names in the definition resolve relative to the view's database and schema, and each new query uses current base-table snapshots. Views appear as `VIEW` in SQL and Flight SQL metadata. Drop a view before dropping its base tables. This release supports read-only views over ordinary Lance tables, including joins and aggregations; nested views, search table functions, and materialized views are not supported.
+Run `CREATE VIEW` and `DROP VIEW` with `client-cli --update`. A view stores its definition, not query results. Unqualified names in new definitions resolve at the root, even when the view is in a named namespace. Existing views keep their original name bindings. Each new query uses current base-table snapshots. Views appear as `VIEW` in SQL and Flight SQL metadata. Drop a view before dropping its base tables. This release supports read-only views over ordinary Lance tables, including joins and aggregations; nested views, search table functions, and materialized views are not supported.
 
 ### Arrow ingestion and metadata
 
 Create a table from an Arrow IPC **stream** file:
 
 ```sh
-./target/debug/client-cli --ingest erica.public.imported input.arrow
+./target/debug/client-cli --ingest imported input.arrow
 ```
 
-Ingestion is create-only, not append or upsert. Flight SQL exposes catalog, schema, table and column metadata; SQL metadata is also available:
+Ingestion is create-only, not append or upsert. Flight SQL exposes catalog, schema, table and column metadata. It represents the root as `__erica_root` / `__root`; these are not stored Lance namespaces. Deeper namespaces use the first component as the catalog and the remaining components as a dotted schema. SQL metadata is also available:
 
 ```sql
 SELECT table_schema, table_name FROM information_schema.tables;
-SELECT * FROM erica.system.tables;
+SELECT * FROM system.tables;
 ```
 
 ### Full-text search
@@ -284,7 +284,7 @@ Inspect durable operation outcomes:
 
 ```sql
 SELECT operation_id, table_name, state, affected_rows
-FROM erica.system.write_operations;
+FROM system.write_operations;
 ```
 
 For an intentional retry, send the same request UUID and identical statement or ingestion payload:
@@ -312,11 +312,11 @@ Retention and orphan cleanup are **offline** operations. Stop the active fronten
 ```sh
 # Preview only:
 ./target/debug/frontend --catalog-root s3://YOUR_BUCKET/warehouse \
-  --cleanup-table erica.public.orders --retain-days 30
+  --cleanup-table orders --retain-days 30
 
 # Execute after reviewing the preview:
 ./target/debug/frontend --catalog-root s3://YOUR_BUCKET/warehouse \
-  --cleanup-table erica.public.orders --retain-days 30 \
+  --cleanup-table orders --retain-days 30 \
   --execute-cleanup --confirm-quiescent
 ```
 

@@ -2,6 +2,7 @@
 use super::*;
 #[derive(Debug)]
 struct FtsFunction {
+    defaults: (String, String),
     tables: HashMap<String, Snapshot>,
     list: bool,
 }
@@ -37,15 +38,10 @@ impl TableFunctionImpl for FtsFunction {
                 _ => Err(invalid("FTS arguments must be string literals")),
             })
             .collect::<Result<Vec<_>>>()?;
-        let reference = datafusion::common::TableReference::parse_str(&values[0])
-            .resolve(crate::DATABASE, crate::DEFAULT_SCHEMA);
-        let key = format!(
-            "{}.{}.{}",
-            reference.catalog, reference.schema, reference.table
-        );
+        let key = crate::catalog::search_path(&values[0], &self.defaults)?;
         let snapshot = self
             .tables
-            .get(&key)
+            .get(&crate::quoted_path(&key))
             .ok_or_else(|| invalid("FTS table does not exist"))?
             .clone();
         let operation = if self.list {
@@ -67,11 +63,13 @@ impl TableFunctionImpl for FtsFunction {
 }
 #[derive(Debug)]
 struct VectorIndexes {
+    defaults: (String, String),
     tables: HashMap<String, Snapshot>,
 }
 impl TableFunctionImpl for VectorIndexes {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let base = FtsFunction {
+            defaults: self.defaults.clone(),
             tables: self.tables.clone(),
             list: true,
         }
@@ -87,13 +85,20 @@ impl TableFunctionImpl for VectorIndexes {
 }
 /// Register query-only functions over this session's pinned catalog snapshots.
 pub fn register_fts(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
+    let defaults = crate::catalog::search_defaults(ctx);
     let tables: HashMap<_, _> = tables
         .into_iter()
-        .map(|(name, table)| (name, table.snapshot.clone()))
+        .map(|(name, table)| {
+            (
+                crate::catalog::search_registration_key(&name),
+                table.snapshot.clone(),
+            )
+        })
         .collect();
     ctx.register_udtf(
         "fts_search",
         Arc::new(FtsFunction {
+            defaults: defaults.clone(),
             tables: tables.clone(),
             list: false,
         }),
@@ -101,9 +106,13 @@ pub fn register_fts(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>
     ctx.register_udtf(
         "fts_indexes",
         Arc::new(FtsFunction {
+            defaults: defaults.clone(),
             tables: tables.clone(),
             list: true,
         }),
     );
-    ctx.register_udtf("vector_indexes", Arc::new(VectorIndexes { tables }));
+    ctx.register_udtf(
+        "vector_indexes",
+        Arc::new(VectorIndexes { tables, defaults }),
+    );
 }

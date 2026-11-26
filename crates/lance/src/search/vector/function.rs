@@ -2,11 +2,13 @@
 use super::*;
 #[derive(Debug)]
 struct VectorFunction {
+    defaults: (String, String),
     tables: HashMap<String, Arc<LanceTable>>,
     ann: bool,
 }
 impl TableFunctionImpl for VectorFunction {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        let session = &self.defaults;
         let args = args.exprs();
         let sql_bounded_ann = self.ann && args.len() == 5;
         let scored_relation =
@@ -20,15 +22,10 @@ impl TableFunctionImpl for VectorFunction {
                 "Use vector_search('table','column',query[,'metric']) for a SQL-composable exact relation; vector_search_ann('table','column',query,'metric',nprobes) requires SQL ORDER BY _distance ASC LIMIT; legacy vector_search(...,k[,'metric'[, 'filter']]) and vector_search_ann(...,k,'metric',nprobes[, 'filter']) retain bounded results",
             ));
         }
-        let reference = TableReference::parse_str(&text(&args[0])?)
-            .resolve(crate::DATABASE, crate::DEFAULT_SCHEMA);
-        let key = format!(
-            "{}.{}.{}",
-            reference.catalog, reference.schema, reference.table
-        );
+        let key = crate::catalog::search_path(&text(&args[0])?, session)?;
         let table = self
             .tables
-            .get(&key)
+            .get(&crate::quoted_path(&key))
             .ok_or_else(|| invalid("Vector table does not exist"))?;
         let k = if scored_relation || sql_bounded_ann {
             0
@@ -110,16 +107,25 @@ impl TableFunctionImpl for VectorFunction {
 pub fn register_vector(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
     ctx.add_optimizer_rule(Arc::new(crate::ExactVectorTopK));
     ctx.add_analyzer_rule(Arc::new(crate::vector_optimizer::SearchBoundaryAnalyzer));
-    let tables: HashMap<_, _> = tables.into_iter().collect();
+    let defaults = crate::catalog::search_defaults(ctx);
+    let tables: HashMap<_, _> = tables
+        .into_iter()
+        .map(|(name, table)| (crate::catalog::search_registration_key(&name), table))
+        .collect();
     ctx.register_udtf(
         "vector_search_ann",
         Arc::new(VectorFunction {
+            defaults: defaults.clone(),
             tables: tables.clone(),
             ann: true,
         }),
     );
     ctx.register_udtf(
         "vector_search",
-        Arc::new(VectorFunction { tables, ann: false }),
+        Arc::new(VectorFunction {
+            tables,
+            defaults,
+            ann: false,
+        }),
     );
 }

@@ -1,5 +1,7 @@
 mod change;
 mod options;
+mod path;
+pub use path::*;
 mod registration;
 mod tables;
 mod views;
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use crate::{external, invalid, storage_options, validate_uri};
 use datafusion::common::Result;
 use lance_namespace::{
-    models::{CreateNamespaceRequest, DropNamespaceRequest, ListNamespacesRequest},
+    models::{CreateNamespaceRequest, ListNamespacesRequest},
     LanceNamespace,
 };
 use lance_namespace_impls::ConnectBuilder;
@@ -30,7 +32,9 @@ pub struct LanceCatalog {
 impl LanceCatalog {
     pub async fn open(root: &str) -> Result<Self> {
         validate_uri(root)?;
-        let mut builder = ConnectBuilder::new("dir").property("root", root);
+        let mut builder = ConnectBuilder::new("dir")
+            .property("root", root)
+            .property("dir_listing_enabled", "false");
         for (key, value) in storage_options() {
             builder = builder.property(format!("storage.{key}"), value);
         }
@@ -39,8 +43,10 @@ impl LanceCatalog {
             database: DATABASE.to_owned(),
             root: root.to_owned(),
         };
-        // ExistOk is idempotent and never overwrites an existing namespace.
-        catalog.create_database(DATABASE, true).await?;
+        // The pinned Directory Catalog initializes its empty V2 manifest on
+        // the write path. It then reports that the implicit root already
+        // exists; this creates no namespace row or user object.
+        catalog.create_namespace(vec![], true).await?;
         Ok(catalog)
     }
     pub fn root(&self) -> &str {
@@ -81,38 +87,24 @@ impl LanceCatalog {
         };
         scoped.create_schema(DEFAULT_SCHEMA, true).await
     }
-    pub async fn drop_database(&self, database: &str, if_exists: bool) -> Result<()> {
-        validate_schema(database)?;
-        if database == DATABASE {
-            return Err(invalid("The default erica database cannot be dropped"));
-        }
-        if !self
-            .database_names()
-            .await?
-            .iter()
-            .any(|name| name == database)
-        {
-            return if if_exists {
-                Ok(())
-            } else {
-                Err(invalid("Database does not exist"))
-            };
-        }
-        let scoped = self.for_database(database).await?;
-        let schemas = scoped.schema_names().await?;
-        if schemas.iter().any(|s| s != DEFAULT_SCHEMA) || !scoped.table_names().await?.is_empty() {
-            return Err(invalid(
-                "Database is not empty; drop its tables and user schemas first",
-            ));
-        }
-        if schemas.iter().any(|s| s == DEFAULT_SCHEMA) {
-            self.drop_namespace(vec![database.to_owned(), DEFAULT_SCHEMA.to_owned()], false)
-                .await?;
-        }
-        self.drop_namespace(vec![database.to_owned()], false).await
-    }
     pub async fn schema_names(&self) -> Result<Vec<String>> {
         self.list_namespaces(vec![self.database.clone()]).await
+    }
+    pub async fn namespace_paths(&self) -> Result<Vec<ObjectPath>> {
+        let mut paths = vec![vec![]];
+        let mut i = 0;
+        while i < paths.len() {
+            let parent = paths[i].clone();
+            i += 1;
+            for name in self.list_namespaces(parent.clone()).await? {
+                let mut path = parent.clone();
+                path.push(name);
+                if path::validate_namespace_path(&path).is_ok() {
+                    paths.push(path);
+                }
+            }
+        }
+        Ok(paths)
     }
     async fn list_namespaces(&self, parent: Vec<String>) -> Result<Vec<String>> {
         let mut names = Vec::new();
@@ -167,33 +159,6 @@ impl LanceCatalog {
             Err(error) => Err(external(error)),
         }
     }
-    pub async fn drop_schema(&self, schema: &str, if_exists: bool) -> Result<()> {
-        validate_schema(schema)?;
-        if schema == DEFAULT_SCHEMA {
-            return Err(invalid("The default public schema cannot be dropped"));
-        }
-        self.drop_namespace(vec![self.database.clone(), schema.to_owned()], if_exists)
-            .await
-    }
-    async fn drop_namespace(&self, id: Vec<String>, if_exists: bool) -> Result<()> {
-        let mut request = DropNamespaceRequest::new();
-        request.id = Some(id);
-        request.mode = Some(if if_exists { "Skip" } else { "Fail" }.into());
-        request.behavior = Some("Restrict".into());
-        match self.namespace.drop_namespace(request).await {
-            Ok(_) => Ok(()),
-            Err(lance_namespace::Error::Namespace { source, .. })
-                if if_exists
-                    && matches!(
-                        source.downcast_ref::<lance_namespace::NamespaceError>(),
-                        Some(lance_namespace::NamespaceError::NamespaceNotFound { .. })
-                    ) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(external(error)),
-        }
-    }
 }
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -205,7 +170,17 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 pub fn validate_schema(name: &str) -> Result<()> {
     validate_name(name)?;
-    if name.eq_ignore_ascii_case("system") || name.eq_ignore_ascii_case("information_schema") {
+    if [
+        "system",
+        "information_schema",
+        ROOT_CATALOG,
+        ROOT_SCHEMA,
+        "__manifest",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        || name.to_ascii_lowercase().starts_with(path::ENCODED_SCHEMA)
+    {
         return Err(invalid("Reserved SQL schema name"));
     }
     Ok(())

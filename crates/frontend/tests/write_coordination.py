@@ -54,10 +54,10 @@ try:
     update(f"INSERT INTO {name} VALUES (0,'rust seed')")
     update(f'CREATE INDEX body_fts ON {name} USING INVERTED (body)')
     # Different spellings of the same destination must use the very same lane.
-    spellings = [name, f'public.{name}', f'erica.public.{name}']
+    spellings = [name, f'"{name}"', f'__erica_root.__root.{name}']
     statements = [(f"INSERT INTO {spellings[i % 3]} VALUES ({i},'rust record')", i % 2 == 0) for i in range(1, 9)]
     statements += [(f"CALL optimize_fts_index('{spellings[i % 3]}','body_fts')", True) for i in range(3)]
-    statements += [(f'DELETE FROM erica.public.{name} WHERE id=0', False),
+    statements += [(f'DELETE FROM __erica_root.__root.{name} WHERE id=0', False),
                    (f"INSERT INTO {other} VALUES (100,'independent')", True)]
     results = wave(statements)
     assert results[:8] == [1] * 8, results

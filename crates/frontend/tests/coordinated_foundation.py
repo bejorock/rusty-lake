@@ -59,7 +59,7 @@ with db.connect(a.flight, autocommit=True) as conn:
 
     if a.phase == 'before':
         # The fixed prefix is safe only in the caller's newly created local catalog.
-        assert query('SELECT table_name FROM erica.system.tables') == []
+        assert query('SELECT table_name FROM system.tables') == []
         try:
             for table, schema in [(points, 'id BIGINT, v REAL[2]'),
                                   (docs, 'id BIGINT, body VARCHAR'),
@@ -121,18 +121,18 @@ with db.connect(a.flight, autocommit=True) as conn:
         update(f'CREATE TABLE {recovery} (id BIGINT)')
         assert update(f'INSERT INTO {recovery} VALUES (41),(42)') == 2
         assert update(f'DELETE FROM {recovery} WHERE id=41') == 1
-        rows = query(f"SELECT operation_id,state,dataset_uri,read_version,affected_rows FROM erica.system.write_operations WHERE table_name='{recovery}' ORDER BY operation_id")
+        rows = query(f"SELECT operation_id,state,dataset_uri,read_version,affected_rows FROM system.write_operations WHERE table_name='{recovery}' ORDER BY operation_id")
         assert rows and all(r['state'] == 'committed' for r in rows), rows
         (a.evidence / 'restart-before.json').write_text(json.dumps(rows, indent=2))
     else:
-        rows = query(f"SELECT operation_id,state,dataset_uri,read_version,affected_rows FROM erica.system.write_operations WHERE table_name='{recovery}' ORDER BY operation_id")
+        rows = query(f"SELECT operation_id,state,dataset_uri,read_version,affected_rows FROM system.write_operations WHERE table_name='{recovery}' ORDER BY operation_id")
         assert rows == json.loads((a.evidence / 'restart-before.json').read_text()), rows
         assert query(f'SELECT id FROM {recovery}') == [{'id': 42}]
         assert update(f'INSERT INTO {recovery} VALUES(43)') == 1
         assert query(f'SELECT id FROM {recovery} ORDER BY id') == [{'id': 42}, {'id': 43}]
         update(f'DROP TABLE {recovery}')
-        assert query('SELECT table_name FROM erica.system.tables') == []
-        pending = query("SELECT operation_id FROM erica.system.write_operations WHERE state='pending'")
+        assert query('SELECT table_name FROM system.tables') == []
+        pending = query("SELECT operation_id FROM system.write_operations WHERE state='pending'")
         assert pending == [], pending
         checks.append({'name': 'frontend_restart_keeps_records_and_accepts_writes', 'records': rows})
     (a.evidence / (a.phase + '-checks.json')).write_text(json.dumps(checks, indent=2))

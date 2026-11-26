@@ -61,6 +61,7 @@ async fn postgres_index_commit_and_fence_survive_replacement() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, true),
         Field::new("body", DataType::Utf8, true),
@@ -177,13 +178,13 @@ async fn postgres_request_identity_and_catalog_recovery() {
     drop(c);
     let c = Control::Postgres(super::postgres_tests::reopen(&root).await);
     assert_eq!(
-        c.request_result(&request, "CREATE DATABASE recoverable")
+        c.request_result(&request, "CREATE DATABASE recoverable", None)
             .await
             .unwrap(),
         Some(0)
     );
     assert!(c
-        .request_result(&request, "DROP DATABASE recoverable")
+        .request_result(&request, "DROP DATABASE recoverable", None)
         .await
         .is_err());
     // Independent SQL, same client identity: PG's unique index enforces it too.

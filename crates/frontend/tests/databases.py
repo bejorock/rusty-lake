@@ -46,7 +46,9 @@ with db.connect(args.flight, autocommit=True) as connection:
             result = subprocess.run([cli, "--update", f"CREATE DATABASE {other}"], env=env, capture_output=True, text=True, timeout=120)
             assert result.returncode == 0, result.stderr
             reject(f"CREATE DATABASE {name}")
-            for sql in ["CREATE DATABASE system", "CREATE DATABASE a.b", f"CREATE OR REPLACE DATABASE {name}", f"DROP DATABASE {name} CASCADE", "DROP DATABASE erica"]:
+            # There is no protected default database in the root-first model.
+            # Exercise restrictive drops only against fixtures owned by this test.
+            for sql in ["CREATE DATABASE system", "CREATE DATABASE a.b", f"CREATE OR REPLACE DATABASE {name}", f"DROP DATABASE {name} CASCADE"]:
                 reject(sql)
             update(f"CREATE SCHEMA {name}.analytics")
             update(f"CREATE TABLE {name}.public.events (id BIGINT)")
@@ -62,7 +64,7 @@ with db.connect(args.flight, autocommit=True) as connection:
             assert len(objects) == 1 and objects[0]["catalog_name"] == name, objects
             assert objects[0]["catalog_db_schemas"][0]["db_schema_tables"][0]["table_name"] == "events", objects
             catalogs = connection.adbc_get_objects(depth="catalogs").read_all().to_pylist()
-            assert {name, other, "erica"}.issubset({c["catalog_name"] for c in catalogs}), catalogs
+            assert {name, other, "__erica_root"}.issubset({c["catalog_name"] for c in catalogs}), catalogs
             assert query(f"SELECT table_name FROM {name}.system.tables WHERE table_schema='public'") == [{"table_name": "events"}]
             assert query(f"SELECT catalog_name FROM information_schema.schemata WHERE schema_name='analytics' AND catalog_name='{name}'") == [{"catalog_name": name}]
             with tempfile.NamedTemporaryFile(suffix=".arrow") as upload:

@@ -7,7 +7,7 @@ use arrow_flight::{
 use prost::Message;
 use tonic::{Code, Request};
 
-async fn service() -> (tempfile::TempDir, SqlService) {
+pub(crate) async fn service() -> (tempfile::TempDir, SqlService) {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::configuration::App {
         scheduler: "unused".into(),

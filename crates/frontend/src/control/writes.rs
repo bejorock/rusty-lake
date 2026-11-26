@@ -1,11 +1,8 @@
 //! Single-frontend table write lanes. No storage/network work while choosing a
 //! lane: the catalog snapshot must be loaded only after acquiring it.
-use datafusion::{
-    common::TableReference,
-    sql::{
-        parser::{DFParser, Statement},
-        sqlparser::ast::{FromTable, ObjectType, Statement as Ast, TableFactor, TableObject},
-    },
+use datafusion::sql::{
+    parser::{DFParser, Statement},
+    sqlparser::ast::{FromTable, ObjectType, Statement as Ast, TableFactor, TableObject},
 };
 use std::{
     collections::HashMap,
@@ -36,23 +33,24 @@ impl WriteLanes {
         Ok(lane.lock_owned().await)
     }
 }
+#[cfg(test)]
 pub(crate) fn key(table: &str, catalog: Option<&str>, schema: Option<&str>) -> Result<Key, Status> {
-    crate::catalog::management::target(table, catalog, schema)?;
-    Ok([
-        catalog.unwrap_or(lance::DATABASE).into(),
-        schema.unwrap_or(lance::DEFAULT_SCHEMA).into(),
-        table.into(),
-    ])
+    Ok(lance::ledger_key(&crate::catalog::management::target(
+        table, catalog, schema,
+    )?))
 }
 fn reference(name: &str) -> Result<Key, Status> {
-    let name = TableReference::parse_str(name);
-    key(name.table(), name.catalog(), name.schema())
+    let path = lance::parse_path(name).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    Ok(lance::ledger_key(&path))
 }
 /// Extract only the destination from syntax. Full semantic validation and
 /// planning happen later, while holding the lane. INSERT sources are not locked.
 pub(crate) fn target(sql: &str) -> Result<Option<Key>, Status> {
     if crate::catalog::indexes::is_index_statement(sql) {
         return reference(&crate::catalog::indexes::target(sql)?).map(Some);
+    }
+    if crate::catalog::management::is_namespace_ddl(sql) {
+        return Ok(None);
     }
     let mut parsed =
         DFParser::parse_sql(sql).map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -97,24 +95,36 @@ mod tests {
     use super::*;
     #[test]
     fn qualified_targets_share_lanes_but_preserve_quoted_case() {
-        let expected = Some(["erica".into(), "public".into(), "docs".into()]);
+        let expected = Some([
+            lance::ROOT_CATALOG.into(),
+            lance::ROOT_SCHEMA.into(),
+            "docs".into(),
+        ]);
         for sql in [
             "INSERT INTO DOCS VALUES (1)",
-            "DELETE FROM public.docs WHERE id=1",
-            "CREATE INDEX f ON erica.public.docs USING INVERTED (body)",
+            "DELETE FROM docs WHERE id=1",
+            "CREATE INDEX f ON docs USING INVERTED (body)",
             "CALL optimize_fts_index('docs','f')",
-            "CALL drop_fts_index('public.docs','f')",
+            "CALL drop_fts_index('docs','f')",
             "CREATE INDEX v ON docs USING IVF_FLAT (embedding) WITH (num_partitions=1)",
             "CALL optimize_vector_index('docs','v')",
-            "CALL drop_vector_index('public.docs','v')",
-            "DROP TABLE erica.public.docs",
+            "CALL drop_vector_index('docs','v')",
+            "DROP TABLE docs",
             "CREATE TABLE docs (id BIGINT)",
         ] {
             assert_eq!(target(sql).unwrap(), expected, "{sql}");
         }
-        assert_ne!(target("DELETE FROM \"Docs\"").unwrap(), expected);
-        assert_ne!(target("DELETE FROM sales.public.docs").unwrap(), expected);
-        assert_ne!(target("DELETE FROM analytics.docs").unwrap(), expected);
+        assert_eq!(
+            target("DROP TABLE sales.eu.raw.docs").unwrap(),
+            target("DROP TABLE sales.\"eu.raw\".docs").unwrap()
+        );
+        for sql in [
+            "DELETE FROM \"Docs\"",
+            "DELETE FROM erica.public.docs",
+            "DELETE FROM erica.docs",
+        ] {
+            assert_ne!(target(sql).unwrap(), expected);
+        }
         assert!(target("DELETE FROM docs; DELETE FROM other").is_err());
         assert!(target("CALL optimize_fts_index('docs','f', 'bad')").is_err());
     }

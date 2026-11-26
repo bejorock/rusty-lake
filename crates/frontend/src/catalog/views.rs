@@ -1,5 +1,5 @@
-//! Read-only SQL views over base tables. Definitions are bound to their home
-//! schema and rebuilt from fresh, per-query Lance providers when referenced.
+//! Read-only SQL views over base tables, rebuilt from fresh per-query providers.
+//! Old definitions retain their home schema resolution; new ones use the root.
 use datafusion::{
     common::{tree_node::TreeNodeRecursion, TableReference},
     datasource::{source_as_provider, ViewTable},
@@ -11,12 +11,18 @@ use lance::{LanceCatalog, LanceProvider, ViewDefinition, ViewPath};
 use std::{collections::BTreeMap, sync::Arc};
 use tonic::Status;
 
-fn bound_context(ctx: &SessionContext, path: &ViewPath) -> SessionContext {
+fn bound_context(ctx: &SessionContext, path: &ViewPath, root_resolution: bool) -> SessionContext {
+    let namespace = if root_resolution {
+        &[][..]
+    } else {
+        &path[..path.len() - 1]
+    };
+    let (catalog, schema) = lance::planning_namespace(namespace);
     let state = ctx.state();
     let config = state
         .config()
         .clone()
-        .with_default_catalog_and_schema(&path[0], &path[1])
+        .with_default_catalog_and_schema(catalog, schema)
         .with_create_default_catalog_and_schema(false);
     SessionContext::new_with_state(SessionStateBuilder::from(state).with_config(config).build())
 }
@@ -25,14 +31,16 @@ async fn plan(
     ctx: &SessionContext,
     path: &ViewPath,
     query: &str,
+    root_resolution: bool,
 ) -> anyhow::Result<(LogicalPlan, ViewDefinition)> {
     anyhow::ensure!(
         !query.is_empty() && query.len() <= 65536,
         "Invalid view query size"
     );
-    let ctx = bound_context(ctx, path);
+    let ctx = bound_context(ctx, path, root_resolution);
     let state = ctx.state();
-    let plan = state.create_logical_plan(query).await?;
+    let statement = super::names::statement(&ctx, query)?;
+    let plan = state.statement_to_plan(statement).await?;
     SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)
@@ -54,12 +62,16 @@ async fn plan(
                     "Views support only ordinary Lance base tables".into(),
                 ));
             }
-            let name = scan.table_name.clone().resolve(&path[0], &path[1]);
-            dependencies.insert([
-                name.catalog.to_string(),
-                name.schema.to_string(),
-                name.table.to_string(),
-            ]);
+            let defaults = &state.config_options().catalog;
+            let name = scan
+                .table_name
+                .clone()
+                .resolve(&defaults.default_catalog, &defaults.default_schema);
+            dependencies.insert(lance::resolved_path(
+                &name.catalog,
+                &name.schema,
+                &name.table,
+            ));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -75,6 +87,7 @@ async fn plan(
         ViewDefinition {
             query: query.to_owned(),
             dependencies,
+            root_resolution,
         },
     ))
 }
@@ -87,7 +100,7 @@ pub(crate) async fn definition(
     let ctx = base_context(catalog)
         .await
         .map_err(super::management::internal)?;
-    let (_, definition) = plan(&ctx, path, query)
+    let (_, definition) = plan(&ctx, path, query, true)
         .await
         .map_err(super::management::invalid)?;
     Ok(definition)
@@ -104,7 +117,7 @@ pub(crate) async fn register_referenced(
 
     let state = ctx.state();
     let config = state.config_options();
-    let statement = state.sql_to_statement(sql, &config.sql_parser.dialect)?;
+    let statement = super::names::statement(ctx, sql)?;
     let mut missing = BTreeSet::new();
     let mut discover_all = false;
     for reference in state.resolve_table_references(&statement)? {
@@ -121,11 +134,11 @@ pub(crate) async fn register_referenced(
                 name.table.clone(),
             );
             if !ctx.table_exist(reference).unwrap_or(false) {
-                missing.insert([
-                    name.catalog.to_string(),
-                    name.schema.to_string(),
-                    name.table.to_string(),
-                ]);
+                missing.insert(lance::resolved_path(
+                    &name.catalog,
+                    &name.schema,
+                    &name.table,
+                ));
             }
         }
     }
@@ -149,7 +162,8 @@ async fn register(
     let mut views = Vec::with_capacity(definitions.len());
     for (path, definition) in definitions {
         let compiled = async {
-            let (plan, observed) = plan(ctx, &path, &definition.query).await?;
+            let (plan, observed) =
+                plan(ctx, &path, &definition.query, definition.root_resolution).await?;
             anyhow::ensure!(
                 observed.dependencies == definition.dependencies,
                 "View dependencies changed"
@@ -170,11 +184,10 @@ async fn register(
                 continue;
             }
         };
-        let [db, schema, view] = path;
-        let name = TableReference::full(db, schema, view);
+        let name = lance::table_reference(&path);
         let ddl = format!(
             "CREATE VIEW {} AS {}",
-            name.to_quoted_string(),
+            lance::quoted_path(&path),
             definition.query
         );
         views.push((name, Arc::new(ViewTable::new(plan, Some(ddl)))));
@@ -188,7 +201,7 @@ async fn register(
 async fn base_context(catalog: &Arc<LanceCatalog>) -> anyhow::Result<SessionContext> {
     let ctx = SessionContext::new_with_config(
         SessionConfig::new()
-            .with_default_catalog_and_schema(lance::DATABASE, lance::DEFAULT_SCHEMA)
+            .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA)
             .with_create_default_catalog_and_schema(false),
     );
     catalog.register(&ctx).await?;

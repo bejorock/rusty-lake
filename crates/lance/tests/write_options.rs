@@ -31,6 +31,7 @@ async fn configured_rollover_preserves_rows_and_rejects_invalid_options() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     for options in [
         WriteOptions {
             max_rows_per_file: Some(0),

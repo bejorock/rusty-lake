@@ -47,7 +47,7 @@ if a.phase == 'prepare':
         if action=='index_optimize':
             success(f'CREATE INDEX body_fts ON {name} USING INVERTED(body)')
             success(f"INSERT INTO {name} VALUES(3,'rust appended')")
-        uri=query(f"SELECT dataset_uri FROM erica.system.write_operations WHERE table_name='{name}' AND dataset_uri NOT LIKE '%/__manifest' ORDER BY read_version DESC")[0]['dataset_uri']
+        uri=query(f"SELECT dataset_uri FROM system.write_operations WHERE table_name='{name}' AND dataset_uri NOT LIKE '%/__manifest' ORDER BY read_version DESC")[0]['dataset_uri']
         sql={'insert':f"INSERT INTO {name} VALUES(42,'rust late')",'delete':f'DELETE FROM {name} WHERE id=1','index_create':f'CREATE INDEX body_fts ON {name} USING INVERTED(body)','index_optimize':f"CALL optimize_fts_index('{name}','body_fts')"}[action]
         cases.append(dict(action=action,mode=mode,name=name,uri=uri,sql=sql,request_id=str(uuid.uuid4())))
     (d/'cases.json').write_text(json.dumps(cases,indent=2))
@@ -73,7 +73,7 @@ elif a.phase == 'submit':
 elif a.phase == 'verify':
     cases=json.loads((d/'cases.json').read_text())
     for x in cases:
-        op=query(f"SELECT state,affected_rows FROM erica.system.write_operations WHERE table_name='{x['name']}' AND dataset_uri='{x['uri']}' ORDER BY read_version DESC")[0]
+        op=query(f"SELECT state,affected_rows FROM system.write_operations WHERE table_name='{x['name']}' AND dataset_uri='{x['uri']}' ORDER BY read_version DESC")[0]
         expected='fenced' if x['mode']=='before' else 'committed'
         assert op['state']==expected,(x,op)
         retry=update(x['sql'],x['request_id'])

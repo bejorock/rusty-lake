@@ -14,15 +14,23 @@ use tonic::Status;
 
 use super::{internal, invalid, unsupported};
 
-pub fn target(table: &str, catalog: Option<&str>, schema: Option<&str>) -> Result<(), Status> {
-    lance::validate_schema(catalog.unwrap_or(lance::DATABASE)).map_err(invalid)?;
-    lance::validate_schema(schema.unwrap_or(lance::DEFAULT_SCHEMA)).map_err(invalid)?;
-    if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(Status::invalid_argument(
-            "Table names must contain only letters, digits, and underscores",
-        ));
-    }
-    Ok(())
+pub fn target(
+    table: &str,
+    catalog: Option<&str>,
+    schema: Option<&str>,
+) -> Result<lance::ObjectPath, Status> {
+    let path = match (catalog, schema) {
+        (None, None) => vec![table.into()],
+        (None, Some(ns)) => vec![ns.into(), table.into()],
+        (Some(catalog), Some(schema)) => lance::resolved_path(catalog, schema, table),
+        (Some(_), None) => {
+            return Err(invalid(
+                "Catalog metadata needs a schema for ingest or table resolution",
+            ))
+        }
+    };
+    lance::validate_path(&path).map_err(invalid)?;
+    Ok(path)
 }
 
 pub fn write_options(options: &HashMap<String, String>) -> Result<WriteOptions, Status> {
@@ -60,12 +68,15 @@ pub enum DdlPlan {
         create: bool,
         if_exists: bool,
     },
-    View(lance::CatalogChange),
+    Catalog(lance::CatalogChange),
 }
 
 /// Route by syntax only; definition/dependency resolution happens under the
 /// exclusive namespace gate, not while choosing a destination lane.
 pub fn is_catalog_ddl(sql: &str) -> bool {
+    if super::namespace::is_namespace_ddl(sql) {
+        return true;
+    }
     let Ok(statements) = DFParser::parse_sql(sql) else {
         return false;
     };
@@ -78,13 +89,16 @@ pub fn is_catalog_ddl(sql: &str) -> bool {
 }
 
 pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan, Status> {
+    if let Some(change) = super::namespace::parse(sql)? {
+        return Ok(DdlPlan::Catalog(change));
+    }
     let mut statements = DFParser::parse_sql(sql).map_err(invalid)?;
     if statements.len() != 1 {
         return Err(Status::invalid_argument(
             "Exactly one statement is required",
         ));
     }
-    let statement = statements.pop_front().unwrap();
+    let mut statement = statements.pop_front().unwrap();
     let Statement::Statement(ast) = &statement else {
         return Err(unsupported());
     };
@@ -154,8 +168,8 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
         let path = view_path(&view.name)?;
         let definition =
             crate::catalog::views::definition(catalog, &path, &view.query.to_string()).await?;
-        return Ok(DdlPlan::View(lance::CatalogChange::CreateView {
-            path: path.into(),
+        return Ok(DdlPlan::Catalog(lance::CatalogChange::CreateView {
+            path,
             definition,
         }));
     }
@@ -166,8 +180,8 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
         ..
     } = ast.as_ref()
     {
-        return Ok(DdlPlan::View(lance::CatalogChange::DropView {
-            path: view_path(&names[0])?.into(),
+        return Ok(DdlPlan::Catalog(lance::CatalogChange::DropView {
+            path: view_path(&names[0])?,
             if_exists: *if_exists,
         }));
     }
@@ -206,9 +220,24 @@ pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan,
             if_exists,
         });
     }
+    if let Statement::Statement(ast) = &mut statement {
+        let table = match ast.as_mut() {
+            Ast::CreateTable(c) => Some(&mut c.name),
+            Ast::Drop {
+                object_type: datafusion::sql::sqlparser::ast::ObjectType::Table,
+                names,
+                ..
+            } => Some(&mut names[0]),
+            _ => None,
+        };
+        if let Some(table) = table {
+            *table = crate::catalog::names::projected(&lance::object_path(table).map_err(invalid)?);
+        }
+    }
     let ctx = SessionContext::new_with_config(
         datafusion::prelude::SessionConfig::new()
-            .with_default_catalog_and_schema(lance::DATABASE, lance::DEFAULT_SCHEMA),
+            .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA)
+            .with_create_default_catalog_and_schema(false),
     );
     catalog.register(&ctx).await.map_err(internal)?;
     let plan = ctx
@@ -261,7 +290,7 @@ pub async fn catalog_change(
 > {
     use lance::CatalogChange as C;
     let (change, reader) = match ddl_plan(catalog, sql).await? {
-        DdlPlan::View(change) => (change, None),
+        DdlPlan::Catalog(change) => (change, None),
         DdlPlan::Database {
             name,
             create,
@@ -306,11 +335,7 @@ pub async fn catalog_change(
                 )
             }
             LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(c)) => {
-                let path = vec![
-                    c.name.catalog().unwrap_or(lance::DATABASE).into(),
-                    c.name.schema().unwrap_or(lance::DEFAULT_SCHEMA).into(),
-                    c.name.table().into(),
-                ];
+                let path = target(c.name.table(), c.name.catalog(), c.name.schema())?;
                 let schema = Arc::new(c.input.schema().as_arrow().clone());
                 let reader: Box<dyn datafusion::arrow::record_batch::RecordBatchReader + Send> =
                     Box::new(RecordBatchIterator::new(std::iter::empty(), schema));
@@ -324,11 +349,7 @@ pub async fn catalog_change(
             }
             LogicalPlan::Ddl(DdlStatement::DropTable(c)) => (
                 C::DropTable {
-                    path: vec![
-                        c.name.catalog().unwrap_or(lance::DATABASE).into(),
-                        c.name.schema().unwrap_or(lance::DEFAULT_SCHEMA).into(),
-                        c.name.table().into(),
-                    ],
+                    path: target(c.name.table(), c.name.catalog(), c.name.schema())?,
                     if_exists: c.if_exists,
                 },
                 None,
@@ -357,15 +378,7 @@ pub async fn update(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<i64, Statu
 fn view_path(
     name: &datafusion::sql::sqlparser::ast::ObjectName,
 ) -> Result<lance::ViewPath, Status> {
-    if !(1..=3).contains(&name.0.len()) || name.0.iter().any(|part| part.as_ident().is_none()) {
-        return Err(invalid(
-            "Use VIEW name, schema.name or database.schema.name",
-        ));
-    }
-    let name = datafusion::common::TableReference::parse_str(&name.to_string());
-    let path = crate::control::writes::key(name.table(), name.catalog(), name.schema())?;
-    lance::validate_schema(&path[2]).map_err(invalid)?;
-    Ok(path)
+    lance::object_path(name).map_err(invalid)
 }
 
 fn schema_target(name: &str) -> Result<(String, String), Status> {

@@ -87,10 +87,11 @@ async fn catalog_fence_beats_old_publisher_and_database_public_is_atomic() {
 #[tokio::test]
 async fn view_publication_is_fenced_or_reconciled_in_the_same_catalog_slot() {
     let (_dir, root, _) = fixture().await;
-    let path = ["erica".into(), "public".into(), "answer".into()];
+    let path = [String::from("answer")];
     let create = CatalogChange::CreateView {
         path: path.to_vec(),
         definition: crate::ViewDefinition {
+            root_resolution: true,
             query: "SELECT 42 AS answer".into(),
             dependencies: Default::default(),
         },
@@ -129,7 +130,7 @@ async fn view_publication_is_fenced_or_reconciled_in_the_same_catalog_slot() {
     assert!(crate::view_definitions(&root)
         .await
         .unwrap()
-        .contains_key(&path));
+        .contains_key(path.as_slice()));
     assert_eq!(
         publish_catalog_change(&intent, &create, None, WriteOptions::default())
             .await

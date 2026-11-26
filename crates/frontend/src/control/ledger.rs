@@ -43,7 +43,12 @@ impl Control {
             Self::Postgres(p) => p.begin_request(key, sql, intent, request_id).await,
         }
     }
-    pub(crate) async fn request_result(&self, id: &str, sql: &str) -> Result<Option<i64>, Status> {
+    pub(crate) async fn request_result(
+        &self,
+        id: &str,
+        sql: &str,
+        key: Option<&Key>,
+    ) -> Result<Option<i64>, Status> {
         self.reconcile(None).await?;
         if let Some(op) = self
             .operations()
@@ -51,7 +56,7 @@ impl Control {
             .into_iter()
             .find(|o| o.request_id.as_deref() == Some(id))
         {
-            if op.sql != sql {
+            if op.sql != sql || key.is_some_and(|key| key != &op.key) {
                 return Err(Status::invalid_argument(
                     "Request ID reused with different statement/payload",
                 ));

@@ -17,6 +17,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<lance::LanceCatalog>) {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     for name in ["docs", "other"] {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         catalog
@@ -635,9 +636,12 @@ async fn client_request_identity_survives_restart_and_rejects_changed_sql() {
         .unwrap();
     drop(journal); // Lost frontend reply and terminal record.
     let control: crate::control::Control = Journal::open(&path, &root).unwrap().into();
-    assert_eq!(control.request_result(&id, sql).await.unwrap(), Some(1));
+    assert_eq!(
+        control.request_result(&id, sql, None).await.unwrap(),
+        Some(1)
+    );
     assert!(control
-        .request_result(&id, "INSERT INTO docs VALUES (43)")
+        .request_result(&id, "INSERT INTO docs VALUES (43)", None)
         .await
         .is_err());
     assert_eq!(

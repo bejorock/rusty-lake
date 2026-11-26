@@ -306,7 +306,14 @@ pub async fn plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan, Status
         vector,
         target_rows,
     } = parse(sql)?;
-    let reference = datafusion::common::TableReference::parse_str(&table_name);
+    let path = lance::parse_path(&table_name).map_err(invalid)?;
+    let config = ctx.state();
+    let defaults = &config.config_options().catalog;
+    let reference = if defaults.default_catalog != lance::ROOT_CATALOG && path.len() < 3 {
+        datafusion::common::TableReference::parse_str(&table_name)
+    } else {
+        lance::table_reference(&path)
+    };
     let provider = ctx.table_provider(reference).await.map_err(invalid)?;
     let table = provider
         .downcast_ref::<lance::LanceProvider>()

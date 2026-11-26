@@ -81,7 +81,7 @@ def expected_checks():
     rust = [[i] for i in live_docs if i % 2 == 0]
     check('FTS keyword oracle', "SELECT id FROM fts_search('documents','body','rust') ORDER BY id", rust)
     check('FTS SQL composition', "SELECT COUNT(*) FROM fts_search('documents','body','rust') d JOIN customers c ON d.customer_id=c.id WHERE c.region=2", [[sum(1 for r in rust if (r[0]%200)%4 == 2)]])
-    check('zero pending writes', "SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'", [[0]])
+    check('zero pending writes', "SELECT COUNT(*) FROM system.write_operations WHERE state='pending'", [[0]])
     return hashlib.sha256(json.dumps({'orders':rows,'events':erows,'rust':rust,'vectors':vector_ids}).encode()).hexdigest()
 
 try:
@@ -151,8 +151,8 @@ try:
         for table in ['analytics.orders','analytics.events','documents','vectors','customers']:
             call(f'DROP TABLE {table}',True)
         call('DROP SCHEMA analytics',True)
-        check('no fixture tables', 'SELECT COUNT(*) FROM erica.system.tables', [[0]])
-        check('no pending final', "SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'", [[0]])
+        check('no fixture tables', 'SELECT COUNT(*) FROM system.tables', [[0]])
+        check('no pending final', "SELECT COUNT(*) FROM system.write_operations WHERE state='pending'", [[0]])
     (a.evidence/f'{a.phase}-checks.json').write_text(json.dumps({'passed':True,'checks':checks},indent=2))
     print(json.dumps({'phase':a.phase,'passed':True,'checks':len(checks),'commands':len(trace)}))
 finally:

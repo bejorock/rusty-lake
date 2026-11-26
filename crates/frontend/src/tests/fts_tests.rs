@@ -14,6 +14,7 @@ async fn index_sql_validation_and_execution() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true)]));
     catalog
         .create_from_reader(
@@ -74,6 +75,7 @@ async fn vector_index_sql_lifecycle() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new(
         "v",
         DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
@@ -135,6 +137,7 @@ async fn manual_compaction_sql() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true)]));
     catalog
         .create_from_reader(
@@ -251,6 +254,7 @@ async fn manual_sorted_rewrite_sql() {
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, true)]));
     catalog
         .create_from_reader(

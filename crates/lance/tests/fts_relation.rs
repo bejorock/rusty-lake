@@ -146,6 +146,7 @@ async fn sql_filters_preserve_full_corpus_scores_across_index_append_delete_and_
             .await
             .unwrap(),
     );
+    catalog.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("body", DataType::Utf8, true),

@@ -10,12 +10,15 @@ use super::{validate_name, validate_schema, LanceCatalog};
 
 impl LanceCatalog {
     pub async fn table_names_in(&self, schema: &str) -> Result<Vec<String>> {
-        validate_schema(schema)?;
+        self.table_names_at(&[self.database.clone(), schema.to_owned()])
+            .await
+    }
+    pub async fn table_names_at(&self, path: &[String]) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut token = None;
         loop {
             let mut request = ListTablesRequest::new();
-            request.id = Some(vec![self.database.clone(), schema.to_owned()]);
+            request.id = Some(path.to_vec());
             request.page_token = token;
             request.include_declared = Some(false);
             let response = self
@@ -37,14 +40,13 @@ impl LanceCatalog {
         self.table_names_in(super::DEFAULT_SCHEMA).await
     }
     pub async fn table_in(&self, schema: &str, name: &str) -> Result<LanceTable> {
-        validate_schema(schema)?;
-        validate_name(name)?;
+        self.table_at(&[self.database.clone(), schema.to_owned(), name.to_owned()])
+            .await
+    }
+    pub async fn table_at(&self, path: &[String]) -> Result<LanceTable> {
+        super::validate_path(path)?;
         let mut request = DescribeTableRequest::new();
-        request.id = Some(vec![
-            self.database.clone(),
-            schema.to_owned(),
-            name.to_owned(),
-        ]);
+        request.id = Some(path.to_vec());
         request.vend_credentials = Some(false);
         let response = self
             .namespace

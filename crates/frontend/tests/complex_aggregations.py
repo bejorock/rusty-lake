@@ -117,7 +117,7 @@ with db.connect(a.flight, autocommit=True) as conn:
         finally:
             save('checks.json', checks)
 
-    baseline, _ = query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+    baseline, _ = query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
     save('tables-before.json', baseline)
     save('fixture.json', {'tables': [C,O,L,P,R], 'counts': [len(x) for x in [customers,orders,lines,products,refunds]],
                           'oracle_sha256': hashlib.sha256(json.dumps([customers,orders,lines,products,refunds],default=str).encode()).hexdigest()})
@@ -227,10 +227,10 @@ with db.connect(a.flight, autocommit=True) as conn:
     finally:
         for table in [R,L,O,P,C]:
             update(f'DROP TABLE IF EXISTS {table}')
-        restored,_=query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+        restored,_=query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
         save('tables-after.json',restored)
         assert restored==baseline,'Existing catalog changed'
-        pending,_=query("SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'")
+        pending,_=query("SELECT COUNT(*) FROM system.write_operations WHERE state='pending'")
         assert pending==[(0,)],pending
 
 records=[]

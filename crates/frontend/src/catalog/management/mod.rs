@@ -5,6 +5,7 @@
 mod ddl;
 mod ingest;
 mod mutation;
+mod namespace;
 
 #[cfg(test)]
 pub(crate) use ddl::update;
@@ -13,6 +14,7 @@ pub(crate) use ingest::decode_ingest;
 #[cfg(test)]
 pub(crate) use ingest::ingest;
 pub(crate) use mutation::mutation_plan;
+pub(crate) use namespace::is_namespace_ddl;
 
 use tonic::Status;
 

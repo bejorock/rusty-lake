@@ -57,7 +57,7 @@ if args.phase == "before":
     ddl("INSERT INTO view_demo.public.customers VALUES (1), (2)")
     create = """CREATE VIEW view_demo.public.customer_totals AS
 SELECT o.id, SUM(o.amount) AS total
-FROM orders o JOIN customers c ON o.id = c.id GROUP BY o.id"""
+FROM view_demo.public.orders o JOIN view_demo.public.customers c ON o.id = c.id GROUP BY o.id"""
     initial = int(scalar(view_count))
     request_id = str(uuid.uuid4())
     ddl(create, request_id=request_id)
@@ -72,17 +72,17 @@ FROM orders o JOIN customers c ON o.id = c.id GROUP BY o.id"""
     ddl("INSERT INTO view_demo.public.savings SELECT id, total FROM view_demo.public.customer_totals WHERE id = 2")
     check("SELECT amount FROM view_demo.public.savings", 40)
     ddl("DROP TABLE view_demo.public.savings")
-    ddl("CREATE VIEW view_demo.public.first_order AS SELECT amount FROM orders WHERE amount >= 20 ORDER BY amount LIMIT 1")
+    ddl("CREATE VIEW view_demo.public.first_order AS SELECT amount FROM view_demo.public.orders WHERE amount >= 20 ORDER BY amount LIMIT 1")
     check("SELECT amount FROM view_demo.public.first_order", 20)
     check("SELECT COUNT(*) FROM view_demo.public.first_order WHERE amount > 20", 0)
     ddl("DROP VIEW view_demo.public.first_order")
     ddl("DROP TABLE view_demo.public.orders", error="referenced by a view")
     ddl("DROP TABLE view_demo.public.customer_totals", error="held by a view")
-    ddl("CREATE VIEW view_demo.public.nested AS SELECT * FROM customer_totals", error="customer_totals")
+    ddl("CREATE VIEW view_demo.public.nested AS SELECT * FROM view_demo.public.customer_totals", error="customer_totals")
     ddl("INSERT INTO view_demo.public.orders VALUES (1, 5)")
     ddl("DELETE FROM view_demo.public.orders WHERE amount = 20")
     check("SELECT total FROM view_demo.public.customer_totals WHERE id = 1", 15)
-    check("SELECT COUNT(*) AS n FROM erica.system.write_operations WHERE state = 'pending'", 0)
+    check("SELECT COUNT(*) AS n FROM system.write_operations WHERE state = 'pending'", 0)
 else:
     check("SELECT total FROM view_demo.public.customer_totals WHERE id = 1", 15)
     check(view_count, (args.evidence / "view-count.txt").read_text())
@@ -91,5 +91,5 @@ else:
     ddl("DROP TABLE view_demo.public.orders")
     ddl("DROP TABLE view_demo.public.customers")
     ddl("DROP DATABASE view_demo")
-    check("SELECT COUNT(*) AS n FROM erica.system.write_operations WHERE state = 'pending'", 0)
+    check("SELECT COUNT(*) AS n FROM system.write_operations WHERE state = 'pending'", 0)
 print(f"PASS: {args.phase}")

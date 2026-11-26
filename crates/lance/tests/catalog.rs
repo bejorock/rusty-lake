@@ -26,6 +26,7 @@ async fn namespace_catalog_lifecycle_and_name_resolution() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     let catalog = Arc::new(LanceCatalog::open(root).await.unwrap());
+    catalog.create_database("erica", true).await.unwrap();
     assert!(catalog.table_names().await.unwrap().is_empty());
     catalog
         .create_table("events", ipc(vec![1, 2, 3]))

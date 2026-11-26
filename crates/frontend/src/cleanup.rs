@@ -4,16 +4,9 @@ use crate::{configuration::Args, control::Control};
 
 pub(crate) async fn run(args: &Args, control: &Control, target: &str) -> anyhow::Result<()> {
     control.admit_namespace_change().await?;
-    let parts: Vec<_> = target.split('.').collect();
-    let [database, schema, table] = parts.as_slice() else {
-        anyhow::bail!("Cleanup target must be database.schema.table");
-    };
-    for part in &parts {
-        lance::validate_schema(part)?;
-    }
+    let path = lance::parse_path(target)?;
     let catalog = lance::LanceCatalog::open(&args.catalog_root).await?;
-    let catalog = catalog.for_database(database).await?;
-    let provider = catalog.table_in(schema, table).await?;
+    let provider = catalog.table_at(&path).await?;
     let target_identity = lance::prepare_cleanup(&provider).await?;
     // Preview and all validation happen before an irreversible-operation barrier.
     let preview =
@@ -33,7 +26,7 @@ pub(crate) async fn run(args: &Args, control: &Control, target: &str) -> anyhow:
         mutation_id: String::new(),
         creation_transaction: "opaque".into(),
     };
-    let key = [database.to_string(), schema.to_string(), table.to_string()];
+    let key = lance::ledger_key(&path);
     let op = control
         .begin_request(
             key,

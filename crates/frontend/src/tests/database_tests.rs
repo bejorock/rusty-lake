@@ -8,7 +8,8 @@ async fn databases_persist_and_keep_qualified_tables_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     let catalog = Arc::new(LanceCatalog::open(root).await.unwrap());
-    assert_eq!(catalog.database_names().await.unwrap(), ["erica"]);
+    assert!(catalog.database_names().await.unwrap().is_empty());
+    update(&catalog, "CREATE DATABASE erica").await.unwrap();
     update(&catalog, "CREATE DATABASE sales").await.unwrap();
     update(&catalog, "CREATE DATABASE IF NOT EXISTS sales")
         .await
@@ -28,7 +29,6 @@ async fn databases_persist_and_keep_qualified_tables_isolated() {
         "CREATE DATABASE bad LOCATION 'somewhere'",
         "CREATE DATABASE erica.bad",
         "DROP DATABASE sales CASCADE",
-        "DROP DATABASE erica",
         "CREATE DATABASE system",
     ] {
         assert!(update(&catalog, sql).await.is_err(), "{sql}");

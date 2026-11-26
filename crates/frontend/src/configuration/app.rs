@@ -69,7 +69,8 @@ pub(crate) struct App {
 impl App {
     pub(crate) async fn session(&self) -> anyhow::Result<SessionContext> {
         let config = SessionConfig::new_with_ballista()
-            .with_default_catalog_and_schema(lance::DATABASE, lance::DEFAULT_SCHEMA)
+            .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA)
+            .with_create_default_catalog_and_schema(false)
             .with_information_schema(true)
             .with_target_partitions(4)
             .with_ballista_logical_extension_codec(lance::logical_codec())
@@ -84,25 +85,35 @@ impl App {
         // them as a normal SQL-readable system table, not a custom RPC.
         use datafusion::{catalog::MemorySchemaProvider, datasource::ViewTable};
         let mut fts_tables = Vec::new();
-        for database in self.catalog.database_names().await? {
-            let scoped = self.catalog.for_database(&database).await?;
-            let mut rows = Vec::new();
-            for schema in scoped.schema_names().await? {
-                for name in scoped.table_names_in(&schema).await? {
-                    let table = scoped.table_in(&schema, &name).await?;
-                    fts_tables.push((
-                        format!("{database}.{schema}.{name}"),
-                        Arc::new(table.clone()),
-                    ));
-                    rows.push(format!(
-                        "('{}', '{}', {}, {})",
-                        schema.replace('\'', "''"),
-                        name.replace('\'', "''"),
-                        table.version(),
-                        table.fragment_count()
-                    ));
-                }
+        let mut storage_rows = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let operations = self.journal.operations().await?;
+        for namespace in self.catalog.namespace_paths().await? {
+            let (database, schema) = lance::sql_namespace(&namespace);
+            let rows = storage_rows.entry(database.into()).or_default();
+            for name in self.catalog.table_names_at(&namespace).await? {
+                let mut path = namespace.clone();
+                path.push(name.clone());
+                let table = self.catalog.table_at(&path).await?;
+                // Catalogs can be shared with another Lance implementation.
+                // Do not interpolate externally registered names into SQL.
+                let schema = schema.replace('\'', "''");
+                let name = name.replace('\'', "''");
+                rows.push(format!(
+                    "('{schema}', '{name}', {}, {})",
+                    table.version(),
+                    table.fragment_count()
+                ));
+                fts_tables.push((lance::quoted_path(&path), Arc::new(table)));
             }
+        }
+        let all_storage_rows = storage_rows.values().flatten().cloned().collect::<Vec<_>>();
+        for (database, rows) in storage_rows {
+            let root_catalog = database == lance::ROOT_CATALOG;
+            let rows = if root_catalog {
+                &all_storage_rows
+            } else {
+                &rows
+            };
             let sql = if rows.is_empty() {
                 "SELECT CAST(NULL AS VARCHAR) AS table_schema, CAST(NULL AS VARCHAR) AS table_name, CAST(NULL AS BIGINT) AS version, CAST(NULL AS BIGINT) AS fragments WHERE false".to_owned()
             } else {
@@ -120,10 +131,9 @@ impl App {
             use datafusion::catalog::SchemaProvider;
             let system = Arc::new(MemorySchemaProvider::new());
             system.register_table("tables".into(), Arc::new(ViewTable::new(plan, None)))?;
-            let operations = self.journal.operations().await?;
             let rows = operations
                 .iter()
-                .filter(|op| op.key[0] == database)
+                .filter(|op| root_catalog || op.key[0] == database)
                 .map(|op| {
                     format!(
                         "('{}','{}','{}','{}','{}','{}',{},'{}',{})",
@@ -168,13 +178,12 @@ pub(crate) async fn read_query(
     sql: &str,
 ) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     use datafusion::execution::context::SQLOptions;
-    Ok(ctx
-        .sql_with_options(
-            sql,
-            SQLOptions::new()
-                .with_allow_ddl(false)
-                .with_allow_dml(false)
-                .with_allow_statements(false),
-        )
-        .await?)
+    let statement = crate::catalog::names::statement(ctx, sql)?;
+    let plan = ctx.state().statement_to_plan(statement).await?;
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+        .verify_plan(&plan)?;
+    Ok(ctx.execute_logical_plan(plan).await?)
 }

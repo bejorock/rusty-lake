@@ -118,7 +118,7 @@ with db.connect(a.flight,autocommit=True) as conn:
         check(label,f'SELECT id FROM {T} WHERE {predicate} ORDER BY id',
               [(r[0],)for r in rows if fn(r) is True])
 
-    baseline,_=query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+    baseline,_=query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
     save('tables-before.json',baseline)
     save('fixture.json',{'tables':[T,S],'rows':len(rows),'text_cases':texts})
     try:
@@ -178,10 +178,10 @@ with db.connect(a.flight,autocommit=True) as conn:
     finally:
         update(f'DROP TABLE IF EXISTS {T}')
         update(f'DROP TABLE IF EXISTS {S}')
-        restored,_=query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+        restored,_=query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
         save('tables-after.json',restored)
         assert restored==baseline,'Existing registered catalog changed'
-        pending,_=query("SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'")
+        pending,_=query("SELECT COUNT(*) FROM system.write_operations WHERE state='pending'")
         assert pending==[(0,)],pending
 
 records=[]

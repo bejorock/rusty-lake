@@ -16,27 +16,22 @@ use super::LanceCatalog;
 impl LanceCatalog {
     /// Fresh per-query view; providers are cached within each schema for pinning.
     pub async fn register(self: &Arc<Self>, ctx: &SessionContext) -> Result<()> {
-        for database in self.database_names().await? {
-            self.for_database(&database)
-                .await?
-                .register_database(ctx)
-                .await?;
-        }
-        Ok(())
-    }
-    async fn register_database(self: &Arc<Self>, ctx: &SessionContext) -> Result<()> {
-        let catalog = Arc::new(MemoryCatalogProvider::new());
-        for name in self.schema_names().await? {
+        let mut catalogs = BTreeMap::<String, Arc<MemoryCatalogProvider>>::new();
+        for path in self.namespace_paths().await? {
+            let (database, name) = super::planning_namespace(&path);
+            let catalog = catalogs.entry(database.to_owned()).or_default();
             let schema = Arc::new(CatalogSchema {
                 catalog: self.clone(),
-                namespace: name.clone(),
-                names: self.table_names_in(&name).await?,
+                names: self.table_names_at(&path).await?,
+                namespace: path,
                 tables: Mutex::new(HashMap::new()),
                 views: RwLock::new(BTreeMap::new()),
             });
             catalog.register_schema(&name, schema)?;
         }
-        ctx.register_catalog(&self.database, catalog);
+        for (name, catalog) in catalogs {
+            ctx.register_catalog(&name, catalog);
+        }
         Ok(())
     }
 }
@@ -44,7 +39,7 @@ impl LanceCatalog {
 #[derive(Debug)]
 struct CatalogSchema {
     catalog: Arc<LanceCatalog>,
-    namespace: String,
+    namespace: super::ObjectPath,
     names: Vec<String>,
     tables: Mutex<HashMap<String, Arc<dyn TableProvider>>>,
     views: RwLock<BTreeMap<String, Arc<dyn TableProvider>>>,
@@ -90,7 +85,9 @@ impl SchemaProvider for CatalogSchema {
             return Ok(Some(table.clone()));
         }
         let table: Arc<dyn TableProvider> = Arc::new(crate::LanceProvider::table(
-            self.catalog.table_in(&self.namespace, name).await?,
+            self.catalog
+                .table_at(&[self.namespace.clone(), vec![name.to_owned()]].concat())
+                .await?,
         ));
         tables.insert(name.to_owned(), table.clone());
         Ok(Some(table))

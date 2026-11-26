@@ -29,9 +29,9 @@ with db.connect(a.flight, autocommit=True) as conn:
         update(f'CREATE TABLE {name} (id BIGINT, body VARCHAR)')
         try:
             update(f"INSERT INTO {name} VALUES (1,'rust database database'),(2,'rust engine'),(3,'cooking ramen'),(4,NULL)")
-            update(f'CREATE INDEX body_fts ON erica.public.{name} USING INVERTED (body)')
+            update(f'CREATE INDEX body_fts ON {name} USING INVERTED (body)')
             def coverage(expected):
-                before = query(f"SELECT version FROM erica.system.tables WHERE table_schema='public' AND table_name='{name}'")[0]['version']
+                before = query(f"SELECT version FROM system.tables WHERE table_schema='__root' AND table_name='{name}'")[0]['version']
                 rows = query(f"SELECT * FROM fts_indexes('{name}')")
                 assert len(rows) == 1, rows
                 row = rows[0]
@@ -39,7 +39,7 @@ with db.connect(a.flight, autocommit=True) as conn:
                 assert row['table_version'] == before, row
                 actual = tuple(row[k] for k in ('indexed_rows','unindexed_rows','indexed_fragments','unindexed_fragments'))
                 assert actual == expected, (actual, expected)
-                after = query(f"SELECT version FROM erica.system.tables WHERE table_schema='public' AND table_name='{name}'")[0]['version']
+                after = query(f"SELECT version FROM system.tables WHERE table_schema='__root' AND table_name='{name}'")[0]['version']
                 assert before == after, (before, after)
             coverage((4,0,1,0))
             sql = f"SELECT id,_score FROM fts_search('{name}','body','rust') ORDER BY _score DESC,id"
@@ -75,7 +75,7 @@ while True:
             for line in log:
                 if 'LANCE_FTS ' in line:
                     e = json.loads(line.split('LANCE_FTS ',1)[1])
-                    if e['uri'].endswith('$'+name): events.append(e)
+                    if e['uri'].endswith('_'+name): events.append(e)
     if len(events) >= 12 or time.monotonic() >= deadline: break
     time.sleep(.1)
 assert len(events) == 12, events

@@ -42,13 +42,13 @@ if args.phase == 'prepare':
     call(f"CALL drop_fts_index('{name}','fts_body')", True)
     call(f"INSERT INTO {name} VALUES (6,'after')", True)
     assert cells(f'SELECT COUNT(*) FROM {name}') == [['5']]
-    pending = cells("SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'")
+    pending = cells("SELECT COUNT(*) FROM system.write_operations WHERE state='pending'")
     assert pending == [['0']], pending
     print(json.dumps({'phase': 'prepare', 'passed': True, 'table': name}))
 else:
     assert cells(f'SELECT id FROM {name} ORDER BY id') == [['1'],['2'],['3'],['4'],['6']]
     call(f"INSERT INTO {name} VALUES (7,'post cleanup')", True)
     assert cells(f'SELECT COUNT(*) FROM {name}') == [['6']]
-    assert cells("SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'") == [['0']]
+    assert cells("SELECT COUNT(*) FROM system.write_operations WHERE state='pending'") == [['0']]
     call(f'DROP TABLE {name}', True)
     print(json.dumps({'phase': 'verify', 'passed': True}))

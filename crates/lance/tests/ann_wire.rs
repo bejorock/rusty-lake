@@ -18,6 +18,7 @@ async fn bound_wire_plans_cannot_discard_sort_or_expand_limit() {
             .await
             .unwrap(),
     );
+    c.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new(
         "v",
         DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
@@ -140,6 +141,7 @@ async fn reanalysis_rejects_unfused_prefilters_and_swapped_candidate_sources() {
             .await
             .unwrap(),
     );
+    c.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new(
         "v",
         DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
@@ -274,6 +276,7 @@ async fn simplified_predicates_survive_scheduler_reanalysis() {
             .await
             .unwrap(),
     );
+    c.create_database("erica", true).await.unwrap();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new(

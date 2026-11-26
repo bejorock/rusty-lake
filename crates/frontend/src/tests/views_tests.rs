@@ -46,6 +46,7 @@ async fn persisted_view_binds_home_schema_and_replans_current_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let first = catalog(&dir).await;
     for sql in [
+        "CREATE DATABASE erica",
         "CREATE DATABASE sales",
         "CREATE SCHEMA sales.analytics",
         "CREATE TABLE erica.public.orders (id BIGINT, amount BIGINT)",
@@ -62,11 +63,11 @@ async fn persisted_view_binds_home_schema_and_replans_current_snapshots() {
     ] {
         query(&ctx, sql).await;
     }
-    update(&first, "CREATE VIEW sales.analytics.revenue AS SELECT SUM(o.amount) AS total FROM orders o JOIN customers c ON o.id = c.id").await.unwrap();
+    update(&first, "CREATE VIEW sales.analytics.revenue AS SELECT SUM(o.amount) AS total FROM sales.analytics.orders o JOIN sales.analytics.customers c ON o.id = c.id").await.unwrap();
     let result = "SELECT total FROM sales.analytics.revenue";
     let old = context(&first).await;
     assert_eq!(value(&old, result).await, 50);
-    update(&first, "CREATE VIEW sales.analytics.top_order AS SELECT amount FROM orders WHERE amount > 10 ORDER BY amount DESC LIMIT 1").await.unwrap();
+    update(&first, "CREATE VIEW sales.analytics.top_order AS SELECT amount FROM sales.analytics.orders WHERE amount > 10 ORDER BY amount DESC LIMIT 1").await.unwrap();
     let limited = context(&first).await;
     assert_eq!(
         value(&limited, "SELECT amount FROM sales.analytics.top_order").await,
@@ -143,6 +144,7 @@ async fn invalid_definition_does_not_block_other_queries_or_metadata() {
     update(&catalog, "CREATE VIEW valid AS SELECT 42 AS answer")
         .await
         .unwrap();
+    catalog.create_database("erica", true).await.unwrap();
     // Simulate an out-of-band catalog writer. SQL CREATE VIEW rejects this.
     let intent = lance::prepare_catalog_write(catalog.root()).await.unwrap();
     lance::publish_catalog_change(
@@ -150,6 +152,7 @@ async fn invalid_definition_does_not_block_other_queries_or_metadata() {
         &lance::CatalogChange::CreateView {
             path: vec!["erica".into(), "public".into(), "broken".into()],
             definition: lance::ViewDefinition {
+                root_resolution: false,
                 query: "SELECT * FROM missing".into(),
                 dependencies: Default::default(),
             },
@@ -162,7 +165,7 @@ async fn invalid_definition_does_not_block_other_queries_or_metadata() {
 
     let ctx = SessionContext::new_with_config(
         datafusion::prelude::SessionConfig::new()
-            .with_default_catalog_and_schema(lance::DATABASE, lance::DEFAULT_SCHEMA),
+            .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA),
     );
     catalog.register(&ctx).await.unwrap();
     for (sql, expected) in [
@@ -174,16 +177,19 @@ async fn invalid_definition_does_not_block_other_queries_or_metadata() {
             .unwrap();
         assert_eq!(value(&ctx, sql).await, expected);
     }
-    let error = views::register_referenced(&ctx, catalog.root(), "SELECT * FROM broken")
-        .await
-        .unwrap_err();
+    let error =
+        views::register_referenced(&ctx, catalog.root(), "SELECT * FROM erica.public.broken")
+            .await
+            .unwrap_err();
     assert!(error
         .to_string()
         .contains("Cannot plan view erica.public.broken"));
     let metadata = views::metadata_context(&catalog).await.unwrap();
     assert!(!metadata.table_exist("broken").unwrap());
     assert!(metadata.table_exist("valid").unwrap());
-    update(&catalog, "DROP VIEW broken").await.unwrap();
+    update(&catalog, "DROP VIEW erica.public.broken")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -192,16 +198,16 @@ async fn view_only_namespace_cannot_be_dropped() {
     let catalog = catalog(&dir).await;
     for sql in [
         "CREATE DATABASE demo",
-        "CREATE SCHEMA analytics",
+        "CREATE NAMESPACE analytics",
         "CREATE VIEW demo.public.v AS SELECT 42 AS answer",
         "CREATE VIEW analytics.v AS SELECT 43 AS answer",
     ] {
         update(&catalog, sql).await.unwrap();
     }
     assert!(update(&catalog, "DROP DATABASE demo").await.is_err());
-    assert!(update(&catalog, "DROP SCHEMA analytics").await.is_err());
+    assert!(update(&catalog, "DROP NAMESPACE analytics").await.is_err());
     update(&catalog, "DROP VIEW demo.public.v").await.unwrap();
     update(&catalog, "DROP VIEW analytics.v").await.unwrap();
     update(&catalog, "DROP DATABASE demo").await.unwrap();
-    update(&catalog, "DROP SCHEMA analytics").await.unwrap();
+    update(&catalog, "DROP NAMESPACE analytics").await.unwrap();
 }

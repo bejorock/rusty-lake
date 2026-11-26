@@ -52,11 +52,11 @@ def evidence(starts, marker, expected_rows, multi_scan=False):
                 for line in log:
                     if "LANCE_MUTATION " in line:
                         event = json.loads(line.split("LANCE_MUTATION ", 1)[1])
-                        if event["uri"].endswith("$" + target):
+                        if event["uri"].endswith("_" + target):
                             found.append(event)
                     if "LANCE_SCAN " in line:
                         event = json.loads(line.split("LANCE_SCAN ", 1)[1])
-                        if event["uri"].endswith("$" + source):
+                        if event["uri"].endswith("_" + source):
                             scans.append(event)
         if found and (not multi_scan or len(scans) >= 9):
             break
@@ -118,10 +118,10 @@ with db.connect(args.flight, autocommit=True) as connection:
             # null/cast failures are covered locally: after submission they may
             # intentionally leave a durable pending barrier, so do not inject
             # those failures into this reusable live destination.
-            version = query(f"SELECT version FROM erica.system.tables WHERE table_name='{target}'")[0]["version"]
+            version = query(f"SELECT version FROM system.tables WHERE table_name='{target}'")[0]["version"]
             for sql in [f"INSERT INTO {target} VALUES (99,'x') RETURNING id", f"INSERT INTO {target} VALUES (99,'x') ON CONFLICT DO NOTHING", f"DELETE FROM {target} WHERE id=1 RETURNING id", f"DELETE FROM {target} WHERE missing=1", f"UPDATE {target} SET id=0", f"ALTER TABLE {target} ADD COLUMN extra INT"]:
                 reject(sql)
-            assert query(f"SELECT version FROM erica.system.tables WHERE table_name='{target}'")[0]["version"] == version
+            assert query(f"SELECT version FROM system.tables WHERE table_name='{target}'")[0]["version"] == version
             starts = offsets()
             assert update(f"DELETE FROM {target} WHERE id < 0") == 0
             evidence(starts, "DELETE no match", 0)

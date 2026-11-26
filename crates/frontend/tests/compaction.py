@@ -23,7 +23,7 @@ def cells(sql):
             for line in call(sql).splitlines() if line.strip().startswith('|')][1:]
 
 def state():
-    return cells(f"SELECT version,fragments FROM erica.system.tables WHERE table_name='{name}'")[0]
+    return cells(f"SELECT version,fragments FROM system.tables WHERE table_name='{name}'")[0]
 
 try:
     call(f'CREATE TABLE {name} (id BIGINT, body VARCHAR)', True)
@@ -32,7 +32,7 @@ try:
     call(f'DELETE FROM {name} WHERE id=2', True)
     before = state()
     assert int(before[1]) == 2, before
-    call(f"CALL compact_table('erica.public.{name}', 1000000)", True)
+    call(f"CALL compact_table('{name}', 1000000)", True)
     after = state()
     assert after == [str(int(before[0]) + 1), '1'], (before, after)
     assert cells(f'SELECT id FROM {name} ORDER BY id') == [['1'], ['3']]

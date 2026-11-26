@@ -5,9 +5,13 @@ use datafusion::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
 use futures::{Stream, StreamExt};
 #[cfg(test)]
 use lance::{LanceCatalog, WriteOptions};
-use std::io::{Seek, SeekFrom};
+use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::sync::Arc;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+};
 use tonic::Status;
 
 use super::{internal, invalid};
@@ -49,7 +53,7 @@ pub async fn ingest_in<S>(
 where
     S: Stream<Item = Result<FlightData, Status>> + Send + 'static,
 {
-    let reader = decode_ingest(limit, stream).await?;
+    let (reader, _) = decode_ingest(limit, stream).await?.into_parts();
     let change = lance::CatalogChange::CreateTable {
         path: vec![catalog.database().into(), schema.into(), table.into()],
         if_not_exists: false,
@@ -66,7 +70,20 @@ where
     i64::try_from(rows).map_err(internal)
 }
 
-pub async fn decode_ingest<S>(limit: u64, stream: S) -> Result<StreamReader<std::fs::File>, Status>
+/// A complete, validated upload and its canonical IPC digest. Owning the
+/// reader retains the private spool file until publication or cancellation.
+pub(crate) struct DecodedUpload {
+    reader: StreamReader<File>,
+    digest: String,
+}
+
+impl DecodedUpload {
+    pub(crate) fn into_parts(self) -> (StreamReader<File>, String) {
+        (self.reader, self.digest)
+    }
+}
+
+pub(crate) async fn decode_ingest<S>(limit: u64, stream: S) -> Result<DecodedUpload, Status>
 where
     S: Stream<Item = Result<FlightData, Status>> + Send + 'static,
 {
@@ -118,7 +135,7 @@ where
         .schema()
         .cloned()
         .ok_or_else(|| Status::invalid_argument("Arrow schema is required"))?;
-    let file = tokio::task::spawn_blocking(move || -> Result<_, Status> {
+    tokio::task::spawn_blocking(move || -> Result<_, Status> {
         let mut writer = match writer {
             Some(writer) => writer,
             None => StreamWriter::try_new(tempfile::tempfile().map_err(internal)?, &arrow_schema)
@@ -127,9 +144,21 @@ where
         writer.finish().map_err(invalid)?;
         let mut file = writer.into_inner().map_err(invalid)?;
         file.seek(SeekFrom::Start(0)).map_err(internal)?;
-        Ok(file)
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            let n = file.read(&mut buffer).map_err(internal)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        file.seek(SeekFrom::Start(0)).map_err(internal)?;
+        Ok(DecodedUpload {
+            reader: StreamReader::try_new(file, None).map_err(invalid)?,
+            digest: format!("{:x}", digest.finalize()),
+        })
     })
     .await
-    .map_err(internal)??;
-    StreamReader::try_new(file, None).map_err(invalid)
+    .map_err(internal)?
 }

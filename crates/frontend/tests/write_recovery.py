@@ -35,7 +35,7 @@ with db.connect(a.flight, autocommit=True) as conn:
             assert update(f'INSERT INTO {a.table} VALUES (41),(42)') == 2
             assert update(f'DELETE FROM {a.table} WHERE id=41') == 1
         assert query(f'SELECT id FROM {a.table}') == [{'id': 42}]
-        operations = query(f"SELECT operation_id,state,read_version,affected_rows FROM erica.system.write_operations WHERE table_schema='public' AND table_name='{a.table}' ORDER BY read_version")
+        operations = query(f"SELECT operation_id,state,read_version,affected_rows FROM system.write_operations WHERE table_schema='__root' AND table_name='{a.table}' ORDER BY read_version")
         assert len(operations) == 2, operations
         assert [(r['state'], r['affected_rows']) for r in operations] == [('committed', 2), ('committed', 1)], operations
         assert len({r['operation_id'] for r in operations}) == 2, operations

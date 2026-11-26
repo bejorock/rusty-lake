@@ -44,7 +44,7 @@ if a.phase == 'prepare':
 else:
     assert query(f'SELECT id FROM {name} ORDER BY id') == [{'id': i} for i in [1,3,4,5,6]]
     assert query(f"SELECT count(*) AS n FROM fts_search('{name}','body','rust')") == [{'n': 5}]
-ops = query(f"SELECT operation_id,state,affected_rows FROM erica.system.write_operations WHERE table_name='{name}'")
+ops = query(f"SELECT operation_id,state,affected_rows FROM system.write_operations WHERE table_name='{name}'")
 assert len(ops) == 10 and all(o['state'] == 'committed' for o in ops), ops
 assert sum(o['affected_rows'] for o in ops) == 7, ops
 print(json.dumps({'phase': a.phase, 'durable_operations': ops}))

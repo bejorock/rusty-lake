@@ -115,7 +115,7 @@ with db.connect(args.flight, autocommit=True) as connection:
         finally:
             save('checks.json', checks)
 
-    baseline, _ = query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+    baseline, _ = query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
     save('tables-before.json', baseline)
     save('fixture.json', {'fact': fact, 'dimension': dim, 'initial_rows': 12000})
     try:
@@ -206,10 +206,10 @@ with db.connect(args.flight, autocommit=True) as connection:
         # Only exact UUID fixture names can be removed by this test.
         update(f'DROP TABLE IF EXISTS {fact}')
         update(f'DROP TABLE IF EXISTS {dim}')
-        restored, _ = query('SELECT * FROM erica.system.tables ORDER BY table_schema,table_name')
+        restored, _ = query('SELECT * FROM system.tables ORDER BY table_schema,table_name')
         save('tables-after.json', restored)
         assert restored == baseline, 'Pre-existing registered catalog changed'
-        pending, _ = query("SELECT COUNT(*) FROM erica.system.write_operations WHERE state='pending'")
+        pending, _ = query("SELECT COUNT(*) FROM system.write_operations WHERE state='pending'")
         assert pending == [(0,)], pending
 
 records = []

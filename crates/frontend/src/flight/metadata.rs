@@ -8,25 +8,25 @@ use super::{handles::ResultPlan, status::internal, SqlService};
 
 impl SqlService {
     pub(super) async fn catalogs(&self, query: CommandGetCatalogs) -> Result<ResultPlan, Status> {
+        let _catalog = self.namespace_gate.read().await;
         let mut builder = query.into_builder();
-        for database in self.app.catalog.database_names().await.map_err(internal)? {
-            builder.append(database);
+        let paths = self.app.catalog.namespace_paths().await.map_err(internal)?;
+        for catalog in paths
+            .iter()
+            .map(|path| lance::sql_namespace(path).0)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            builder.append(catalog);
         }
         Ok(ResultPlan::Metadata(builder.build().map_err(internal)?))
     }
 
     pub(super) async fn schemas(&self, query: CommandGetDbSchemas) -> Result<ResultPlan, Status> {
+        let _catalog = self.namespace_gate.read().await;
         let mut builder = query.into_builder();
-        for database in self.app.catalog.database_names().await.map_err(internal)? {
-            let scoped = self
-                .app
-                .catalog
-                .for_database(&database)
-                .await
-                .map_err(internal)?;
-            for schema in scoped.schema_names().await.map_err(internal)? {
-                builder.append(&database, schema);
-            }
+        for path in self.app.catalog.namespace_paths().await.map_err(internal)? {
+            let (catalog, schema) = lance::sql_namespace(&path);
+            builder.append(catalog, schema);
         }
         Ok(ResultPlan::Metadata(builder.build().map_err(internal)?))
     }
@@ -43,6 +43,7 @@ impl SqlService {
                 .catalog(&database)
                 .ok_or_else(|| Status::internal("Missing SQL catalog"))?;
             for schema in catalog.schema_names() {
+                let display_schema = lance::display_schema(&schema);
                 let provider = catalog
                     .schema(&schema)
                     .ok_or_else(|| Status::internal("Missing SQL schema"))?;
@@ -61,7 +62,7 @@ impl SqlService {
                         "TABLE"
                     };
                     builder
-                        .append(&database, &schema, name, kind, &table.schema())
+                        .append(&database, &display_schema, name, kind, &table.schema())
                         .map_err(internal)?;
                 }
             }
