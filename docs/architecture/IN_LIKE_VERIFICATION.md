@@ -5,7 +5,7 @@
 **Follow-up fix: PASS on an isolated two-executor cluster; not yet deployed to main.**
 See the correction section below. Initial failure evidence remains unchanged.
 
-Explicit live test `crates/frontend/tests/in_like.py` used two UUID fixture
+Explicit live test `crates/server/tests/in_like.py` used two UUID fixture
 tables, 2,400 text rows in six fragments, duplicate subquery values and NULLs.
 Main endpoints: Flight SQL 50060, scheduler 51050. No restart or application fix.
 
@@ -79,7 +79,7 @@ Reproduce full suite using a fresh evidence directory:
 
 ```sh
 uv run --no-project --with adbc-driver-flightsql --with pyarrow \
-  python crates/frontend/tests/in_like.py \
+  python crates/server/tests/in_like.py \
   --evidence .recovery-verification/main-in-like-new \
   --executor-log /path/to/executor-a.log \
   --executor-log /path/to/executor-b.log

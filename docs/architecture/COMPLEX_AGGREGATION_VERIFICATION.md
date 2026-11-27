@@ -5,7 +5,7 @@
 
 ## Live workload
 
-Explicitly ran `crates/frontend/tests/complex_aggregations.py` against the main
+Explicitly ran `crates/server/tests/complex_aggregations.py` against the main
 Flight SQL endpoint (`127.0.0.1:50060`), Ballista scheduler (`127.0.0.1:51050`),
 MinIO and PostgreSQL. Five UUID fixture tables:
 
@@ -82,7 +82,7 @@ API calls, main-service restart, reset or application fixes were needed.
 
 ```sh
 uv run --no-project --with adbc-driver-flightsql --with pyarrow \
-  python crates/frontend/tests/complex_aggregations.py \
+  python crates/server/tests/complex_aggregations.py \
   --evidence .recovery-verification/main-complex-aggregation \
   --executor-log /path/to/executor-a.log \
   --executor-log /path/to/executor-b.log

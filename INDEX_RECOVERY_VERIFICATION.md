@@ -26,19 +26,19 @@ The isolated scheduler finally contained **eight expected failed jobs**, not fou
 Native MinIO test: `crates/lance/src/index_recovery_tests.rs`.
 
 ```sh
-cargo build -p frontend
+cargo build -p server
 # Set the documented S3_* environment first. No credentials enter test files.
 ERICA_MINIO_TEST_ROOT=s3://erica-lake/index-recovery-verification \
-ERICA_FRONTEND_BIN="$PWD/target/debug/frontend" \
+ERICA_FRONTEND_BIN="$PWD/target/debug/server" \
 cargo test -p lance@0.1.0 --lib minio_index_recovery -- --ignored --nocapture
 ```
 
-Live harness: `crates/frontend/tests/index_recovery.py`. Publication control: `crates/lance/src/recovery_test_hooks.rs`. Hooks compile **only** with `--features lance/recovery-test-hooks`; normal service builds do not contain them. Do not run a test-feature binary as a user service. Build/copy test binaries, then restore normal build outputs:
+Live harness: `crates/server/tests/index_recovery.py`. Publication control: `crates/lance/src/recovery_test_hooks.rs`. Hooks compile **only** with `--features lance/recovery-test-hooks`; normal service builds do not contain them. Do not run a test-feature binary as a user service. Build/copy test binaries, then restore normal build outputs:
 
 ```sh
 cargo build --workspace --features lance/recovery-test-hooks
 mkdir -p .recovery-verification/bin
-cp target/debug/{frontend,executor,scheduler} .recovery-verification/bin/
+cp target/debug/{server,executor,scheduler} .recovery-verification/bin/
 cargo build --workspace
 ```
 
@@ -46,7 +46,7 @@ Create a private test directory with `config.json` containing `flight`, a unique
 
 For each mode `before`, then `after`:
 
-1. Run harness `prepare --directory .recovery-verification --mode MODE` via `uv run --no-project --with adbc-driver-flightsql --with pyarrow python crates/frontend/tests/index_recovery.py ...`.
+1. Run harness `prepare --directory .recovery-verification --mode MODE` via `uv run --no-project --with adbc-driver-flightsql --with pyarrow python crates/server/tests/index_recovery.py ...`.
 2. Spawn harness `submit` with bg_task and wait for its `ALL_FOUR_WORKERS_AT_PUBLICATION_BOUNDARY` notification. Four tasks occupy the executor's four slots.
 3. SIGKILL the actual test frontend PID, **not merely its parent shell**. Confirm its journal owner lock is no longer held. For `before`, verify unavailable-evidence recovery does not modify pending records.
 4. Run harness `recover` with the normal S3 environment. It launches real offline CLI processes with the same journal/root and releases the worker gate only after all outcomes are checked. CLI startup may reconcile all committed records at once; the harness supports that.

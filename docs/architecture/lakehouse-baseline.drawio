@@ -14,7 +14,7 @@
         <mxCell id="client" value="SQL clients / ADBC&lt;br&gt;Arrow Flight SQL" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;" vertex="1" parent="1">
           <mxGeometry as="geometry" x="340" y="125" width="280" height="65" />
         </mxCell>
-        <mxCell id="front" value="Frontend process · our service" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
+        <mxCell id="front" value="server process · uses the controller library" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#F2F4F7;strokeColor=#9CA3AF;strokeWidth=1.5;swimlane;startSize=32;rounded=0;container=1;pointerEvents=0;verticalAlign=top;fillColor=#FAFBFC;fontSize=16;fontStyle=1;" vertex="1" parent="1">
           <mxGeometry as="geometry" x="40" y="225" width="580" height="185" />
         </mxCell>
         <mxCell id="api" value="Flight SQL + catalog&lt;br&gt;One DataFusion query tree" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fontSize=16;fontFamily=Helvetica;fontColor=#17212B;fillColor=#E8F5E9;strokeColor=#388E3C;strokeWidth=1.5;" vertex="1" parent="front">

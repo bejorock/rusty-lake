@@ -2,7 +2,7 @@
 
 **Result: PASS — 26 checks, 25 November 2026.**
 
-Ran `crates/frontend/tests/aggregations.py` on the existing main Flight SQL endpoint
+Ran `crates/server/tests/aggregations.py` on the existing main Flight SQL endpoint
 `grpc://127.0.0.1:50060`, scheduler `http://127.0.0.1:51050`, backed by MinIO
 and PostgreSQL. Application commit: `b8b55285119d9ee26a71f155a0c67c828a7b1dba`.
 No application changes, restart, embedding calls, or reset were required.
@@ -46,7 +46,7 @@ executors and frontend PIDs remained unchanged and all were left running.
 
 ```sh
 uv run --no-project --with adbc-driver-flightsql --with pyarrow \
-  python crates/frontend/tests/aggregations.py \
+  python crates/server/tests/aggregations.py \
   --evidence .recovery-verification/main-aggregation \
   --executor-log /path/to/executor-a.log \
   --executor-log /path/to/executor-b.log

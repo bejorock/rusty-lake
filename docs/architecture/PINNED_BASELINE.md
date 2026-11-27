@@ -97,7 +97,7 @@ not five independent engines. Each page is editable in diagrams.net / Draw.io.
 | Source provider and partition counts | `crates/lance/src/table/unified_provider.rs`, `table/scan.rs`, `search/fts/execution.rs`, `search/vector/execution.rs` |
 | One mixed ANN + FTS + normal-table query | `crates/lance/tests/mixed_search.rs`; [COORDINATED_LIVE_VERIFICATION.md](COORDINATED_LIVE_VERIFICATION.md) |
 | Numeric result on page 3 | `.recovery-verification/coordinated-live/before-checks.json`, check `ann_fts_ordinary_score_bits`; displayed scores are rounded, original Float32 score bits were verified unchanged |
-| PostgreSQL ownership, request replay and barriers | `crates/frontend/src/control/postgres.rs`, `ledger.rs`, `writes.rs`; `crates/frontend/src/flight/write.rs` |
+| PostgreSQL ownership, request replay and barriers | `crates/controller/src/control/postgres.rs`, `ledger.rs`, `writes.rs`; `crates/controller/src/flight/write.rs` |
 | Native commit evidence and fencing | `crates/lance/src/write/recovery.rs`, `mutation.rs`, `outcome.rs`; catalog publication in `crates/lance/src/catalog/write.rs` |
 | Execution-only embeddings and coordinated cache | `crates/embedding/src/runtime.rs`, `udf.rs`, `cache.rs`, `cache.sql`, `codec.rs` |
 | Deployment / ordinary joins | [MAIN_JOIN_VERIFICATION.md](MAIN_JOIN_VERIFICATION.md) |

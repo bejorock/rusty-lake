@@ -46,20 +46,26 @@ implementation. Metadata/index-command providers are separate from read sources.
 
 ## Workspace ownership
 
-### `crates/frontend/src/`
+### `crates/controller/src/`
 
 | Directory | Responsibility / entry point |
 |---|---|
-| `configuration/` | CLI settings, dotenv, `App`, session construction and read-only SQL entry |
+| `configuration/` | dotenv, `App`, session construction and read-only SQL entry |
 | `flight/` | Flight SQL protocol dispatch; `handles`, `metadata`, `write`, `ingest`, `status` |
 | `catalog/management/` | SQL DDL validation, mutation validation and Arrow ingestion preparation |
 | `catalog/indexes.rs` | Both FTS and vector index-command planning; not an FTS query planner |
 | `control/` | Local/PostgreSQL ledger adapter, ownership, admission lanes and recovery coordination |
 | `tests/` | Frontend unit/integration tests; external PostgreSQL tests stay opt-in |
 
-`main.rs` only assembles the service and starts listeners. Flight SQL's standard
-trait implementation dispatches into small responsibility-specific modules.
-No storage or recovery policy belongs in protocol framing.
+`lib.rs` exports the [programmatic frontend API](EMBEDDING_FRONTEND.md).
+`server.rs` serves one configured warehouse; `maintenance.rs` and `users.rs`
+expose typed offline and operator actions. Flight SQL's standard trait
+implementation dispatches into responsibility-specific modules.
+
+### `crates/server/src/`
+
+`main.rs` delegates to `cli.rs`. This package owns CLI arguments, terminal I/O,
+and Ctrl+C shutdown, and uses `controller` for serving and operator actions.
 
 ### `crates/lance/src/`
 

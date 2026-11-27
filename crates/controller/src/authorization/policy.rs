@@ -1,0 +1,393 @@
+//! Evaluate namespace access against a pinned catalog and a current account
+//! revision. Role membership grants only the powers stored for each resource.
+use lance::{
+    CatalogChange, CatalogOwnership, NamespaceIdentity, NamespaceOwner, RelationKind, WriteIntent,
+};
+use tonic::Status;
+
+use super::{store, Grantee, Privilege, Resource, RoleChange};
+use crate::{auth::AccountStamp, control::Postgres};
+
+pub(crate) struct Access {
+    ownership: CatalogOwnership,
+}
+
+fn denied() -> Status {
+    Status::permission_denied("Insufficient warehouse privileges")
+}
+
+impl Access {
+    pub(crate) async fn read(intent: &WriteIntent) -> Result<Self, Status> {
+        let ownership = lance::catalog_ownership(intent)
+            .await
+            .map_err(|_| Status::failed_precondition("Cannot read catalog ownership"))?;
+        Ok(Self { ownership })
+    }
+
+    pub(crate) async fn principal(
+        pg: &Postgres,
+        stamp: AccountStamp,
+    ) -> Result<store::Principal, Status> {
+        let mut client = pg.client.lock().await;
+        let tx = client.transaction().await.map_err(store::unavailable)?;
+        pg.check(&tx).await?;
+        let principal = store::principal(&tx, stamp).await?;
+        tx.commit().await.map_err(store::unavailable)?;
+        Ok(principal)
+    }
+
+    fn identity(
+        &self,
+        path: &[String],
+        resource: Resource,
+    ) -> Result<Option<NamespaceIdentity>, Status> {
+        match resource {
+            Resource::Namespace => self.ownership.namespaces.get(path).copied(),
+            Resource::Relation(kind) => self
+                .ownership
+                .relations
+                .get(path)
+                .filter(|(actual, _)| *actual == kind)
+                .map(|(_, identity)| *identity),
+        }
+        .ok_or_else(denied)
+    }
+
+    pub(crate) fn allows_relation(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+        kind: RelationKind,
+        privilege: Privilege,
+    ) -> bool {
+        path.split_last()
+            .is_some_and(|(_, parent)| self.reachable(principal, parent))
+            && self
+                .identity(path, Resource::Relation(kind))
+                .ok()
+                .flatten()
+                .is_some_and(|entry| {
+                    principal.owns(entry.owner) || principal.has(entry.id, privilege)
+                })
+    }
+
+    pub(crate) fn visible_namespaces(
+        &self,
+        principal: &store::Principal,
+    ) -> std::collections::BTreeSet<Vec<String>> {
+        self.ownership
+            .namespaces
+            .keys()
+            .filter(|path| self.reachable(principal, path))
+            .cloned()
+            .chain(std::iter::once(vec![]))
+            .collect()
+    }
+
+    pub(crate) fn readable_relations(
+        &self,
+        principal: &store::Principal,
+    ) -> std::collections::BTreeSet<Vec<String>> {
+        self.ownership
+            .relations
+            .iter()
+            .filter(|(path, (kind, _))| {
+                self.allows_relation(principal, path, *kind, Privilege::Select)
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(crate) fn table_paths(
+        &self,
+        principal: &store::Principal,
+        privilege: Privilege,
+    ) -> std::collections::BTreeSet<Vec<String>> {
+        self.ownership
+            .relations
+            .keys()
+            .filter(|path| self.allows_relation(principal, path, RelationKind::Table, privilege))
+            .cloned()
+            .collect()
+    }
+
+    fn allows(&self, principal: &store::Principal, path: &[String], privilege: Privilege) -> bool {
+        self.ownership
+            .namespaces
+            .get(path)
+            .and_then(|entry| *entry)
+            .is_some_and(|entry| principal.owns(entry.owner) || principal.has(entry.id, privilege))
+    }
+
+    fn reachable(&self, principal: &store::Principal, path: &[String]) -> bool {
+        (1..=path.len()).all(|depth| self.allows(principal, &path[..depth], Privilege::Usage))
+    }
+
+    fn owner(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+        resource: Resource,
+    ) -> Result<NamespaceIdentity, Status> {
+        let (_, parent) = path.split_last().ok_or_else(denied)?;
+        if !self.reachable(principal, parent) {
+            return Err(denied());
+        }
+        self.identity(path, resource)?
+            .filter(|entry| principal.owns(entry.owner))
+            .ok_or_else(denied)
+    }
+
+    pub(crate) fn require_table_owner(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+    ) -> Result<(), Status> {
+        self.owner(principal, path, Resource::Relation(RelationKind::Table))?;
+        Ok(())
+    }
+
+    pub(crate) fn reject_owning(&self, owner: NamespaceOwner) -> Result<(), Status> {
+        let mut paths = self
+            .ownership
+            .namespaces
+            .iter()
+            .chain(
+                self.ownership
+                    .relations
+                    .iter()
+                    .map(|(path, (_, entry))| (path, entry)),
+            )
+            .filter_map(|(path, entry)| {
+                entry
+                    .filter(|entry| entry.owner == owner)
+                    .map(|_| lance::quoted_path(path))
+            });
+        let first: Vec<_> = paths.by_ref().take(10).collect();
+        let extra = paths.count();
+        if first.is_empty() {
+            return Ok(());
+        }
+        let suffix = if extra == 0 {
+            String::new()
+        } else {
+            format!(" and {extra} more")
+        };
+        Err(Status::failed_precondition(format!(
+            "Transfer resource ownership first: {}{suffix}",
+            first.join(", ")
+        )))
+    }
+
+    pub(crate) fn bind_catalog(
+        &self,
+        principal: &store::Principal,
+        change: CatalogChange,
+    ) -> Result<CatalogChange, Status> {
+        let owner = NamespaceOwner::User(principal.id);
+        let change = match change {
+            CatalogChange::CreateNamespace {
+                path,
+                if_not_exists,
+                database: false,
+            } => {
+                self.may_create(principal, &path)?;
+                if if_not_exists && self.ownership.namespaces.contains_key(&path) {
+                    self.owner(principal, &path, Resource::Namespace)?;
+                }
+                CatalogChange::CreateOwnedNamespace {
+                    path,
+                    if_not_exists,
+                    identity: NamespaceIdentity::new(owner),
+                }
+            }
+            CatalogChange::CreateTable {
+                path,
+                if_not_exists,
+            } => {
+                self.may_create(principal, &path)?;
+                if if_not_exists
+                    && (self.ownership.relations.contains_key(&path)
+                        || self.ownership.namespaces.contains_key(&path))
+                {
+                    self.owner(principal, &path, Resource::Relation(RelationKind::Table))?;
+                }
+                CatalogChange::CreateOwnedTable {
+                    path,
+                    if_not_exists,
+                    identity: NamespaceIdentity::new(owner),
+                }
+            }
+            CatalogChange::CreateView {
+                path,
+                mut definition,
+            } => {
+                self.may_create(principal, &path)?;
+                if !definition.dependencies.iter().all(|dep| {
+                    self.allows_relation(principal, dep, RelationKind::Table, Privilege::Select)
+                }) {
+                    return Err(denied());
+                }
+                definition.identity = Some(NamespaceIdentity::new(owner));
+                CatalogChange::CreateView { path, definition }
+            }
+            CatalogChange::DropTable { ref path, .. }
+            | CatalogChange::DropView { ref path, .. } => {
+                let kind = if matches!(change, CatalogChange::DropTable { .. }) {
+                    RelationKind::Table
+                } else {
+                    RelationKind::View
+                };
+                self.owner(principal, path, Resource::Relation(kind))?;
+                change
+            }
+            CatalogChange::DropNamespace {
+                ref path,
+                if_exists,
+                database: false,
+            } => {
+                let (_, parent) = path.split_last().ok_or_else(denied)?;
+                if !self.reachable(principal, parent) {
+                    return Err(denied());
+                }
+                // A conditional drop is not a way to discover a namespace
+                // the caller cannot reach. Only admins may no-op at an absent path.
+                if !if_exists || !principal.admin || self.ownership.namespaces.contains_key(path) {
+                    self.owner(principal, path, Resource::Namespace)?;
+                }
+                change
+            }
+            _ => return Err(super::unavailable()),
+        };
+        Ok(change)
+    }
+
+    pub(crate) fn may_create(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+    ) -> Result<(), Status> {
+        let (_, parent) = path.split_last().ok_or_else(denied)?;
+        if (parent.is_empty() && principal.admin)
+            || (!parent.is_empty()
+                && self.reachable(principal, parent)
+                && self.allows(principal, parent, Privilege::Create))
+        {
+            Ok(())
+        } else {
+            Err(denied())
+        }
+    }
+
+    pub(crate) async fn transfer(
+        &self,
+        pg: &Postgres,
+        stamp: AccountStamp,
+        resource: Resource,
+        path: Vec<String>,
+        target: Grantee,
+    ) -> Result<CatalogChange, Status> {
+        let mut client = pg.client.lock().await;
+        let tx = client.transaction().await.map_err(store::unavailable)?;
+        pg.check(&tx).await?;
+        let principal = store::principal(&tx, stamp).await?;
+        let current = if principal.admin {
+            self.identity(&path, resource)?
+        } else {
+            Some(self.owner(&principal, &path, resource)?)
+        };
+        let owner = store::target(&tx, &target).await?;
+        if !principal.admin
+            && !matches!(owner, NamespaceOwner::Role(id) if principal.roles.contains(&id))
+        {
+            return Err(Status::permission_denied(
+                "Owners may transfer only to a role they belong to",
+            ));
+        }
+        let identity = current.map_or_else(
+            || NamespaceIdentity::new(owner),
+            |old| NamespaceIdentity { owner, ..old },
+        );
+        tx.commit().await.map_err(store::unavailable)?;
+        Ok(match resource {
+            Resource::Namespace => CatalogChange::SetNamespaceOwner {
+                path,
+                expected: current,
+                identity,
+            },
+            Resource::Relation(kind) => CatalogChange::SetRelationOwner {
+                path,
+                kind,
+                expected: current,
+                identity,
+            },
+        })
+    }
+
+    pub(crate) async fn change_grants(
+        &self,
+        pg: &Postgres,
+        stamp: AccountStamp,
+        grant: bool,
+        (resource, path): (Resource, &[String]),
+        grantee: &Grantee,
+        privileges: &[Privilege],
+    ) -> Result<i64, Status> {
+        let mut client = pg.client.lock().await;
+        let tx = client.transaction().await.map_err(store::unavailable)?;
+        pg.check(&tx).await?;
+        let principal = store::principal(&tx, stamp).await?;
+        let scope = self.owner(&principal, path, resource)?.id;
+        let grantee = store::target(&tx, grantee).await?;
+        let changed = store::grants(&tx, grant, resource, scope, grantee, privileges).await?;
+        tx.commit().await.map_err(store::unavailable)?;
+        Ok(changed)
+    }
+}
+
+pub(crate) async fn role_change(
+    pg: &Postgres,
+    stamp: AccountStamp,
+    change: &RoleChange,
+    access: Option<&Access>,
+) -> Result<i64, Status> {
+    let mut client = pg.client.lock().await;
+    let tx = client.transaction().await.map_err(store::unavailable)?;
+    pg.check(&tx).await?;
+    if !store::principal(&tx, stamp).await?.admin {
+        return Err(denied());
+    }
+    let changed = store::roles(&tx, change, |owner| {
+        access
+            .ok_or_else(|| Status::internal("Missing ownership snapshot"))?
+            .reject_owning(owner)
+    })
+    .await?;
+    tx.commit().await.map_err(store::unavailable)?;
+    Ok(changed)
+}
+
+pub(crate) async fn drop_user(
+    access: &Access,
+    pg: &Postgres,
+    stamp: AccountStamp,
+    name: &str,
+    if_exists: bool,
+) -> Result<i64, Status> {
+    let mut client = pg.client.lock().await;
+    let tx = client.transaction().await.map_err(store::unavailable)?;
+    pg.check(&tx).await?;
+    if !store::principal(&tx, stamp).await?.admin {
+        return Err(denied());
+    }
+    let changed = match store::target(&tx, &Grantee::User(name.into())).await {
+        Ok(owner) => {
+            access.reject_owning(owner)?;
+            crate::auth::accounts::drop_member(&tx, name, if_exists).await?
+        }
+        Err(error) if if_exists && error.code() == tonic::Code::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    tx.commit().await.map_err(store::unavailable)?;
+    Ok(changed)
+}

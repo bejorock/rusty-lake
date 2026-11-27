@@ -1,0 +1,329 @@
+//! Authentication terminates at the Flight SQL frontend. Sessions and passwords
+//! never enter query plans, scheduling messages, or the write journal.
+pub(crate) mod accounts;
+mod administration;
+mod middleware;
+pub(crate) mod password;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+use tonic::{
+    metadata::{Ascii, MetadataMap, MetadataValue},
+    Request, Status,
+};
+use zeroize::Zeroizing;
+
+pub(crate) use accounts::AccountStamp;
+use accounts::Accounts;
+pub(crate) use administration::UserChange;
+pub(crate) use middleware::AuthLayer;
+pub(crate) use password::valid_username;
+pub use password::MAX_PASSWORD;
+
+pub(crate) struct SessionLimits {
+    pub(crate) ttl: Duration,
+    pub(crate) max_sessions: usize,
+    pub(crate) max_password_checks: usize,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Caller {
+    pub(crate) principal: Option<Arc<str>>,
+    pub(crate) session: Option<[u8; 32]>,
+}
+
+impl Caller {
+    pub(crate) fn of<T>(request: &Request<T>) -> Self {
+        request
+            .extensions()
+            .get::<Self>()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+struct Session {
+    principal: Arc<str>,
+    account: Option<AccountStamp>,
+    expires: Instant,
+}
+
+enum Users {
+    File(HashMap<String, Arc<password::Verifier>>),
+    Managed(Accounts),
+}
+
+pub(crate) struct Auth {
+    users: Users,
+    dummy: password::Verifier,
+    sessions: Mutex<HashMap<[u8; 32], Session>>,
+    password_checks: Arc<tokio::sync::Semaphore>,
+    limits: SessionLimits,
+}
+
+impl Auth {
+    pub(crate) fn load(path: &Path, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
+        let users = password::load(path)?
+            .into_iter()
+            .map(|(name, secret)| (name, Arc::new(secret)))
+            .collect();
+        Self::new(Users::File(users), limits)
+    }
+
+    pub(crate) async fn managed(
+        database: &str,
+        limits: SessionLimits,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::new(Users::Managed(Accounts::open(database).await?), limits)
+    }
+
+    fn new(users: Users, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            users,
+            dummy: password::Verifier::derive(b"not a user credential")?,
+            sessions: Default::default(),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(limits.max_password_checks)),
+            limits,
+        }))
+    }
+
+    pub(crate) async fn login(
+        self: &Arc<Self>,
+        metadata: &MetadataMap,
+    ) -> Result<MetadataValue<Ascii>, Status> {
+        let encoded = authorization(metadata)?
+            .strip_prefix("Basic ")
+            .ok_or_else(invalid)?;
+        if encoded.len() > 1500 {
+            return Err(invalid());
+        }
+        // Arrow Go (and therefore ADBC) uses unpadded Base64 for Basic auth.
+        let credentials = Zeroizing::new(
+            STANDARD
+                .decode(encoded)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
+                .map_err(|_| invalid())?,
+        );
+        let name_end = credentials
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or_else(invalid)?;
+        let (name, password) = (&credentials[..name_end], &credentials[name_end + 1..]);
+        if !(1..=64).contains(&name.len())
+            || !(1..=password::MAX_PASSWORD).contains(&password.len())
+            || std::str::from_utf8(password).is_err()
+        {
+            return Err(invalid());
+        }
+        let username = std::str::from_utf8(name).map_err(|_| invalid())?.to_owned();
+        let permit = self
+            .password_checks
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                Status::resource_exhausted("Too many concurrent login attempts; retry later")
+            })?;
+        let (account, verifier) = match &self.users {
+            Users::File(users) => (None, users.get(&username).cloned()),
+            Users::Managed(users) => match users.credentials(&username).await? {
+                Some((account, verifier)) => (Some(account), Some(Arc::new(verifier))),
+                None => (None, None),
+            },
+        };
+        let auth = self.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verifier
+                .as_deref()
+                .unwrap_or(&auth.dummy)
+                .verify(&credentials[name_end + 1..])
+                && verifier.is_some()
+        })
+        .await
+        .map_err(|_| Status::internal("Login verification failed"))?;
+        if !valid || !self.is_current(account).await? {
+            return Err(invalid());
+        }
+        let principal = account.map_or_else(
+            || username.into(),
+            |account| {
+                // A colon is not legal in a legacy file username. Migration never
+                // awards a managed user access to another identity's replay history.
+                format!("account:{}", account.id).into()
+            },
+        );
+        self.issue_session(principal, account).await
+    }
+
+    async fn issue_session(
+        &self,
+        principal: Arc<str>,
+        account: Option<AccountStamp>,
+    ) -> Result<MetadataValue<Ascii>, Status> {
+        self.reclaim_revoked_at_capacity().await?;
+        let mut random = Zeroizing::new([0; 32]);
+        SystemRandom::new()
+            .fill(random.as_mut())
+            .map_err(|_| Status::internal("Cannot create login session"))?;
+        let token = Zeroizing::new(URL_SAFE_NO_PAD.encode(random.as_ref()));
+        let mut header: MetadataValue<Ascii> = format!("Bearer {}", token.as_str())
+            .parse()
+            .map_err(|_| Status::internal("Cannot encode login session"))?;
+        header.set_sensitive(true);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| Status::internal("Session registry unavailable"))?;
+        let now = Instant::now();
+        sessions.retain(|_, session| session.expires > now);
+        if sessions.len() >= self.limits.max_sessions {
+            return Err(Status::resource_exhausted(
+                "Too many active login sessions; close unused connections or wait for them to expire",
+            ));
+        }
+        let id = Sha256::digest(token.as_bytes()).into();
+        match sessions.entry(id) {
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Session {
+                principal,
+                account,
+                expires: now + self.limits.ttl,
+            }),
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(Status::internal("Cannot create unique login session"));
+            }
+        };
+        Ok(header)
+    }
+
+    pub(crate) fn close(&self, id: &[u8; 32]) -> Result<(), Status> {
+        self.sessions
+            .lock()
+            .map_err(|_| Status::internal("Session registry unavailable"))?
+            .remove(id);
+        Ok(())
+    }
+
+    // Used under the handle lock. CloseSession revokes first, releases the
+    // session lock, then purges handles, so a late planner cannot recreate them.
+    pub(crate) fn with_live_sessions<T>(
+        &self,
+        f: impl FnOnce(&dyn Fn(&[u8; 32]) -> bool) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| Status::internal("Session registry unavailable"))?;
+        let now = Instant::now();
+        f(&|id| {
+            sessions
+                .get(id)
+                .is_some_and(|session| session.expires > now)
+        })
+    }
+
+    async fn is_current(&self, account: Option<AccountStamp>) -> Result<bool, Status> {
+        match (&self.users, account) {
+            (Users::File(_), None) => Ok(true),
+            (Users::Managed(users), Some(account)) => users.is_current(account).await,
+            _ => Ok(false),
+        }
+    }
+
+    async fn reclaim_revoked_at_capacity(&self) -> Result<(), Status> {
+        let Users::Managed(users) = &self.users else {
+            return Ok(());
+        };
+        let candidates = {
+            let mut sessions = self.sessions.lock().map_err(registry_unavailable)?;
+            let now = Instant::now();
+            sessions.retain(|_, session| session.expires > now);
+            if sessions.len() < self.limits.max_sessions {
+                return Ok(());
+            }
+            sessions
+                .iter()
+                .filter_map(|(id, session)| session.account.map(|account| (*id, account)))
+                .collect::<Vec<_>>()
+        };
+        let ids = candidates
+            .iter()
+            .map(|(_, account)| account.id)
+            .collect::<Vec<_>>();
+        let revisions = users.active_revisions(&ids).await?;
+        let mut sessions = self.sessions.lock().map_err(registry_unavailable)?;
+        for (id, account) in candidates {
+            if revisions.get(&account.id) != Some(&account.revision) {
+                sessions.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn authenticate(&self, token: &str) -> Result<Caller, Status> {
+        if token.len() != 43 {
+            return Err(invalid());
+        }
+        let id: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let before = self.live_session(&id)?;
+        if !self.is_current(before.account).await? {
+            self.close(&id)?;
+            return Err(expired());
+        }
+        // Explicit logout or expiration may have happened during the database check.
+        let session = self.live_session(&id)?;
+        Ok(Caller {
+            principal: Some(session.principal),
+            session: Some(id),
+        })
+    }
+
+    fn live_session(&self, id: &[u8; 32]) -> Result<Session, Status> {
+        self.sessions
+            .lock()
+            .map_err(registry_unavailable)?
+            .get(id)
+            .filter(|session| session.expires > Instant::now())
+            .cloned()
+            .ok_or_else(expired)
+    }
+}
+
+fn authorization(headers: &MetadataMap) -> Result<&str, Status> {
+    let all = headers.get_all("authorization");
+    let mut values = all.iter();
+    let value = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(invalid)?;
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+fn registry_unavailable<T>(_: std::sync::PoisonError<T>) -> Status {
+    Status::internal("Session registry unavailable")
+}
+
+fn expired() -> Status {
+    Status::unauthenticated("Flight SQL session is invalid or expired; reconnect")
+}
+
+fn invalid() -> Status {
+    Status::unauthenticated("Invalid or missing Flight SQL credentials")
+}

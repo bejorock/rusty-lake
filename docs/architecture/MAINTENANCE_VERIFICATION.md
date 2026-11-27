@@ -6,7 +6,7 @@ Date: 25 November 2026. Source implementation only; **not rolled out to the main
 
 - `CALL compact_table('database.schema.table'[, target_rows])`: native uncommitted compaction tasks, one fixed-slot tagged Rewrite publication.
 - `CALL rewrite_table('database.schema.table', 'column'[, target_rows])`: native whole-table ascending/NULL-last sort, staged replacement fragments, one fixed-slot tagged Rewrite publication. No persistent clustering declaration.
-- Offline `frontend --cleanup-table database.schema.table`: read-only preview; `--execute-cleanup --confirm-quiescent` enables irreversible native cleanup. `--orphans-only` retains all versions. Same catalog/control configuration is required; the regular frontend cannot hold ownership simultaneously.
+- Offline `server --cleanup-table database.schema.table`: read-only preview; `--execute-cleanup --confirm-quiescent` enables irreversible native cleanup. `--orphans-only` retains all versions. Same catalog/control configuration is required; the regular frontend cannot hold ownership simultaneously.
 
 Compaction and sorting reject indexed tables and stable row IDs. Both preserve the existing durable intent, codecs, executor lane, fixed-slot commit/replay/fence protocol. Sorting supports one Int32/Int64/Float32/Float64/Utf8/Boolean column and row targets 1–100000000 (default 1000000). Maintenance update count is 0.
 
@@ -72,7 +72,7 @@ Main service PIDs remained 152553 / 152586 / 152635 / 152666 and the exact main 
 
 ## Broader multi-table live regression
 
-**PASS**, 25 November 2026. User requested more tables/data, queries, deletes and optimization. Test source: `crates/frontend/tests/maintenance_stress.py`, with explicit before/after/cleanup phases. Isolated MinIO root `s3://erica-lake/maintenance-verification/run-3ae60156-8bd0-4cb7-baec-398c19d05d74`, PostgreSQL control, two executor processes; no paid API calls. Frozen binary hashes and exact SQL/stdout/stderr/exit codes are retained in `.recovery-verification/maintenance-multitable/`.
+**PASS**, 25 November 2026. User requested more tables/data, queries, deletes and optimization. Test source: `crates/server/tests/maintenance_stress.py`, with explicit before/after/cleanup phases. Isolated MinIO root `s3://erica-lake/maintenance-verification/run-3ae60156-8bd0-4cb7-baec-398c19d05d74`, PostgreSQL control, two executor processes; no paid API calls. Frozen binary hashes and exact SQL/stdout/stderr/exit codes are retained in `.recovery-verification/maintenance-multitable/`.
 
 - Five persistent fixtures: customers (200), orders (6000), events (4000), documents (1000) and vectors (128): **11328 initial rows**. Indexed append added 200 documents and 32 vectors, reaching **11560 rows**. Deterministic deletes left **10354 rows**.
 - **84 result-check executions**, including repeated full independent Python row-oracle comparisons before/after layout operations and after cleanup/restart. Checks cover exact row content, sums/count/min/max, joins/grouping, semi/correlated predicates, NULL counts, empty aggregate, ORDER/LIMIT/OFFSET, FTS keyword membership and joins, exact vector results, all-partition ANN equivalence on this known fixture, and SQL-bounded ANN prefiltering. This is not a general ANN recall benchmark.

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, RwLock},
 };
 
@@ -16,13 +16,36 @@ use super::LanceCatalog;
 impl LanceCatalog {
     /// Fresh per-query view; providers are cached within each schema for pinning.
     pub async fn register(self: &Arc<Self>, ctx: &SessionContext) -> Result<()> {
+        self.register_scoped(ctx, self.namespace_paths().await?, None)
+            .await
+    }
+
+    /// Register only explicitly admitted namespace and relation paths. An
+    /// omitted table cannot be resolved even inside a CTE or subquery.
+    pub async fn register_scoped(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        paths: impl IntoIterator<Item = super::ObjectPath>,
+        tables: Option<&BTreeSet<super::ObjectPath>>,
+    ) -> Result<()> {
         let mut catalogs = BTreeMap::<String, Arc<MemoryCatalogProvider>>::new();
-        for path in self.namespace_paths().await? {
+        for path in paths {
+            let names = if let Some(tables) = tables {
+                tables
+                    .iter()
+                    .filter_map(|table| {
+                        let (name, parent) = table.split_last()?;
+                        (parent == path).then(|| name.clone())
+                    })
+                    .collect()
+            } else {
+                self.table_names_at(&path).await?
+            };
             let (database, name) = super::planning_namespace(&path);
             let catalog = catalogs.entry(database.to_owned()).or_default();
             let schema = Arc::new(CatalogSchema {
                 catalog: self.clone(),
-                names: self.table_names_at(&path).await?,
+                names,
                 namespace: path,
                 tables: Mutex::new(HashMap::new()),
                 views: RwLock::new(BTreeMap::new()),

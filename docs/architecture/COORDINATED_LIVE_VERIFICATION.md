@@ -47,16 +47,16 @@ pending operations**; these were archived before removal.
 All commands targeted `grpc://127.0.0.1:59460`, not the main service. Python tests
 were run with `uv run --no-project --with adbc-driver-flightsql --with pyarrow`.
 
-- `crates/frontend/tests/coordinated_foundation.py before`, with both executor
+- `crates/server/tests/coordinated_foundation.py before`, with both executor
   log arguments and explicit isolated scheduler/evidence paths.
-- `crates/frontend/tests/flight_sql.py` with both executor log arguments.
-- `crates/frontend/tests/mutations.py` with isolated scheduler and worker logs.
-- `crates/frontend/tests/write_coordination.py`.
-- `crates/frontend/tests/request_identity.py`.
+- `crates/server/tests/flight_sql.py` with both executor log arguments.
+- `crates/server/tests/mutations.py` with isolated scheduler and worker logs.
+- `crates/server/tests/write_coordination.py`.
+- `crates/server/tests/request_identity.py`.
 - Stop and restart **only** the frontend against the same MinIO root and control
   database; compare the complete PostgreSQL operation payloads and owner epoch.
-- `crates/frontend/tests/coordinated_foundation.py after`.
-- `crates/frontend/tests/namespaces.py` and `databases.py`.
+- `crates/server/tests/coordinated_foundation.py after`.
+- `crates/server/tests/namespaces.py` and `databases.py`.
 
 ## Evidence and cleanup
 

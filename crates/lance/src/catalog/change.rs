@@ -13,7 +13,11 @@ use datafusion::{
 use lance_sdk::dataset::builder::DatasetBuilder;
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::views::{self, ViewDefinition};
+use super::{
+    ownership,
+    views::{self, ViewDefinition},
+    NamespaceIdentity,
+};
 
 type Changes = (
     RecordBatch,
@@ -31,6 +35,18 @@ pub enum CatalogChange {
         if_not_exists: bool,
         database: bool,
     },
+    /// Create with identity already bound by the controller.
+    CreateOwnedNamespace {
+        path: Vec<String>,
+        if_not_exists: bool,
+        identity: NamespaceIdentity,
+    },
+    /// Explicit adoption of a legacy namespace, or transfer of an owned one.
+    SetNamespaceOwner {
+        path: Vec<String>,
+        expected: Option<NamespaceIdentity>,
+        identity: NamespaceIdentity,
+    },
     DropNamespace {
         path: Vec<String>,
         if_exists: bool,
@@ -39,6 +55,17 @@ pub enum CatalogChange {
     CreateTable {
         path: Vec<String>,
         if_not_exists: bool,
+    },
+    CreateOwnedTable {
+        path: Vec<String>,
+        if_not_exists: bool,
+        identity: NamespaceIdentity,
+    },
+    SetRelationOwner {
+        path: Vec<String>,
+        kind: ownership::RelationKind,
+        expected: Option<NamespaceIdentity>,
+        identity: NamespaceIdentity,
     },
     DropTable {
         path: Vec<String>,
@@ -117,14 +144,118 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
             views::decode_views(ds.metadata().get(views::PROPERTY).map(String::as_str))?,
         ),
     );
+    if let CatalogChange::SetNamespaceOwner {
+        path,
+        expected,
+        identity,
+    } = change
+    {
+        super::path::validate_namespace_path(path)?;
+        let existing = ownership::identities(&batch, &view_rows)?;
+        if existing.namespaces.get(path) != Some(expected)
+            || expected.is_some_and(|previous| previous.id != identity.id)
+            || identity_used(&existing, identity.id, Some(path))
+        {
+            return Err(invalid("Namespace missing or identity changed"));
+        }
+        let id = path.join("$");
+        let row = (0..ids.len())
+            .find(|&i| ids.value(i) == id && kinds.value(i) == "namespace")
+            .ok_or_else(|| invalid("Namespace does not exist"))?;
+        if ids.len() > u32::MAX as usize {
+            return Err(invalid("Catalog too large"));
+        }
+        let value = ownership::write(views::text(metadata, row), *identity)?;
+        let keep = (0..ids.len()).map(|i| i as u32).collect();
+        return Ok((
+            batch,
+            vec![],
+            keep,
+            false,
+            BTreeMap::from([(row, Some(value))]),
+            None,
+        ));
+    }
     let mut updates = BTreeMap::new();
     let mut root_update = None;
+    use ownership::RelationKind;
+    if let CatalogChange::SetRelationOwner {
+        path,
+        kind,
+        expected,
+        identity,
+    } = change
+    {
+        super::validate_path(path)?;
+        if expected.is_some_and(|old| old.id != identity.id) || ids.len() > u32::MAX as usize {
+            return Err(invalid("Relation identity changed"));
+        }
+        let existing = ownership::identities(&batch, &view_rows)?;
+        let old = existing.relations.get(path);
+        if old != Some(&(*kind, *expected)) || identity_used(&existing, identity.id, Some(path)) {
+            return Err(invalid("Relation does not exist or identity changed"));
+        }
+        match kind {
+            RelationKind::Table => {
+                let id = path.join("$");
+                let row = (0..ids.len())
+                    .find(|&i| ids.value(i) == id && kinds.value(i) == "table")
+                    .ok_or_else(|| invalid("Table does not exist"))?;
+                updates.insert(
+                    row,
+                    Some(ownership::write_table(
+                        views::text(metadata, row),
+                        *identity,
+                    )?),
+                );
+            }
+            RelationKind::View => {
+                let (name, parent) = path.split_last().unwrap();
+                let (row, definitions) =
+                    view_rows.get_mut(parent).expect("validated view namespace");
+                definitions
+                    .get_mut(name)
+                    .expect("validated view definition")
+                    .identity = Some(*identity);
+                if let Some(row) = *row {
+                    updates.insert(row, views::encode(views::text(metadata, row), definitions)?);
+                } else {
+                    root_update = Some(views::encode_views(definitions)?);
+                }
+            }
+        }
+        let keep = (0..ids.len()).map(|i| i as u32).collect();
+        return Ok((batch, vec![], keep, false, updates, root_update));
+    }
+    let proposed = match change {
+        CatalogChange::CreateOwnedTable { identity, .. }
+        | CatalogChange::CreateOwnedNamespace { identity, .. } => Some(*identity),
+        CatalogChange::CreateView { definition, .. } => definition.identity,
+        _ => None,
+    };
+    if let Some(identity) = proposed {
+        if identity_used(
+            &ownership::identities(&batch, &view_rows)?,
+            identity.id,
+            None,
+        ) {
+            return Err(invalid("Duplicate protected resource identity"));
+        }
+    }
     let (path, create, if_exists, namespace, database, view) = match change {
         CatalogChange::CreateNamespace {
             path,
             if_not_exists,
             database,
         } => (path, true, *if_not_exists, true, *database, false),
+        CatalogChange::CreateOwnedNamespace {
+            path,
+            if_not_exists,
+            ..
+        } => (path, true, *if_not_exists, true, false, false),
+        CatalogChange::SetNamespaceOwner { .. } | CatalogChange::SetRelationOwner { .. } => {
+            unreachable!("handled above")
+        }
         CatalogChange::DropNamespace {
             path,
             if_exists,
@@ -133,6 +264,11 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
         CatalogChange::CreateTable {
             path,
             if_not_exists,
+        }
+        | CatalogChange::CreateOwnedTable {
+            path,
+            if_not_exists,
+            ..
         } => (path, true, *if_not_exists, false, false, false),
         CatalogChange::DropTable { path, if_exists } => {
             (path, false, *if_exists, false, false, false)
@@ -236,6 +372,15 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
     let mut removed = Vec::new();
     let mut stage = false;
     if create {
+        let new_metadata = match change {
+            CatalogChange::CreateOwnedNamespace { identity, .. } => {
+                Some(ownership::write(None, *identity)?)
+            }
+            CatalogChange::CreateOwnedTable { identity, .. } => {
+                Some(ownership::write_table(None, *identity)?)
+            }
+            _ => None,
+        };
         if existing.is_some() {
             if !if_exists {
                 return Err(invalid("Catalog object already exists"));
@@ -252,7 +397,7 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
                 Some(id.clone()),
                 Some(if namespace { "namespace" } else { "table" }.into()),
                 None,
-                None,
+                new_metadata,
             ]);
             stage = !namespace;
         }
@@ -291,4 +436,23 @@ pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) ->
         .map(|i| i as u32)
         .collect();
     Ok((batch, additions, keep, stage, updates, root_update))
+}
+
+fn identity_used(
+    existing: &ownership::CatalogOwnership,
+    id: uuid::Uuid,
+    except: Option<&[String]>,
+) -> bool {
+    existing
+        .namespaces
+        .iter()
+        .chain(
+            existing
+                .relations
+                .iter()
+                .map(|(path, (_, identity))| (path, identity)),
+        )
+        .any(|(path, identity)| {
+            Some(path.as_slice()) != except && identity.is_some_and(|v| v.id == id)
+        })
 }

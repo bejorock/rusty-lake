@@ -1436,8 +1436,10 @@ dependencies = [
  "arrow",
  "arrow-flight",
  "futures",
+ "prost",
  "tokio",
  "tonic",
+ "zeroize",
 ]
 
 [[package]]
@@ -1559,6 +1561,35 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "controller"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow-flight",
+ "ballista",
+ "base64 0.22.1",
+ "datafusion",
+ "dotenvy",
+ "erica-embedding",
+ "futures",
+ "http",
+ "lance 0.1.0",
+ "prost",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tonic",
+ "tower",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "core-foundation"
@@ -2807,31 +2838,6 @@ checksum = "e076045bb43dac435333ed5f04caf35c7463631d0dae2deb2638d94dd0a5b872"
 dependencies = [
  "lazy_static",
  "num",
-]
-
-[[package]]
-name = "frontend"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow-flight",
- "ballista",
- "clap",
- "datafusion",
- "dotenvy",
- "erica-embedding",
- "futures",
- "lance 0.1.0",
- "prost",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-postgres",
- "tonic",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -5518,6 +5524,7 @@ dependencies = [
  "postgres-protocol",
  "serde_core",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -6225,6 +6232,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -6564,6 +6572,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "controller",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -7139,9 +7161,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",

@@ -102,12 +102,12 @@ as recorded in the current verdict above.
 
 ## Reproduction and evidence
 
-New test: `crates/frontend/tests/coordinated_foundation.py`.
+New test: `crates/server/tests/coordinated_foundation.py`.
 Run from the workspace with explicit isolated Flight and scheduler URLs:
 
 ```sh
 uv run --no-project --with adbc-driver-flightsql --with pyarrow python \
-  crates/frontend/tests/coordinated_foundation.py before \
+  crates/server/tests/coordinated_foundation.py before \
   --flight grpc://127.0.0.1:59460 --scheduler http://127.0.0.1:59450 \
   --executor-log EXECUTOR_A_LOG --executor-log EXECUTOR_B_LOG \
   --evidence .recovery-verification/coordinated-foundation

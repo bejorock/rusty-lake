@@ -19,11 +19,13 @@ pub struct ViewDefinition {
     /// Old definitions used their home schema for unqualified names.
     #[serde(default)]
     pub root_resolution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<super::NamespaceIdentity>,
 }
 
 pub(super) type Views = BTreeMap<String, ViewDefinition>;
 
-fn properties(raw: Option<&str>) -> Result<BTreeMap<String, String>> {
+pub(super) fn properties(raw: Option<&str>) -> Result<BTreeMap<String, String>> {
     raw.map(serde_json::from_str)
         .transpose()
         .map_err(external)

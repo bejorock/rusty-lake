@@ -1,6 +1,11 @@
 mod change;
 mod options;
+mod ownership;
 mod path;
+pub use ownership::{
+    catalog_ownership, namespace_ownership, CatalogOwnership, NamespaceIdentity, NamespaceOwner,
+    RelationKind,
+};
 pub use path::*;
 mod registration;
 mod tables;

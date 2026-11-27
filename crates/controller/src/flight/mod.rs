@@ -1,0 +1,306 @@
+//! Flight SQL transport using Apache Arrow's official server trait and encoder.
+//! Query tickets pin a planned DataFrame, not SQL text that could resolve to a
+//! different snapshot later. Tickets are random, bounded, expiring and single-use.
+//!
+//! The trait implementation lives here; handler bodies are grouped into child
+//! modules by concern (`handles`, `write`, `ingest`, `metadata`).
+mod handles;
+mod ingest;
+mod metadata;
+mod namespace_preview;
+#[cfg(test)]
+mod protected_recovery_tests;
+mod relation_access;
+mod session;
+mod status;
+mod user_admin;
+mod write;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use arrow_flight::{
+    flight_service_server::FlightService,
+    sql::{server::FlightSqlService, *},
+    FlightDescriptor, FlightInfo, HandshakeRequest, HandshakeResponse, Ticket,
+};
+use tonic::{Request, Response, Status};
+
+use crate::{
+    auth::{Auth, Caller},
+    configuration::App,
+};
+use handles::Handle;
+
+type Output = Response<<SqlService as FlightService>::DoGetStream>;
+
+/// Served Flight SQL state. Handles are per-process and expire; every write is
+/// serialized per destination lane before any catalog snapshot is loaded.
+#[derive(Clone)]
+pub(crate) struct SqlService {
+    pub(super) app: App,
+    auth: Option<Arc<Auth>>,
+    namespace_preview: bool,
+    pub(super) tickets: Arc<Mutex<HashMap<String, Handle>>>,
+    pub(super) prepared: Arc<Mutex<HashMap<String, Handle>>>,
+    pub(super) writes: crate::control::writes::WriteLanes,
+    pub(super) namespace_gate: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl SqlService {
+    pub(crate) fn new(app: App) -> Self {
+        Self {
+            app,
+            auth: None,
+            namespace_preview: false,
+            tickets: Default::default(),
+            prepared: Default::default(),
+            writes: Default::default(),
+            namespace_gate: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_auth(mut self, auth: Option<Arc<Auth>>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub(crate) fn with_namespace_preview(mut self, enabled: bool) -> Self {
+        self.namespace_preview = enabled;
+        self
+    }
+}
+
+type HandshakeStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<HandshakeResponse, Status>> + Send>>;
+
+#[tonic::async_trait]
+impl FlightSqlService for SqlService {
+    type FlightService = Self;
+
+    async fn do_handshake(
+        &self,
+        request: Request<tonic::Streaming<HandshakeRequest>>,
+    ) -> Result<Response<HandshakeStream>, Status> {
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("Password login is not enabled"))?;
+        // Standard Basic-token clients supply the credentials in gRPC metadata,
+        // not in a Flight message body. Do not wait for a client-stream payload.
+        let authorization = auth.login(request.metadata()).await?;
+        let mut response: Response<HandshakeStream> =
+            Response::new(Box::pin(futures::stream::once(async {
+                Ok(HandshakeResponse {
+                    protocol_version: 0,
+                    payload: Default::default(),
+                })
+            })));
+        response
+            .metadata_mut()
+            .insert("authorization", authorization);
+        Ok(response)
+    }
+
+    async fn list_custom_actions(&self) -> Option<Vec<Result<arrow_flight::ActionType, Status>>> {
+        self.close_session_action()
+    }
+
+    async fn do_action_fallback(
+        &self,
+        request: Request<arrow_flight::Action>,
+    ) -> Result<Response<<Self as FlightService>::DoActionStream>, Status> {
+        if request.get_ref().r#type == session::CLOSE_SESSION {
+            return self.close_session(request);
+        }
+        Err(Status::invalid_argument(format!(
+            "do_action: The defined request is invalid: {:?}",
+            request.get_ref().r#type
+        )))
+    }
+
+    async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
+
+    async fn do_put_statement_update(
+        &self,
+        command: CommandStatementUpdate,
+        request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        self.update_statement(command, request).await
+    }
+
+    async fn do_put_statement_ingest(
+        &self,
+        command: CommandStatementIngest,
+        request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        self.ingest_statement(command, request).await
+    }
+
+    async fn do_put_prepared_statement_update(
+        &self,
+        command: CommandPreparedStatementUpdate,
+        request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
+    ) -> Result<i64, Status> {
+        self.prepared_update(command, request).await
+    }
+
+    async fn get_flight_info_statement(
+        &self,
+        query: CommandStatementQuery,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        if query.transaction_id.is_some() {
+            return Err(Status::unimplemented("Transactions are not supported"));
+        }
+        let caller = Caller::of(&request);
+        let plan = if let Some(command) = user_admin::parse(&query.query)? {
+            self.plan_user_admin(command, &caller).await?
+        } else {
+            self.plan(&query.query, &caller).await?
+        };
+        self.info(plan, caller.session, request.into_inner())
+    }
+
+    async fn do_get_statement(
+        &self,
+        ticket: TicketStatementQuery,
+        request: Request<Ticket>,
+    ) -> Result<Output, Status> {
+        self.ticket_output(&ticket.statement_handle, Caller::of(&request))
+            .await
+    }
+
+    async fn do_action_create_prepared_statement(
+        &self,
+        query: ActionCreatePreparedStatementRequest,
+        request: Request<arrow_flight::Action>,
+    ) -> Result<ActionCreatePreparedStatementResult, Status> {
+        if query.transaction_id.is_some() {
+            return Err(Status::unimplemented("Transactions are not supported"));
+        }
+        self.create_prepared(query, Caller::of(&request)).await
+    }
+
+    async fn get_flight_info_prepared_statement(
+        &self,
+        query: CommandPreparedStatementQuery,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        let caller = Caller::of(&request);
+        let plan = self.prepared(&query.prepared_statement_handle, caller.session)?;
+        self.check_read_plan(&plan, &caller).await?;
+        if matches!(plan, handles::ResultPlan::ShowUsers) {
+            self.plan_user_admin(user_admin::Command::Show, &caller)
+                .await?;
+        }
+        self.info(plan, caller.session, request.into_inner())
+    }
+
+    async fn do_action_close_prepared_statement(
+        &self,
+        query: ActionClosePreparedStatementRequest,
+        request: Request<arrow_flight::Action>,
+    ) -> Result<(), Status> {
+        self.close_prepared(
+            &query.prepared_statement_handle,
+            Caller::of(&request).session,
+        )
+    }
+
+    async fn get_flight_info_catalogs(
+        &self,
+        query: CommandGetCatalogs,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.info(
+            self.catalogs(query, &Caller::of(&request)).await?,
+            Caller::of(&request).session,
+            request.into_inner(),
+        )
+    }
+    async fn do_get_catalogs(
+        &self,
+        query: CommandGetCatalogs,
+        request: Request<Ticket>,
+    ) -> Result<Output, Status> {
+        self.output(self.catalogs(query, &Caller::of(&request)).await?)
+            .await
+    }
+    async fn get_flight_info_schemas(
+        &self,
+        query: CommandGetDbSchemas,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.info(
+            self.schemas(query, &Caller::of(&request)).await?,
+            Caller::of(&request).session,
+            request.into_inner(),
+        )
+    }
+    async fn do_get_schemas(
+        &self,
+        query: CommandGetDbSchemas,
+        request: Request<Ticket>,
+    ) -> Result<Output, Status> {
+        self.output(self.schemas(query, &Caller::of(&request)).await?)
+            .await
+    }
+    async fn get_flight_info_tables(
+        &self,
+        query: CommandGetTables,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.info(
+            self.tables(query, &Caller::of(&request)).await?,
+            Caller::of(&request).session,
+            request.into_inner(),
+        )
+    }
+    async fn do_get_tables(
+        &self,
+        query: CommandGetTables,
+        request: Request<Ticket>,
+    ) -> Result<Output, Status> {
+        self.output(self.tables(query, &Caller::of(&request)).await?)
+            .await
+    }
+    async fn get_flight_info_table_types(
+        &self,
+        query: CommandGetTableTypes,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.info(
+            self.table_types(query).await?,
+            Caller::of(&request).session,
+            request.into_inner(),
+        )
+    }
+    async fn do_get_table_types(
+        &self,
+        query: CommandGetTableTypes,
+        _request: Request<Ticket>,
+    ) -> Result<Output, Status> {
+        self.output(self.table_types(query).await?).await
+    }
+    async fn get_flight_info_sql_info(
+        &self,
+        query: CommandGetSqlInfo,
+        request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        self.info(
+            self.sql_info(query).await?,
+            Caller::of(&request).session,
+            request.into_inner(),
+        )
+    }
+    async fn do_get_sql_info(
+        &self,
+        query: CommandGetSqlInfo,
+        _request: Request<Ticket>,
+    ) -> Result<Output, Status> {
+        self.output(self.sql_info(query).await?).await
+    }
+}

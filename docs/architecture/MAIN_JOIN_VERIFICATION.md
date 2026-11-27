@@ -21,7 +21,7 @@ existing ignored owner-only `.env`. No credentials were changed or committed.
 
 ## Tests
 
-New `crates/frontend/tests/joins.py` executed eleven cases through real Flight
+New `crates/server/tests/joins.py` executed eleven cases through real Flight
 SQL → Ballista → native Lance/MinIO:
 
 1. Inner join with duplicate-key multiplicity.
@@ -41,10 +41,10 @@ The test uses unique fixture names and drops only its own two tables.
 
 Also passed:
 
-- `crates/frontend/tests/flight_sql.py`: ordinary self-join, >16 MiB ingestion,
+- `crates/server/tests/flight_sql.py`: ordinary self-join, >16 MiB ingestion,
   standard ADBC ingestion, metadata/typed streaming and distributed SQL.
   Job **go8MyW8** read 8,500 rows across nine fragments on both executors.
-- `crates/frontend/tests/databases.py`: ordinary cross-database join with expected
+- `crates/server/tests/databases.py`: ordinary cross-database join with expected
   `(1,10)` and `(3,30)` pairs, qualified ingestion/DML and catalog isolation.
 
 ## Final checks and evidence

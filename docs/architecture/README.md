@@ -32,11 +32,11 @@ All paths below are relative to the repository root.
 | Responsibility | Current source |
 |---|---|
 | SQL client | `crates/client-cli/src/main.rs` |
-| Frontend startup, catalog and function registration | `crates/frontend/src/configuration/app.rs` |
-| Flight SQL protocol and read/write orchestration | `crates/frontend/src/flight/` |
-| DDL / ingestion preparation | `crates/frontend/src/catalog/management/` |
-| FTS and vector index-command planning | `crates/frontend/src/catalog/indexes.rs` |
-| Write admission, persistent state and recovery coordination | `crates/frontend/src/control/ledger.rs`, `crates/frontend/src/control/postgres.rs`, `crates/frontend/src/control/journal.rs`, `crates/frontend/src/control/writes.rs` |
+| Frontend startup, catalog and function registration | `crates/controller/src/configuration/app.rs` |
+| Flight SQL protocol and read/write orchestration | `crates/controller/src/flight/` |
+| DDL / ingestion preparation | `crates/controller/src/catalog/management/` |
+| FTS and vector index-command planning | `crates/controller/src/catalog/indexes.rs` |
+| Write admission, persistent state and recovery coordination | `crates/controller/src/control/ledger.rs`, `crates/controller/src/control/postgres.rs`, `crates/controller/src/control/journal.rs`, `crates/controller/src/control/writes.rs` |
 | Catalog / namespace lookup | `crates/lance/src/catalog/` |
 | SQL-facing read-provider wrapper | `crates/lance/src/table/unified_provider.rs` |
 | Ordinary table delegate / fragment execution | `crates/lance/src/table/provider.rs`, `crates/lance/src/table/scan.rs` |

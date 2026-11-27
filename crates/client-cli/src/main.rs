@@ -1,13 +1,21 @@
 //! Standalone Flight SQL client: cargo run -p client-cli --
 //! 'SELECT * FROM events ORDER BY id'
 use arrow::util::pretty::print_batches;
-use arrow_flight::sql::client::FlightSqlServiceClient;
+mod args;
+mod connection;
+#[cfg(test)]
+mod session_tests;
 use futures::TryStreamExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let connection_args = args::ConnectionArgs::parse(&mut args)?;
     let first = args.next().unwrap_or_else(|| "SELECT 1 AS value".into());
+    if first == "--help" {
+        println!("{}", args::USAGE);
+        return Ok(());
+    }
     let ingest = first == "--ingest";
     let update = first == "--update";
     let sql = if update {
@@ -16,14 +24,25 @@ async fn main() -> anyhow::Result<()> {
     } else {
         first
     };
-    let uri = std::env::var("FLIGHT_SQL_URI").unwrap_or_else(|_| "http://127.0.0.1:50060".into());
-    let channel = tonic::transport::Endpoint::from_shared(uri)?
-        .connect()
-        .await?;
-    let mut client = FlightSqlServiceClient::new(channel);
+    let mut connection = connection::connect(connection_args).await?;
     if let Ok(id) = std::env::var("ERICA_REQUEST_ID") {
-        client.set_header("erica-request-id", id);
+        connection.client.set_header("erica-request-id", id);
     }
+    let result = run(&mut connection, sql, ingest, update, args).await;
+    // Do not turn a successful query or write into a failure if only its
+    // best-effort cleanup failed. The server also expires abandoned sessions.
+    let _ = connection.close().await;
+    result
+}
+
+async fn run(
+    connection: &mut connection::Connection,
+    sql: String,
+    ingest: bool,
+    update: bool,
+    mut args: impl Iterator<Item = String>,
+) -> anyhow::Result<()> {
+    let client = &mut connection.client;
     if ingest {
         use arrow_flight::sql::{
             CommandStatementIngest, TableDefinitionOptions, TableExistsOption, TableNotExistOption,
@@ -75,15 +94,39 @@ async fn main() -> anyhow::Result<()> {
         println!("Affected rows: {}", client.execute_update(sql, None).await?);
         return Ok(());
     }
-    let info = client.execute(sql, None).await?;
-    for endpoint in info.endpoint {
-        let ticket = endpoint
-            .ticket
-            .ok_or_else(|| anyhow::anyhow!("Missing result ticket"))?;
-        let mut batches = client.do_get(ticket).await?;
-        while let Some(batch) = batches.try_next().await? {
-            print_batches(&[batch])?;
+    let mut may_retry = connection.can_login();
+    loop {
+        let info = match connection.client.execute(sql.clone(), None).await {
+            Err(error) if may_retry && connection::is_unauthenticated(&error) => {
+                may_retry = false;
+                connection.login().await?;
+                continue;
+            }
+            result => result?,
+        };
+        let mut reconnect = false;
+        for endpoint in info.endpoint {
+            let ticket = endpoint
+                .ticket
+                .ok_or_else(|| anyhow::anyhow!("Missing result ticket"))?;
+            let mut batches = match connection.client.do_get(ticket).await {
+                Err(error) if may_retry && connection::is_unauthenticated(&error) => {
+                    reconnect = true;
+                    break;
+                }
+                result => result?,
+            };
+            // Never restart once a result stream has been accepted, including
+            // streams that fail before returning their first batch.
+            may_retry = false;
+            while let Some(batch) = batches.try_next().await? {
+                print_batches(&[batch])?;
+            }
         }
+        if !reconnect {
+            return Ok(());
+        }
+        may_retry = false;
+        connection.login().await?;
     }
-    Ok(())
 }

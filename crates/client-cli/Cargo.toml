@@ -10,6 +10,8 @@ publish = false
 anyhow.workspace = true
 arrow = { workspace = true, features = ["ipc"] }
 arrow-flight.workspace = true
+prost.workspace = true
 futures.workspace = true
 tokio.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
+zeroize = "1"

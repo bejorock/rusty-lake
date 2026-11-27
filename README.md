@@ -23,7 +23,7 @@ A frontend accepts SQL and manages the catalog, a scheduler distributes query ta
 | Write recovery | Track durable write outcomes, reconcile interrupted operations and optionally deduplicate client retries. |
 | Manual maintenance | Compact files, rewrite data in sorted order, and preview or clean up eligible old versions and orphan files. |
 
-This is a development lakehouse, not a PostgreSQL replacement. General SQL transactions, `UPDATE`, upserts and `ALTER TABLE` are not supported. Index maintenance is manual; authentication, transport security and production deployment require additional hardening.
+This is a development lakehouse, not a PostgreSQL replacement. General SQL transactions, `UPDATE`, upserts and `ALTER TABLE` are not supported. Index maintenance is manual. Normal serving mode authenticates accounts but does not enforce per-table or per-view permissions. A separate [authorization preview](docs/architecture/NAMESPACE_AUTHORIZATION.md) enforces namespace, table, and view grants in disposable environments only.
 
 ## Installation
 
@@ -35,7 +35,9 @@ Install Rust **1.98 or newer**, a native compiler/linker toolchain, and Protocol
 cargo build --locked --workspace
 ```
 
-This builds `frontend`, `scheduler`, `executor` and `client-cli` in `target/debug/`. Use matching binaries from the same build for all services. Docker is not required.
+This builds `server`, `scheduler`, `executor` and `client-cli` in `target/debug/`. Use matching binaries from the same build for all services. Docker is not required.
+
+The `server` executable (formerly `frontend`) uses the shared [`controller`](crates/controller/README.md) library. A separate application can depend on `controller` to run the same Flight SQL server without importing the OSS command line. See [Embedding the server](docs/architecture/EMBEDDING_FRONTEND.md). Each server still serves one warehouse.
 
 ### 2. Configure storage
 
@@ -94,13 +96,13 @@ Run each command in a separate terminal from the repository root. The frontend a
 **Frontend:**
 
 ```sh
-./target/debug/frontend \
+./target/debug/server \
   --scheduler df://127.0.0.1:51050 \
   --catalog-root s3://YOUR_BUCKET/warehouse \
   --flight-bind 127.0.0.1:50060
 ```
 
-For another local executor, repeat its command with unused ports, such as `--bind-port 51061 --bind-grpc-port 51062`. For multiple hosts, replace loopback addresses with reachable bind/advertised addresses and use trusted networking.
+For another local executor, repeat its command with unused ports, such as `--bind-port 51061 --bind-grpc-port 51062`. Keep the scheduler and executors on a trusted private network. To bind the frontend to a non-loopback address, configure password login and TLS.
 
 ## Examples and feature details
 
@@ -116,6 +118,86 @@ The Rust client connects to `http://127.0.0.1:50060` by default. Use `FLIGHT_SQL
 ```
 
 The remaining SQL examples use the same query/update distinction. Arrow Flight SQL clients, including the ADBC Flight SQL driver, can also connect. Use autocommit mode; general transactions are not supported.
+
+### Username and password login
+
+The default no-login loopback listener is for local development. For managed users, configure the PostgreSQL control database from [Installation](#installation) and bootstrap the first Flight SQL administrator from a trusted operator shell. For example, in Bash:
+
+```bash
+read -rs -p 'Password for alice: ' password; printf '\n' >&2
+printf '%s\n' "$password" | ./target/debug/server users bootstrap alice
+unset password
+```
+
+Add these options to the usual frontend command:
+
+```sh
+--auth-managed-users --tls-cert /path/to/server-chain.pem --tls-key /path/to/server-key.pem
+```
+
+The first account is an administrator regardless of its username. On an existing account database, no one is promoted automatically: run `server users grant-admin NAME` from the operator shell and reconnect as that account. The operator CLI can also list, create, disable, enable, and reset accounts. Create and reset read the password from stdin. Use the same `ERICA_CONTROL_DATABASE` and `PG_*` settings as the frontend. Accounts and admin privileges are shared by frontends using that control database, not scoped to a particular warehouse.
+
+The older `--auth-users FILE` option is still available for static file-based login instead. It requires TLS and a private verifier file generated with `server --password-verifier`. File changes require a frontend restart. Managed and file-based login cannot be combined.
+
+Use a certificate whose name matches `--uri`. The CLI checks the normal certificate trust store; add `--ca-cert` for a private CA. Pass `--password-file` a protected file, or `-` to read the password from standard input. Do not put the password itself in the URI or command arguments.
+
+```bash
+./target/debug/client-cli --uri https://localhost:50060 --user alice \
+  --ca-cert /path/to/ca.pem --password-file /path/to/password \
+  'SELECT 1 AS value'
+```
+
+The flags take precedence over the existing `FLIGHT_SQL_URI`, `FLIGHT_SQL_USER`, `FLIGHT_SQL_CA_CERT`, and `FLIGHT_SQL_PASSWORD` environment fallbacks.
+
+Standard ADBC Flight SQL clients can use `grpc+tls://localhost:50060` and the driver options `username` and `password`. For a private CA, pass the PEM text as `adbc.flight.sql.client_option.tls_root_certs`. No custom driver is required.
+
+**Connect, run your SQL, then close the connection.** You don't need to store or refresh a token yourself. For a short-lived or serverless invocation, open one connection, reuse it for all statements in that invocation, and close it when you're done. For example, use `with dbapi.connect(...) as conn:` with Python ADBC. The Erica CLI closes its session automatically; clients that implement Flight's standard `CloseSession` release the session immediately. If a process exits without closing, its session expires on its own.
+
+Sessions last **15 minutes from login** by default. On an authentication error, open a new connection with the same credentials. The Erica CLI tries this once for a read, only before a result stream starts. Other drivers may require your app to reconnect. Do not automatically replay a write or resume a partial result stream. Closing or expiring a session blocks new calls; it doesn't cancel work the server already accepted.
+
+Configure these on the frontend only, if needed:
+
+| Option | Default | Controls |
+|---|---:|---|
+| `--auth-session-ttl-seconds` | 900 | Lifetime of a login session |
+| `--auth-max-sessions` | 1024 | Active logins, not TCP connections |
+| `--auth-max-password-checks` | 2 | Simultaneous password verifications |
+
+Disabling a managed account or resetting its password blocks its existing sessions on their next RPC. Re-enabling it permits a fresh login, not reuse of old sessions. Requests already admitted may finish. Managed authentication checks PostgreSQL on each authenticated RPC and fails closed if the account store is unavailable; restart the frontend if its database connection has been lost.
+
+Every authenticated account can query and modify warehouse data; there are no per-table permissions. Managed accounts keep a stable ID across reconnects, resets, disable/enable, and frontend restarts. Durable write-retry ownership follows that ID, not the username. Old anonymous or file-login request IDs do not transfer to managed accounts; use the ledger or offline recovery to check their outcome.
+
+### Manage users from Flight SQL
+
+Connect with your managed administrator username and password using the same TLS Flight SQL driver as for queries. Then run `SHOW USERS` as a query and account changes as updates, one statement at a time:
+
+```sql
+SHOW USERS;
+CREATE USER reporting_app PASSWORD ?;
+ALTER USER reporting_app PASSWORD ?;
+ALTER USER reporting_app DISABLE;
+ALTER USER reporting_app ENABLE;
+DROP USER IF EXISTS reporting_app;
+```
+
+For `CREATE USER` and password reset, bind one nonempty UTF-8 password (up to 1024 bytes) to the prepared statement. Do not substitute a quoted SQL literal. For example, with a Python ADBC Flight SQL connection already authenticated as the administrator:
+
+```python
+import getpass
+import pyarrow as pa
+
+with conn.cursor() as cursor:
+    cursor.adbc_prepare("CREATE USER reporting_app PASSWORD ?")
+    password = getpass.getpass("Initial password: ")
+    cursor.adbc_statement.bind(pa.record_batch([pa.array([password])], names=["password"]))
+    cursor.adbc_statement.execute_update()
+```
+
+`SHOW USERS` returns IDs, usernames, enabled status, and admin status, never passwords or verifiers. A regular user gets permission denied. Granting administrator status and changing admin accounts stay in the trusted operator CLI. SQL admins manage regular users and cannot drop an administrator. Ordinary roles and grants are available only in the separate [authorization preview](docs/architecture/NAMESPACE_AUTHORIZATION.md).
+
+Use `DISABLE` if you want to keep the account. `DROP USER` permanently removes it and rejects its sessions on their next request, without deleting warehouse data or write history. `IF EXISTS` makes a missing account a no-op. Creating the same username again gives it a new ID; it does not inherit the old account's sessions or write-retry ownership.
+
+Account updates run on the frontend, outside the warehouse write ledger, and don't accept warehouse replay IDs. After an ambiguous network failure, check `SHOW USERS` or verify the password through a fresh login before deciding whether to repeat the command. Before retrying `DROP USER`, check the account ID as well as the name.
 
 ### Tables and optional namespaces
 
@@ -311,11 +393,11 @@ Retention and orphan cleanup are **offline** operations. Stop the active fronten
 
 ```sh
 # Preview only:
-./target/debug/frontend --catalog-root s3://YOUR_BUCKET/warehouse \
+./target/debug/server --catalog-root s3://YOUR_BUCKET/warehouse \
   --cleanup-table orders --retain-days 30
 
 # Execute after reviewing the preview:
-./target/debug/frontend --catalog-root s3://YOUR_BUCKET/warehouse \
+./target/debug/server --catalog-root s3://YOUR_BUCKET/warehouse \
   --cleanup-table orders --retain-days 30 \
   --execute-cleanup --confirm-quiescent
 ```
