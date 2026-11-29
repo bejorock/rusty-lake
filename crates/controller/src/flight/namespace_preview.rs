@@ -177,8 +177,9 @@ impl SqlService {
                         service.check_pending_catalog().await?;
                         let (intent, access, principal) = service.scoped_access(&caller).await?;
                         let scope = Self::scope(&intent, &access, &principal);
-                        let ctx = service.scoped_session(&scope, true, true).await?;
-                        let plan = management::mutation_plan(&ctx, &sql).await?;
+                        let (ctx, plan) = service
+                            .plan_protected_mutation(&sql, scope, &access, &principal)
+                            .await?;
                         let datafusion::logical_expr::LogicalPlan::Dml(dml) = &plan else {
                             return Err(authorization::unavailable());
                         };

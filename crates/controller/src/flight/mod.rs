@@ -7,6 +7,7 @@
 mod extension_access;
 mod handles;
 mod ingest;
+mod insert_sources;
 mod metadata;
 mod namespace_preview;
 #[cfg(test)]

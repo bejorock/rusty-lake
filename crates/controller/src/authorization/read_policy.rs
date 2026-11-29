@@ -17,11 +17,13 @@ pub struct WarehouseReadRelation {
 /// Further restrict a managed account's built-in warehouse reads. Return only
 /// IDs to deny. IDs outside `readable` cannot change access, and returning an
 /// error denies admission. Called again when using prepared queries and issued
-/// tickets; implement a current, consistent decision for each whole batch.
+/// tickets, and at execution of an INSERT with a query source. Implement a
+/// current, consistent decision for each whole batch.
 ///
-/// This hook does not cover writes or external extension sources. It does not
-/// cancel an already admitted stream. Implementations are trusted frontend
-/// code and must not call back into the server to make a decision.
+/// The policy does not authorize write destinations, other write operations,
+/// or external extension sources. It does not cancel already admitted work.
+/// Implementations are trusted frontend code and must not call back into the
+/// server to make a decision.
 #[tonic::async_trait]
 pub trait WarehouseReadPolicy: Send + Sync + 'static {
     async fn denied_relations(

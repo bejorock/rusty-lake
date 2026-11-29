@@ -15,7 +15,10 @@ pub(crate) use ddl::{
 pub(crate) use ingest::decode_ingest;
 #[cfg(test)]
 pub(crate) use ingest::ingest;
-pub(crate) use mutation::mutation_plan;
+pub(crate) use mutation::{
+    has_insert_query_source, insert_target, mutation_plan, mutation_statement,
+    plan_insert_with_hidden_target, plan_mutation,
+};
 pub(crate) use namespace::{is_namespace_ddl, parse as namespace_change};
 
 use tonic::Status;

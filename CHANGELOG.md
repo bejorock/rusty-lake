@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.1
+
+- Apply the configured warehouse read policy to `INSERT … SELECT` sources, so an account cannot copy rows from a source that the policy denies. Destination permissions and plain `INSERT … VALUES` are unchanged.
+
 ## v0.1.0
 
 First source release of **rusty-lake**.

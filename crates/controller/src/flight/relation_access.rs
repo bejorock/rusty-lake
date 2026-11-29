@@ -23,6 +23,10 @@ pub(super) struct ReadScope {
 }
 
 impl ReadScope {
+    pub(super) fn includes_table(&self, path: &[String]) -> bool {
+        self.tables.contains(path)
+    }
+
     pub(super) fn still_admitted(&self, current: &Self) -> bool {
         self.generation == current.generation
             && self.version == current.version
@@ -59,7 +63,20 @@ impl SqlService {
     pub(super) async fn read_scope(&self, caller: &Caller) -> Result<ReadScope, Status> {
         self.check_pending_catalog().await?;
         let (intent, access, principal) = self.scoped_access(caller).await?;
-        let mut scope = Self::scope(&intent, &access, &principal);
+        self.apply_read_policy(
+            Self::scope(&intent, &access, &principal),
+            &access,
+            &principal,
+        )
+        .await
+    }
+
+    pub(super) async fn apply_read_policy(
+        &self,
+        mut scope: ReadScope,
+        access: &Access,
+        principal: &Principal,
+    ) -> Result<ReadScope, Status> {
         if let Some(policy) = self.app.extensions.warehouse_read_policy() {
             let readable = access.readable_relation_identities(&scope.relations);
             let denied = tokio::time::timeout(

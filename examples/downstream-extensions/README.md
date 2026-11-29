@@ -81,7 +81,12 @@ Use a private fixture directory with a **disposable** loopback PostgreSQL instan
      --evidence /path/to/read-policy-results.json
    ```
 
-   The script changes a local fixture policy while existing client connections, a prepared query, and issued tickets are live. It checks ordinary SQL, dependent views, search, and discovery, then verifies that existing write privileges are unchanged.
+   The script changes a local fixture policy while existing client connections, a prepared query, and issued tickets are live. It checks ordinary SQL, dependent views, search, discovery, and plain `INSERT … VALUES`. The INSERT source test also checks direct and prepared updates and uses `psql` to confirm rejected requests leave no durable write record:
+
+   ```bash
+   python examples/downstream-extensions/verify_insert_sources.py FIXTURE_DIR \
+     --psql /path/to/psql --evidence /path/to/insert-source-results.json
+   ```
 
 12. Stop the disposable processes and discard the fixture.
 

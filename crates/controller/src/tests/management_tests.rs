@@ -60,6 +60,31 @@ async fn ddl_is_persistent_and_rejects_unsupported_semantics() {
         .unwrap();
     assert!(update(&catalog, "DROP TABLE numbers").await.is_err());
 }
+#[test]
+fn insert_query_detection_keeps_plain_values_and_delete_on_native_path() {
+    for (sql, expected) in [
+        ("INSERT INTO numbers VALUES (1, 'a')", false),
+        ("INSERT INTO numbers VALUES (1 + 2, 'select')", false),
+        ("DELETE FROM numbers WHERE id = 1", false),
+        ("INSERT INTO numbers SELECT 1, 'a'", true),
+        (
+            "INSERT INTO numbers WITH src AS (SELECT id, label FROM other) SELECT * FROM src",
+            true,
+        ),
+        (
+            "INSERT INTO numbers VALUES ((SELECT MIN(id) FROM other), 'a')",
+            true,
+        ),
+        (
+            "INSERT INTO numbers WITH src AS (SELECT 1) VALUES (1, 'a')",
+            true,
+        ),
+    ] {
+        let statement = mutation_statement(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(has_insert_query_source(&statement), expected, "{sql}");
+    }
+}
+
 fn encoded() -> impl futures::Stream<Item = Result<arrow_flight::FlightData, tonic::Status>> + Send
 {
     use futures::StreamExt;

@@ -1,10 +1,18 @@
 //! DML planning only; execution happens remotely while the write lane is held.
+use std::{ops::ControlFlow, sync::Arc};
+
 use datafusion::{
+    catalog::{MemorySchemaProvider, SchemaProvider, TableProvider},
+    common::{tree_node::TreeNodeRecursion, TableReference},
+    datasource::{empty::EmptyTable, provider_as_source, source_as_provider},
     logical_expr::LogicalPlan,
     prelude::SessionContext,
     sql::{
         parser::{DFParser, Statement},
-        sqlparser::ast::Statement as Ast,
+        planner::object_name_to_table_reference,
+        sqlparser::ast::{
+            Ident, ObjectName, Query, SetExpr, Statement as Ast, TableObject, Visit, Visitor,
+        },
     },
 };
 use tonic::Status;
@@ -14,7 +22,10 @@ use super::{invalid, target, unsupported};
 /// Plan DML without executing it. Preserve DataFusion's INSERT casts, column
 /// mapping and DELETE predicate extraction; provider hooks create worker plans.
 pub async fn mutation_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPlan, Status> {
-    use datafusion::logical_expr::{dml::InsertOp, WriteOp};
+    plan_mutation(ctx, mutation_statement(sql)?).await
+}
+
+pub(crate) fn mutation_statement(sql: &str) -> Result<Statement, Status> {
     let mut statements = DFParser::parse_sql(sql).map_err(invalid)?;
     if statements.len() != 1 {
         return Err(Status::invalid_argument(
@@ -63,11 +74,146 @@ pub async fn mutation_plan(ctx: &SessionContext, sql: &str) -> Result<LogicalPla
         return Err(Status::unimplemented("Unsupported INSERT/DELETE modifiers"));
     }
     crate::catalog::names::adapt(&mut statement).map_err(invalid)?;
-    let plan = ctx
-        .state()
-        .statement_to_plan(statement)
-        .await
+    Ok(statement)
+}
+
+/// Plain VALUES has no query source. VALUES containing a subquery does.
+/// Use the AST so neither nested queries nor CTEs escape the source catalog.
+pub(crate) fn has_insert_query_source(statement: &Statement) -> bool {
+    let Statement::Statement(ast) = statement else {
+        return false;
+    };
+    let Ast::Insert(insert) = ast.as_ref() else {
+        return false;
+    };
+    let Some(source) = &insert.source else {
+        return false;
+    };
+    if !matches!(source.body.as_ref(), SetExpr::Values(_)) {
+        return true;
+    }
+    struct QueryCount(usize);
+    impl Visitor for QueryCount {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 += 1;
+            if self.0 > 1 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    source.visit(&mut QueryCount(0)).is_break()
+}
+
+/// The statement has passed syntax validation and name adaptation. Use the
+/// same identifier normalization DataFusion uses in `insert_to_plan`.
+pub(crate) fn insert_target(
+    ctx: &SessionContext,
+    statement: &Statement,
+) -> Result<TableReference, Status> {
+    let Statement::Statement(ast) = statement else {
+        return Err(unsupported());
+    };
+    let Ast::Insert(insert) = ast.as_ref() else {
+        return Err(unsupported());
+    };
+    let TableObject::TableName(name) = &insert.table else {
+        return Err(unsupported());
+    };
+    object_name_to_table_reference(
+        name.clone(),
+        ctx.state()
+            .config_options()
+            .sql_parser
+            .enable_ident_normalization,
+    )
+    .map_err(invalid)
+}
+
+/// DataFusion's INSERT planner uses the destination schema to type the source.
+/// Give it a temporary destination lookup, not permission for the source to
+/// read that table. Only this private planning session holds the binding.
+pub(crate) async fn plan_insert_with_hidden_target(
+    ctx: &SessionContext,
+    mut statement: Statement,
+    target_name: TableReference,
+    provider: Arc<dyn TableProvider>,
+) -> Result<LogicalPlan, Status> {
+    let Statement::Statement(ast) = &mut statement else {
+        return Err(unsupported());
+    };
+    let Ast::Insert(insert) = ast.as_mut() else {
+        return Err(unsupported());
+    };
+    let schema_name = format!("__erica_ns_insert_{}", uuid::Uuid::new_v4().simple());
+    // A registered schema is enumerated by information_schema. Remove it
+    // before any plan can execute, including when logical planning fails.
+    let catalog = ctx
+        .catalog(lance::ROOT_CATALOG)
+        .ok_or_else(|| Status::internal("Missing root planning catalog"))?;
+    if catalog.schema(&schema_name).is_some() {
+        return Err(Status::internal("INSERT planning name collision"));
+    }
+    let schema = Arc::new(MemorySchemaProvider::new());
+    let binding = "destination";
+    // Lance tables have no column defaults. DataFusion needs only their
+    // schema for INSERT column mapping and source coercion. The actual
+    // provider never enters the source catalog.
+    let placeholder: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(provider.schema()));
+    schema
+        .register_table(binding.into(), placeholder.clone())
+        .map_err(super::internal)?;
+    catalog
+        .register_schema(&schema_name, schema)
+        .map_err(super::internal)?;
+    insert.table = TableObject::TableName(ObjectName::from(vec![
+        Ident::with_quote('"', lance::ROOT_CATALOG),
+        Ident::with_quote('"', &schema_name),
+        Ident::with_quote('"', binding),
+    ]));
+    let planned = ctx.state().statement_to_plan(statement).await;
+    catalog
+        .deregister_schema(&schema_name, true)
+        .map_err(super::internal)?;
+    let mut plan = planned.map_err(invalid)?;
+    let LogicalPlan::Dml(dml) = &mut plan else {
+        return Err(unsupported());
+    };
+    dml.input
+        .apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                if source_as_provider(&scan.source)
+                    .is_ok_and(|source| Arc::ptr_eq(&source, &placeholder))
+                {
+                    return Err(datafusion::common::DataFusionError::Plan(
+                        "Invalid INSERT source reference".into(),
+                    ));
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
         .map_err(invalid)?;
+    dml.table_name = target_name;
+    dml.target = provider_as_source(provider);
+    validate_mutation(plan)
+}
+
+pub(crate) async fn plan_mutation(
+    ctx: &SessionContext,
+    statement: Statement,
+) -> Result<LogicalPlan, Status> {
+    validate_mutation(
+        ctx.state()
+            .statement_to_plan(statement)
+            .await
+            .map_err(invalid)?,
+    )
+}
+
+fn validate_mutation(plan: LogicalPlan) -> Result<LogicalPlan, Status> {
+    use datafusion::logical_expr::{dml::InsertOp, WriteOp};
     if let LogicalPlan::Dml(dml) = &plan {
         target(
             dml.table_name.table(),

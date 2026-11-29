@@ -30,7 +30,7 @@ cargo build -p server
 # Set the documented S3_* environment first. No credentials enter test files.
 ERICA_MINIO_TEST_ROOT=s3://your-test-bucket/index-recovery-verification \
 ERICA_FRONTEND_BIN="$PWD/target/debug/server" \
-cargo test -p lance@0.1.0 --lib minio_index_recovery -- --ignored --nocapture
+cargo test --manifest-path crates/lance/Cargo.toml --lib minio_index_recovery -- --ignored --nocapture
 ```
 
 Live harness: `crates/server/tests/index_recovery.py`. Publication control: `crates/lance/src/recovery_test_hooks.rs`. Hooks compile **only** with `--features lance/recovery-test-hooks`; normal service builds do not contain them. Do not run a test-feature binary as a user service. Build/copy test binaries, then restore normal build outputs:

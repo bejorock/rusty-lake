@@ -1430,7 +1430,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arrow",
@@ -1565,7 +1565,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "controller"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arrow-flight",
@@ -1575,7 +1575,7 @@ dependencies = [
  "dotenvy",
  "futures",
  "http",
- "lance 0.1.0",
+ "lance 0.1.1",
  "prost",
  "query-runtime",
  "ring",
@@ -2683,7 +2683,7 @@ dependencies = [
 
 [[package]]
 name = "executor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "lance"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-schema",
  "async-stream",
@@ -5655,7 +5655,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "query-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ballista-core",
@@ -5663,7 +5663,7 @@ dependencies = [
  "ballista-scheduler",
  "datafusion",
  "datafusion-proto",
- "lance 0.1.0",
+ "lance 0.1.1",
  "rusty-lake-embedding",
 ]
 
@@ -6339,7 +6339,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-lake-embedding"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arrow",
@@ -6391,7 +6391,7 @@ dependencies = [
 
 [[package]]
 name = "scheduler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -6590,7 +6590,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

@@ -8,7 +8,7 @@ cd rusty-lake
 cargo build --locked --workspace
 ```
 
-To build a specific published release, check out its tag before running `cargo build` (for example, `git checkout v0.1.0`). The `server --version` and `client-cli --version` commands report the version of the binary you built.
+To build a specific published release, check out its tag before running `cargo build` (for example, `git checkout v0.1.1`). The `server --version` and `client-cli --version` commands report the version of the binary you built.
 
 No Docker, PostgreSQL, or object store is needed for the local quickstart. For package installation from a source checkout, `cargo install --locked --path crates/client-cli` installs just the CLI; the server side still needs all three matching binaries.
 
