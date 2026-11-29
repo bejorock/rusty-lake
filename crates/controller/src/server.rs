@@ -143,6 +143,10 @@ impl FrontendServer {
         identity: Option<Arc<dyn IdentityProvider>>,
     ) -> anyhow::Result<Self> {
         config.validate()?;
+        ensure!(
+            extensions.warehouse_read_policy().is_none() || config.namespace_authorization_preview,
+            "Warehouse read policies require protected warehouse authorization"
+        );
         let mut server = Server::builder();
         if let Some(FrontendTls { cert, key }) = config.tls {
             // AWS storage also enables AWS-LC. Select ring only when the

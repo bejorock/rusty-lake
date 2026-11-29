@@ -2,10 +2,12 @@
 mod command;
 pub(crate) mod inventory;
 mod policy;
+mod read_policy;
 mod store;
 
 pub(crate) use command::{parse, Change, Grantee, Privilege, Resource, RoleChange};
 pub(crate) use policy::{drop_user, role_change, Access};
+pub use read_policy::{WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind};
 pub(crate) use store::Principal;
 
 pub(crate) const ADMIN: &str = "lakehouse_admin";

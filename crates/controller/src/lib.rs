@@ -19,6 +19,7 @@ mod tests;
 pub mod users;
 
 pub use auth::IdentityProvider;
+pub use authorization::{WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind};
 pub use configuration::environment::load as load_environment;
 pub use extensions::{
     CatalogSnapshot, ExtensionCaller, QueryExtensions, SourceSnapshot, TableFunctionSnapshot,

@@ -6,7 +6,7 @@ use lance::{
 use tonic::Status;
 
 use super::{store, Grantee, Privilege, Resource, RoleChange};
-use crate::{auth::AccountStamp, control::Postgres};
+use crate::{auth::AccountStamp, control::Postgres, WarehouseReadRelation};
 
 pub(crate) struct Access {
     ownership: CatalogOwnership,
@@ -95,6 +95,23 @@ impl Access {
                 self.allows_relation(principal, path, *kind, Privilege::Select)
             })
             .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(crate) fn readable_relation_identities(
+        &self,
+        readable: &std::collections::BTreeSet<Vec<String>>,
+    ) -> Vec<WarehouseReadRelation> {
+        readable
+            .iter()
+            .filter_map(|path| match self.ownership.relations.get(path) {
+                Some((kind, Some(identity))) => Some(WarehouseReadRelation {
+                    path: path.clone(),
+                    id: identity.id,
+                    kind: *kind,
+                }),
+                _ => None,
+            })
             .collect()
     }
 

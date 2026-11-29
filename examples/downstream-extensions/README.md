@@ -74,6 +74,15 @@ Use a private fixture directory with a **disposable** loopback PostgreSQL instan
 
    Stop only the demo frontend. Start it as `frontend-with-identity FIXTURE_DIR account:ADMIN_UUID`, keeping the same PostgreSQL and warehouse. Repeat the command with `delegated` and a different evidence path. The demo checks that directory-style aliases use the same local grants, that local password fallback is disabled, and that disabled accounts cannot log in or reuse an existing session. Its fixed credentials and identity mappings are test fixtures only.
 
-11. Stop the disposable processes and discard the fixture.
+11. To verify the deny-only warehouse read hook, use a fresh fixture with the `identity-reader` UUID file from step 10. Start the frontend as `frontend-with-read-policy FIXTURE_DIR account:READER_UUID`. Run:
+
+   ```bash
+   python examples/downstream-extensions/verify_read_policy.py FIXTURE_DIR \
+     --evidence /path/to/read-policy-results.json
+   ```
+
+   The script changes a local fixture policy while existing client connections, a prepared query, and issued tickets are live. It checks ordinary SQL, dependent views, search, and discovery, then verifies that existing write privileges are unchanged.
+
+12. Stop the disposable processes and discard the fixture.
 
 See [the extension contract](../../docs/architecture/QUERY_EXTENSIONS.md) for the production boundaries. This demo is not an Enterprise distribution or a tenant service.

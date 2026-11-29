@@ -59,7 +59,24 @@ impl SqlService {
     pub(super) async fn read_scope(&self, caller: &Caller) -> Result<ReadScope, Status> {
         self.check_pending_catalog().await?;
         let (intent, access, principal) = self.scoped_access(caller).await?;
-        Ok(Self::scope(&intent, &access, &principal))
+        let mut scope = Self::scope(&intent, &access, &principal);
+        if let Some(policy) = self.app.extensions.warehouse_read_policy() {
+            let readable = access.readable_relation_identities(&scope.relations);
+            let denied = tokio::time::timeout(
+                self.app.execution_timeout,
+                policy.denied_relations(principal.id, &readable),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("Warehouse read policy timed out"))?
+            .map_err(|_| Status::unavailable("Warehouse read policy unavailable"))?;
+            for relation in readable {
+                if denied.contains(&relation.id) {
+                    scope.relations.remove(&relation.path);
+                    scope.tables.remove(&relation.path);
+                }
+            }
+        }
+        Ok(scope)
     }
 
     pub(super) fn scope(

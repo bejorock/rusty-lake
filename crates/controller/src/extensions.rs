@@ -57,6 +57,7 @@ type SourceFactory<T> = Arc<
 pub struct QueryExtensions {
     execution: ExecutionExtensions,
     embedding: Option<query_runtime::EmbeddingProfile>,
+    warehouse_read_policy: Option<Arc<dyn crate::WarehouseReadPolicy>>,
     read_optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     catalogs: BTreeMap<String, SourceFactory<dyn CatalogProvider>>,
     functions: BTreeMap<String, SourceFactory<dyn TableFunctionImpl>>,
@@ -74,6 +75,17 @@ impl QueryExtensions {
 
     pub fn execution(&self) -> &ExecutionExtensions {
         &self.execution
+    }
+
+    /// Narrow the built-in warehouse's protected Flight SQL read scope.
+    /// Startup rejects this policy unless managed authorization is enabled.
+    pub fn with_warehouse_read_policy(mut self, policy: impl crate::WarehouseReadPolicy) -> Self {
+        self.warehouse_read_policy = Some(Arc::new(policy));
+        self
+    }
+
+    pub(crate) fn warehouse_read_policy(&self) -> Option<&dyn crate::WarehouseReadPolicy> {
+        self.warehouse_read_policy.as_deref()
     }
 
     /// Append a trusted, semantics-preserving rule to the frontend's Flight SQL

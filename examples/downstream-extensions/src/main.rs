@@ -4,6 +4,7 @@ mod embedding;
 mod functions;
 mod identity;
 mod planning;
+mod read_policy;
 mod source;
 mod window;
 
@@ -85,7 +86,10 @@ async fn main() -> Result<()> {
                 start_executor(config, execution).await
             }
         }
-        "frontend" | "frontend-with-optimizer" | "frontend-with-identity" => {
+        "frontend"
+        | "frontend-with-optimizer"
+        | "frontend-with-identity"
+        | "frontend-with-read-policy" => {
             let visible = args.next().context("Provide the visible principal")?;
             let catalog_root = root.join("catalog");
             let marker = root.join("visible");
@@ -141,6 +145,15 @@ async fn main() -> Result<()> {
             };
             let queries = if std::env::var_os("DEMO_EMBEDDINGS").is_some() {
                 queries.with_embedding_profile(embedding::profile())?
+            } else {
+                queries
+            };
+            let queries = if mode == "frontend-with-read-policy" {
+                let reader = std::fs::read_to_string(root.join("identity-reader"))?;
+                queries.with_warehouse_read_policy(read_policy::FixtureReadPolicy::new(
+                    root.join("read-policy"),
+                    reader.trim().parse()?,
+                ))
             } else {
                 queries
             };
