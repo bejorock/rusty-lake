@@ -14,6 +14,7 @@ pub(crate) struct App {
     pub(crate) max_upload_bytes: u64,
     pub(crate) execution_timeout: std::time::Duration,
     pub(crate) journal: Arc<crate::control::Control>,
+    pub(crate) extensions: crate::QueryExtensions,
 }
 impl App {
     pub(crate) async fn remote_session(&self) -> anyhow::Result<SessionContext> {
@@ -22,8 +23,8 @@ impl App {
             .with_create_default_catalog_and_schema(false)
             .with_information_schema(true)
             .with_target_partitions(4)
-            .with_ballista_logical_extension_codec(lance::logical_codec())
-            .with_ballista_physical_extension_codec(lance::physical_codec());
+            .with_ballista_logical_extension_codec(self.extensions.execution().logical_codec())
+            .with_ballista_physical_extension_codec(self.extensions.execution().physical_codec());
         let state = SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()

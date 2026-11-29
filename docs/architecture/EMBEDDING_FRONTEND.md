@@ -39,4 +39,6 @@ async fn main() -> anyhow::Result<()> {
 
 Start a matching scheduler and executor as usual. The default listener is loopback and does not require a password. For managed accounts, set `config.auth` to `FrontendAuth::Managed`, supply `config.control_database`, the PostgreSQL connection settings, and `config.tls`. A password-verifier file is also supported. Configure storage access for the frontend and executors as in the OSS installation.
 
+For downstream SQL functions, catalogs, and read-only connectors, see [the query extension contract](QUERY_EXTENSIONS.md) and its standalone Cargo demo.
+
 This API serves **one configured warehouse**. It does not provide tenant routing, per-job storage credentials, or a way to bypass the server's authentication and write-control checks. A future Enterprise executable can live in its own private package; this split is the starting point for reusing the server, not a multi-tenant implementation.

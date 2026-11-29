@@ -37,7 +37,7 @@ cargo build --locked --workspace
 
 This builds `server`, `scheduler`, `executor` and `client-cli` in `target/debug/`. Use matching binaries from the same build for all services. Docker is not required.
 
-The `server` executable (formerly `frontend`) uses the shared [`controller`](crates/controller/README.md) library. A separate application can depend on `controller` to run the same Flight SQL server without importing the OSS command line. See [Embedding the server](docs/architecture/EMBEDDING_FRONTEND.md). Each server still serves one warehouse.
+The `server` executable (formerly `frontend`) uses the shared [`controller`](crates/controller/README.md) library. A separate application can run the same Flight SQL server without importing the OSS command line and add [SQL functions and read-only connectors](docs/architecture/QUERY_EXTENSIONS.md) with the matching `query-runtime` library. See [Embedding the server](docs/architecture/EMBEDDING_FRONTEND.md). Each server still serves one warehouse.
 
 ### 2. Configure storage
 

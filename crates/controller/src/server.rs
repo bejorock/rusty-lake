@@ -11,6 +11,7 @@ use crate::{
     configuration::App,
     control::{Control, Journal, Postgres},
     flight::SqlService,
+    QueryExtensions,
 };
 
 /// Configuration for a single warehouse. Construction doesn't open storage or
@@ -108,6 +109,15 @@ impl FrontendServer {
     /// subscriber, or register signal handlers. Storage and PostgreSQL use the
     /// same environment-based configuration as the OSS server.
     pub async fn start(config: FrontendConfig) -> anyhow::Result<Self> {
+        Self::start_with_extensions(config, QueryExtensions::default()).await
+    }
+
+    /// Start the same warehouse server with extra SQL read capabilities.
+    /// Deploy the matching execution bundle on the scheduler and executors.
+    pub async fn start_with_extensions(
+        config: FrontendConfig,
+        extensions: QueryExtensions,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
         let mut server = Server::builder();
         if let Some(FrontendTls { cert, key }) = config.tls {
@@ -156,7 +166,9 @@ impl FrontendServer {
             catalog: Arc::new(LanceCatalog::open(&config.catalog_root).await?),
             max_upload_bytes: config.max_upload_bytes,
             execution_timeout: config.execution_timeout.max(Duration::from_secs(1)),
+            extensions,
         };
+        app.extensions.check_catalog_names(&app.catalog).await?;
         if !config.namespace_authorization_preview {
             app.session().await?;
         }

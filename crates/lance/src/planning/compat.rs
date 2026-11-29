@@ -87,5 +87,6 @@ pub fn scheduler_session_state(
         .with_optimizer_rule(Arc::new(crate::ExactVectorTopK))
         .with_analyzer_rule(Arc::new(crate::ann_planner::SearchBoundaryAnalyzer))
         .with_physical_optimizer_rule(Arc::new(SerializableMemoryProjection))
+        .with_physical_optimizer_rule(Arc::new(super::window_order::SerializableWindowOrdering))
         .build())
 }

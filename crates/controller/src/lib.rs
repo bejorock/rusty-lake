@@ -10,6 +10,7 @@ mod catalog;
 mod cleanup;
 mod configuration;
 mod control;
+mod extensions;
 mod flight;
 pub mod maintenance;
 mod server;
@@ -18,4 +19,7 @@ mod tests;
 pub mod users;
 
 pub use configuration::environment::load as load_environment;
+pub use extensions::{
+    CatalogSnapshot, ExtensionCaller, QueryExtensions, SourceSnapshot, TableFunctionSnapshot,
+};
 pub use server::{FrontendAuth, FrontendConfig, FrontendServer, FrontendTls};

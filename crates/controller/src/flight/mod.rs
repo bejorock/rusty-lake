@@ -4,6 +4,7 @@
 //!
 //! The trait implementation lives here; handler bodies are grouped into child
 //! modules by concern (`handles`, `write`, `ingest`, `metadata`).
+mod extension_access;
 mod handles;
 mod ingest;
 mod metadata;

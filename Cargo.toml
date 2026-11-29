@@ -23,6 +23,7 @@ futures = "0.3"
 erica-embedding = { path = "crates/embedding" }
 rusty-bot-providers = "=0.1.1"
 lance = { path = "crates/lance" }
+query-runtime = { path = "crates/query-runtime" }
 lance-sdk = { package = "lance", version = "=14.0.3", default-features = false, features = ["aws"] }
 lance-table = "=14.0.3"
 lance-index = "=14.0.3"

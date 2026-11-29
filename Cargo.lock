@@ -1578,6 +1578,7 @@ dependencies = [
  "http",
  "lance 0.1.0",
  "prost",
+ "query-runtime",
  "ring",
  "rustls",
  "serde",
@@ -2704,9 +2705,8 @@ name = "executor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ballista-executor",
  "clap",
- "lance 0.1.0",
+ "query-runtime",
  "tokio",
  "tracing-subscriber",
 ]
@@ -5673,6 +5673,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "query-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ballista-core",
+ "ballista-executor",
+ "ballista-scheduler",
+ "datafusion",
+ "datafusion-proto",
+ "lance 0.1.0",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6380,9 +6393,8 @@ name = "scheduler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ballista-scheduler",
  "clap",
- "lance 0.1.0",
+ "query-runtime",
  "tokio",
  "tracing-subscriber",
 ]

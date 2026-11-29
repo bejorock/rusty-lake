@@ -43,7 +43,17 @@ impl SqlService {
         {
             builder.append(catalog);
         }
-        Ok(ResultPlan::Metadata(builder.build().map_err(internal)?).protect(scope))
+        let sources = self.extension_sources(caller, false).await?;
+        for catalog in sources.catalogs.keys() {
+            builder.append(catalog);
+        }
+        Ok(
+            ResultPlan::Metadata(builder.build().map_err(internal)?).protect(self.read_admission(
+                scope,
+                false,
+                sources.revisions,
+            )),
+        )
     }
 
     pub(super) async fn schemas(
@@ -58,7 +68,19 @@ impl SqlService {
             let (catalog, schema) = lance::sql_namespace(&path);
             builder.append(catalog, schema);
         }
-        Ok(ResultPlan::Metadata(builder.build().map_err(internal)?).protect(scope))
+        let sources = self.extension_sources(caller, false).await?;
+        for (catalog, provider) in &sources.catalogs {
+            for schema in provider.schema_names() {
+                builder.append(catalog, schema);
+            }
+        }
+        Ok(
+            ResultPlan::Metadata(builder.build().map_err(internal)?).protect(self.read_admission(
+                scope,
+                false,
+                sources.revisions,
+            )),
+        )
     }
 
     pub(super) async fn tables(
@@ -76,13 +98,22 @@ impl SqlService {
                 .await
                 .map_err(internal)?
         };
+        let revisions = self
+            .extension_sources(caller, false)
+            .await?
+            .register(&ctx, &query_runtime::ExecutionExtensions::default())
+            .map_err(internal)?;
         let mut builder = query.into_builder();
         for database in ctx.catalog_names() {
             let catalog = ctx
                 .catalog(&database)
                 .ok_or_else(|| Status::internal("Missing SQL catalog"))?;
             for schema in catalog.schema_names() {
-                let display_schema = lance::display_schema(&schema);
+                let display_schema = if self.app.extensions.reserves_catalog(&database) {
+                    schema.clone()
+                } else {
+                    lance::display_schema(&schema)
+                };
                 let provider = catalog
                     .schema(&schema)
                     .ok_or_else(|| Status::internal("Missing SQL schema"))?;
@@ -106,7 +137,8 @@ impl SqlService {
                 }
             }
         }
-        Ok(ResultPlan::Metadata(builder.build().map_err(internal)?).protect(scope))
+        Ok(ResultPlan::Metadata(builder.build().map_err(internal)?)
+            .protect(self.read_admission(scope, false, revisions)))
     }
 
     pub(super) async fn table_types(

@@ -140,6 +140,7 @@ async fn protected_reads_wait_for_catalog_recovery() {
         max_upload_bytes: 1024,
         execution_timeout: Duration::from_secs(15),
         journal: journal.clone(),
+        extensions: crate::QueryExtensions::default(),
     })
     .with_auth(Some(auth))
     .with_namespace_preview(true);

@@ -37,12 +37,18 @@ impl SqlService {
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             (ctx, None)
         };
+        let revisions = self
+            .extension_sources(caller, true)
+            .await?
+            .register(&ctx, self.app.extensions.execution())
+            .map_err(internal)?;
+        self.app.extensions.configure_read_optimizer(&ctx);
         Ok(ResultPlan::Query(Box::new(
             crate::configuration::read_query(&ctx, sql)
                 .await
                 .map_err(|e| Status::invalid_argument(e.to_string()))?,
         ))
-        .protect(scope))
+        .protect(self.read_admission(scope, true, revisions)))
     }
 
     pub(super) async fn update_plan(&self, sql: &str) -> Result<(), Status> {
@@ -327,6 +333,18 @@ impl SqlService {
         request_id: Option<String>,
         owner: Option<String>,
     ) -> Result<i64, Status> {
+        if let lance::CatalogChange::CreateNamespace { path, .. }
+        | lance::CatalogChange::CreateOwnedNamespace { path, .. } = &change
+        {
+            if path
+                .first()
+                .is_some_and(|name| self.app.extensions.reserves_catalog(name))
+            {
+                return Err(Status::already_exists(
+                    "Namespace name is reserved by an extension catalog",
+                ));
+            }
+        }
         lance::validate_catalog_change(&intent, &change)
             .await
             .map_err(internal)?;

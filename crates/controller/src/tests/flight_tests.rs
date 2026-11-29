@@ -18,6 +18,7 @@ pub(crate) async fn service() -> (tempfile::TempDir, SqlService) {
         ),
         max_upload_bytes: 1024,
         execution_timeout: std::time::Duration::from_secs(5),
+        extensions: crate::QueryExtensions::default(),
         journal: std::sync::Arc::new(
             crate::control::Journal::open(
                 &dir.path().join("journal"),

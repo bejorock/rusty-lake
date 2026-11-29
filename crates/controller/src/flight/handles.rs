@@ -18,7 +18,7 @@ use futures::StreamExt;
 use prost::Message;
 use tonic::{Response, Status};
 
-use super::{relation_access::ReadScope, status::internal, user_admin, Output, SqlService};
+use super::{extension_access::ReadAdmission, status::internal, user_admin, Output, SqlService};
 use crate::auth::{Caller, UserChange};
 
 const TTL: Duration = Duration::from_secs(300);
@@ -31,11 +31,11 @@ pub(super) enum ResultPlan {
     Update(String),
     UserUpdate(UserChange),
     ShowUsers,
-    Protected(Box<(ResultPlan, ReadScope)>),
+    Protected(Box<(ResultPlan, ReadAdmission)>),
 }
 
 impl ResultPlan {
-    pub(super) fn protect(self, scope: Option<ReadScope>) -> Self {
+    pub(super) fn protect(self, scope: Option<ReadAdmission>) -> Self {
         match scope {
             Some(scope) => Self::Protected(Box::new((self, scope))),
             None => self,
@@ -285,11 +285,7 @@ impl SqlService {
         caller: &Caller,
     ) -> Result<(), Status> {
         if let ResultPlan::Protected(pair) = plan {
-            if !pair.1.still_admitted(&self.read_scope(caller).await?) {
-                return Err(Status::permission_denied(
-                    "Catalog or privileges changed; submit a new query",
-                ));
-            }
+            self.recheck_read_admission(&pair.1, caller).await?;
         }
         Ok(())
     }
