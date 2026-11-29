@@ -1,5 +1,6 @@
 //! Separate Cargo consumer: all server and worker APIs used here are public.
 mod aggregate;
+mod embedding;
 mod functions;
 mod planning;
 mod source;
@@ -20,7 +21,8 @@ use datafusion::{
     object_store::local::LocalFileSystem,
 };
 use query_runtime::{
-    start_executor, start_scheduler, ExecutionExtensions, ExecutorProcessConfig, SchedulerConfig,
+    start_executor, start_executor_with_embeddings, start_scheduler, ExecutionExtensions,
+    ExecutorProcessConfig, SchedulerConfig,
 };
 use source::{PartnerCodec, PartnerRows, PartnerTable};
 
@@ -67,19 +69,20 @@ async fn main() -> Result<()> {
             } else {
                 (59871, 59872, "shuffle-b")
             };
-            start_executor(
-                ExecutorProcessConfig {
-                    scheduler_host: "127.0.0.1".into(),
-                    scheduler_port: 59850,
-                    port,
-                    grpc_port,
-                    concurrent_tasks: 1,
-                    work_dir: Some(root.join(shuffle).to_string_lossy().into_owned()),
-                    ..Default::default()
-                },
-                execution,
-            )
-            .await
+            let config = ExecutorProcessConfig {
+                scheduler_host: "127.0.0.1".into(),
+                scheduler_port: 59850,
+                port,
+                grpc_port,
+                concurrent_tasks: 1,
+                work_dir: Some(root.join(shuffle).to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            if std::env::var_os("DEMO_EMBEDDINGS").is_some() {
+                start_executor_with_embeddings(config, execution, embedding::runtime()?).await
+            } else {
+                start_executor(config, execution).await
+            }
         }
         "frontend" | "frontend-with-optimizer" => {
             let visible = args.next().context("Provide the visible principal")?;
@@ -132,6 +135,11 @@ async fn main() -> Result<()> {
                 })?;
             let queries = if mode == "frontend-with-optimizer" {
                 queries.with_read_optimizer_rule(planning::PartnerFilter)
+            } else {
+                queries
+            };
+            let queries = if std::env::var_os("DEMO_EMBEDDINGS").is_some() {
+                queries.with_embedding_profile(embedding::profile())?
             } else {
                 queries
             };

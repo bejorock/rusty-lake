@@ -55,6 +55,16 @@ Use a private fixture directory with a **disposable** loopback PostgreSQL instan
 
    Stop only the demo frontend and restart it with `frontend-with-optimizer FIXTURE_DIR account:ADMIN_UUID`. Repeat the command with `optimized` instead of `baseline`, using the same evidence directory. The test verifies the `EXPLAIN` difference, compares rows, and confirms that the join scanned all 12 Lance fragments across both workers. The demo connector itself has one partition.
 
-9. Stop the disposable processes and discard the fixture.
+9. To verify a downstream embedding provider, use a **fresh** isolated fixture with two workers and PostgreSQL on `59801`. Start the frontend and both workers with `DEMO_EMBEDDINGS=1`, and point the workers' `EMBEDDING_CACHE_PG_HOST`, `EMBEDDING_CACHE_PG_PORT`, `EMBEDDING_CACHE_PG_USER` and `EMBEDDING_CACHE_DATABASE` at that disposable cache. Run:
+
+   ```bash
+   python examples/downstream-extensions/verify_embeddings.py FIXTURE_DIR cold \
+     --psql /path/to/psql --worker-log /path/to/worker-a.log \
+     --worker-log /path/to/worker-b.log --evidence /path/to/embedding-results
+   ```
+
+   Repeat with `warm` to verify no provider calls. Restart just the frontend with `DEMO_EMBEDDING_VERSION=2` and run `mismatch` to verify rejection on the version 1 workers. Then restart both workers with version 2 and run `version2`, passing the new worker logs. Both profiles share the same database, but use different cache entries. This fixture does not call OpenAI or any remote provider.
+
+10. Stop the disposable processes and discard the fixture.
 
 See [the extension contract](../../docs/architecture/QUERY_EXTENSIONS.md) for the production boundaries. This demo is not an Enterprise distribution or a tenant service.

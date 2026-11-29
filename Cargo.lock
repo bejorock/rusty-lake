@@ -5682,6 +5682,7 @@ dependencies = [
  "ballista-scheduler",
  "datafusion",
  "datafusion-proto",
+ "erica-embedding",
  "lance 0.1.0",
 ]
 

@@ -35,6 +35,7 @@ pub(crate) struct VectorExec {
     pub table: VectorTable,
     pub projection: Option<Vec<usize>>,
     properties: Arc<PlanProperties>,
+    embedding: Option<erica_embedding::EmbeddingRuntime>,
 }
 impl VectorExec {
     pub(crate) fn new(table: VectorTable, projection: Option<Vec<usize>>) -> Result<Self> {
@@ -46,6 +47,7 @@ impl VectorExec {
         Ok(Self {
             table,
             projection,
+            embedding: None,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(1),
@@ -53,6 +55,14 @@ impl VectorExec {
                 Boundedness::Bounded,
             )),
         })
+    }
+
+    pub(crate) fn with_embedding(
+        mut self,
+        runtime: Option<erica_embedding::EmbeddingRuntime>,
+    ) -> Self {
+        self.embedding = runtime;
+        self
     }
 }
 impl DisplayAs for VectorExec {
@@ -106,8 +116,13 @@ impl ExecutionPlan for VectorExec {
         if partition != 0 {
             return Err(invalid("Vector search partition out of range"));
         }
-        self.execute_with_embedding(context, |profile, text| async move {
-            let mut vectors = erica_embedding::embed_texts(&profile, &[text]).await?;
+        let runtime = self.embedding.clone();
+        self.execute_with_embedding(context, move |profile, text| async move {
+            let inputs = [text];
+            let mut vectors = match runtime {
+                Some(runtime) => runtime.embed(&profile, &inputs).await?,
+                None => erica_embedding::embed_texts(&profile, &inputs).await?,
+            };
             if vectors.len() != 1 {
                 return Err(invalid("Query embedding response count mismatch"));
             }

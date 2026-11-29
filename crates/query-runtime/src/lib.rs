@@ -7,6 +7,10 @@ pub use ballista_executor::{
     config::Config as ExecutorArgs, executor_process::ExecutorProcessConfig,
 };
 pub use ballista_scheduler::config::{Config as SchedulerArgs, SchedulerConfig};
+pub use erica_embedding::{
+    provider::{EmbeddingProfile, EmbeddingProvider},
+    EmbeddingRuntime,
+};
 pub use extensions::{ConnectorCodec, ExecutionExtensions};
 
 use std::sync::Arc;
@@ -52,8 +56,26 @@ pub async fn start_scheduler(
 }
 
 pub async fn start_executor(
+    config: ExecutorProcessConfig,
+    extensions: ExecutionExtensions,
+) -> anyhow::Result<()> {
+    run_executor(config, extensions, None).await
+}
+
+/// Start a worker with a process-local embedding provider. Install the same
+/// profile and provider on every worker that may receive these queries.
+pub async fn start_executor_with_embeddings(
+    config: ExecutorProcessConfig,
+    extensions: ExecutionExtensions,
+    embedding: EmbeddingRuntime,
+) -> anyhow::Result<()> {
+    run_executor(config, extensions, Some(embedding)).await
+}
+
+async fn run_executor(
     mut config: ExecutorProcessConfig,
     extensions: ExecutionExtensions,
+    embedding: Option<EmbeddingRuntime>,
 ) -> anyhow::Result<()> {
     ensure!(
         config.override_logical_codec.is_none()
@@ -63,7 +85,7 @@ pub async fn start_executor(
         "Use ExecutionExtensions instead of replacing the shared executor hooks"
     );
     config.override_logical_codec = Some(extensions.logical_codec());
-    config.override_physical_codec = Some(extensions.physical_codec());
+    config.override_physical_codec = Some(extensions.physical_codec_with_embedding(embedding));
     if extensions.scalar_functions().next().is_some()
         || extensions.aggregate_functions().next().is_some()
         || extensions.window_functions().next().is_some()

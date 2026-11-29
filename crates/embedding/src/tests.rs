@@ -36,7 +36,7 @@ fn profile_and_cache_identity_are_complete() {
 #[tokio::test]
 async fn codec_and_async_plan_preserve_profile_without_inference() {
     let profile = configured_profile().unwrap();
-    let func = udf(profile.clone()).unwrap();
+    let func = udf(profile.clone(), None).unwrap();
     assert!(func.as_async().is_some());
     let mut bytes = Vec::new();
     encode_udf(&func, &mut bytes).unwrap();
@@ -88,7 +88,7 @@ fn codec_probe_preserves_bound_profile_not_current_environment() {
     profile.dimensions = 32;
     profile.version = "bound-profile-version".into();
     profile.scope = "codec-only-scope".into();
-    let original = udf(profile.clone()).unwrap();
+    let original = udf(profile.clone(), None).unwrap();
     let mut bytes = vec![];
     assert!(encode_udf(&original, &mut bytes).unwrap());
     let recovered: EmbeddingProfile =
@@ -120,6 +120,35 @@ impl EmbeddingProvider for MockProvider {
             .map(|s| vec![s.len() as f32; profile.dimensions])
             .collect())
     }
+}
+
+#[tokio::test]
+async fn worker_binding_does_not_change_wire_identity_and_rejects_mismatch() {
+    let mut profile = configured_profile().unwrap();
+    profile.provider = "test-local".into();
+    let provider = MockProvider {
+        calls: AtomicUsize::new(0),
+        inputs: AtomicUsize::new(0),
+    };
+    let runtime = EmbeddingRuntime::new(profile.clone(), provider).unwrap();
+    let logical = udf(profile.clone(), None).unwrap();
+    let mut bytes = vec![];
+    assert!(encode_udf(&logical, &mut bytes).unwrap());
+    let worker = decode_udf_with_runtime("embed", &bytes, Some(runtime.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(worker.as_ref(), &logical);
+    let mut reencoded = vec![];
+    assert!(encode_udf(&worker, &mut reencoded).unwrap());
+    assert_eq!(bytes, reencoded);
+    let mut mismatched = profile.clone();
+    mismatched.version.push('x');
+    let error = runtime
+        .embed(&mismatched, &["hello".into()])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("differs from planned profile"));
+    assert!(runtime.embed(&profile, &[]).await.unwrap().is_empty());
 }
 
 #[tokio::test]

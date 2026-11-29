@@ -14,3 +14,4 @@ ballista-scheduler.workspace = true
 datafusion.workspace = true
 datafusion-proto.workspace = true
 lance.workspace = true
+erica-embedding.workspace = true

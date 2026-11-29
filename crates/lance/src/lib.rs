@@ -35,7 +35,7 @@ pub use catalog::{
 pub use catalog_write::{
     prepare_catalog_write, publish_catalog_change, validate_catalog_change, CatalogChange,
 };
-pub use codec::{logical_codec, physical_codec};
+pub use codec::{logical_codec, physical_codec, physical_codec_with_embedding};
 pub use compat::{scheduler_session_state, SerializableMemoryProjection};
 pub use fts::{register_fts, FtsTable};
 pub use outcome::WriteFailure;

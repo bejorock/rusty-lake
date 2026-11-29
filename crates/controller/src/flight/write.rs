@@ -42,6 +42,10 @@ impl SqlService {
             .await?
             .register(&ctx, self.app.extensions.execution())
             .map_err(internal)?;
+        self.app
+            .extensions
+            .register_read_embedding(&ctx)
+            .map_err(internal)?;
         self.app.extensions.configure_read_optimizer(&ctx);
         Ok(ResultPlan::Query(Box::new(
             crate::configuration::read_query(&ctx, sql)

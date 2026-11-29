@@ -14,6 +14,16 @@ use crate::{external, invalid, LanceScan, Snapshot};
 #[derive(Debug, Default)]
 pub(super) struct PhysicalCodec {
     fallback: BallistaPhysicalExtensionCodec,
+    embedding: Option<erica_embedding::EmbeddingRuntime>,
+}
+
+impl PhysicalCodec {
+    pub(super) fn with_embedding(embedding: erica_embedding::EmbeddingRuntime) -> Self {
+        Self {
+            embedding: Some(embedding),
+            ..Self::default()
+        }
+    }
 }
 
 impl PhysicalExtensionCodec for PhysicalCodec {
@@ -33,7 +43,7 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         name: &str,
         buf: &[u8],
     ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
-        match erica_embedding::decode_udf(name, buf)? {
+        match erica_embedding::decode_udf_with_runtime(name, buf, self.embedding.clone())? {
             Some(udf) => Ok(udf),
             None => self.fallback.try_decode_udf(name, buf),
         }
@@ -51,7 +61,10 @@ impl PhysicalExtensionCodec for PhysicalCodec {
             let (table, projection): (crate::vector::VectorTable, Option<Vec<usize>>) =
                 serde_json::from_slice(payload).map_err(external)?;
             validate_vector_tag(buf, &table)?;
-            return Ok(Arc::new(crate::vector::VectorExec::new(table, projection)?));
+            return Ok(Arc::new(
+                crate::vector::VectorExec::new(table, projection)?
+                    .with_embedding(self.embedding.clone()),
+            ));
         }
         if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
             if !inputs.is_empty() {

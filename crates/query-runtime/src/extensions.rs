@@ -203,13 +203,21 @@ impl ExecutionExtensions {
     }
 
     pub fn physical_codec(&self) -> Arc<dyn PhysicalExtensionCodec> {
+        self.physical_codec_with_embedding(None)
+    }
+
+    pub(crate) fn physical_codec_with_embedding(
+        &self,
+        runtime: Option<crate::EmbeddingRuntime>,
+    ) -> Arc<dyn PhysicalExtensionCodec> {
+        let base = match runtime {
+            Some(runtime) => lance::physical_codec_with_embedding(runtime),
+            None => lance::physical_codec(),
+        };
         if self.codecs.is_empty() {
-            lance::physical_codec()
+            base
         } else {
-            Arc::new(super::codec::PhysicalCodec(
-                self.clone(),
-                lance::physical_codec(),
-            ))
+            Arc::new(super::codec::PhysicalCodec(self.clone(), base))
         }
     }
 

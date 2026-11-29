@@ -1,5 +1,5 @@
 use crate::provider::EmbeddingProfile;
-use crate::{configured_profile, embed_texts, error, validate_text};
+use crate::{configured_profile, embed_texts, error, validate_text, EmbeddingRuntime};
 use arrow::{
     array::{Array, ArrayRef, FixedSizeListArray, StringArray},
     datatypes::{DataType, Field},
@@ -13,15 +13,27 @@ use datafusion::{
     },
     prelude::SessionContext,
 };
-use std::sync::Arc;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 pub fn register(ctx: &SessionContext) -> anyhow::Result<()> {
-    ctx.register_udf(udf(configured_profile()?)?);
+    register_profile(ctx, configured_profile()?)
+}
+
+pub fn register_profile(ctx: &SessionContext, profile: EmbeddingProfile) -> anyhow::Result<()> {
+    ctx.register_udf(udf(profile, None)?);
     Ok(())
 }
-pub(crate) fn udf(profile: EmbeddingProfile) -> anyhow::Result<ScalarUDF> {
+
+pub(crate) fn udf(
+    profile: EmbeddingProfile,
+    runtime: Option<EmbeddingRuntime>,
+) -> anyhow::Result<ScalarUDF> {
     profile.validate()?;
     Ok(AsyncScalarUDF::new(Arc::new(Embed {
         profile,
+        runtime,
         signature: Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Volatile),
     }))
     .into_scalar_udf())
@@ -32,10 +44,25 @@ pub(crate) fn output_type(profile: &EmbeddingProfile) -> DataType {
         profile.dimensions as i32,
     )
 }
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct Embed {
     profile: EmbeddingProfile,
     signature: Signature,
+    runtime: Option<EmbeddingRuntime>,
+}
+// The runtime is process-local. DataFusion and the codec identify the SQL
+// function by the full profile, independent of which process executes it.
+impl PartialEq for Embed {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.signature == other.signature
+    }
+}
+impl Eq for Embed {}
+impl Hash for Embed {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.profile.hash(state);
+        self.signature.hash(state);
+    }
 }
 impl ScalarUDFImpl for Embed {
     fn name(&self) -> &str {
@@ -104,7 +131,10 @@ impl AsyncScalarUDFImpl for Embed {
                 inputs.push(text.to_owned());
             }
         }
-        let vectors = embed_texts(&self.profile, &inputs).await?;
+        let vectors = match &self.runtime {
+            Some(runtime) => runtime.embed(&self.profile, &inputs).await?,
+            None => embed_texts(&self.profile, &inputs).await?,
+        };
         let mut vectors = vectors.into_iter();
         let values = (0..texts.len()).map(|i| {
             if texts.is_null(i) {

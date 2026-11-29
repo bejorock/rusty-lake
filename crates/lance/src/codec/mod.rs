@@ -27,6 +27,12 @@ pub fn physical_codec() -> Arc<dyn PhysicalExtensionCodec> {
     Arc::new(physical::PhysicalCodec::default())
 }
 
+pub fn physical_codec_with_embedding(
+    runtime: erica_embedding::EmbeddingRuntime,
+) -> Arc<dyn PhysicalExtensionCodec> {
+    Arc::new(physical::PhysicalCodec::with_embedding(runtime))
+}
+
 fn vector_tag(table: &crate::VectorTable) -> &'static [u8] {
     if table.is_sql_bounded_ann() {
         VECTOR_ANN_MAGIC

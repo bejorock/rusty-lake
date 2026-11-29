@@ -56,6 +56,7 @@ type SourceFactory<T> = Arc<
 #[derive(Clone, Default)]
 pub struct QueryExtensions {
     execution: ExecutionExtensions,
+    embedding: Option<query_runtime::EmbeddingProfile>,
     read_optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     catalogs: BTreeMap<String, SourceFactory<dyn CatalogProvider>>,
     functions: BTreeMap<String, SourceFactory<dyn TableFunctionImpl>>,
@@ -85,6 +86,28 @@ impl QueryExtensions {
     ) -> Self {
         self.read_optimizer_rules.push(Arc::new(rule));
         self
+    }
+
+    /// Advertise a non-secret downstream profile for `embed('default', ...)`
+    /// in Flight SQL reads. Provider instances belong on the executor only.
+    pub fn with_embedding_profile(
+        mut self,
+        profile: query_runtime::EmbeddingProfile,
+    ) -> Result<Self> {
+        profile.validate()?;
+        ensure!(
+            profile.provider != "openai",
+            "Downstream embedding profiles must use a distinct provider ID"
+        );
+        self.embedding = Some(profile);
+        Ok(self)
+    }
+
+    pub(crate) fn register_read_embedding(&self, ctx: &SessionContext) -> Result<()> {
+        if let Some(profile) = &self.embedding {
+            erica_embedding::register_profile(ctx, profile.clone())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn configure_read_optimizer(&self, ctx: &SessionContext) {
