@@ -1,6 +1,8 @@
 use std::{iter::Peekable, path::PathBuf};
 
-pub(super) const USAGE: &str = "Usage: client-cli [connection options] [SQL | --update SQL | --ingest TABLE FILE.arrow [max_rows_per_file]]
+pub(super) const USAGE: &str = "Usage: client-cli [connection options] [SQL | --update SQL | --ingest TABLE FILE.arrow [max_rows_per_file] | --interactive]
+
+Interactive mode: terminate SQL with ;, use \\r to clear input or \\q to quit.
 
 Connection options (before SQL or operation):
   --uri URI              Flight SQL endpoint (default: http://127.0.0.1:50060)
@@ -35,7 +37,7 @@ impl ConnectionArgs {
                     break;
                 }
                 flag if flag.starts_with("--")
-                    && !matches!(flag, "--help" | "--update" | "--ingest") =>
+                    && !matches!(flag, "--help" | "--update" | "--ingest" | "--interactive") =>
                 {
                     // Do not echo unidentified arguments: they may contain credentials.
                     anyhow::bail!("Unknown connection option; see client-cli --help");

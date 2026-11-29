@@ -3,6 +3,7 @@
 use arrow::util::pretty::print_batches;
 mod args;
 mod connection;
+mod interactive;
 #[cfg(test)]
 mod session_tests;
 use futures::TryStreamExt;
@@ -15,6 +16,24 @@ async fn main() -> anyhow::Result<()> {
     if first == "--help" {
         println!("{}", args::USAGE);
         return Ok(());
+    }
+    if first == "--interactive" {
+        anyhow::ensure!(
+            args.next().is_none(),
+            "--interactive takes no SQL arguments"
+        );
+        anyhow::ensure!(
+            connection_args.password_file.as_deref() != Some(std::path::Path::new("-")),
+            "Interactive SQL uses stdin; supply a password file instead of --password-file -"
+        );
+        anyhow::ensure!(
+            std::env::var_os("ERICA_REQUEST_ID").is_none(),
+            "ERICA_REQUEST_ID is only supported for one-shot operations"
+        );
+        let mut connection = connection::connect(connection_args).await?;
+        let result = interactive::run_shell(&mut connection).await;
+        let _ = connection.close().await;
+        return result;
     }
     let ingest = first == "--ingest";
     let update = first == "--update";

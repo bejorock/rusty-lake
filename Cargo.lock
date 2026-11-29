@@ -1437,6 +1437,7 @@ dependencies = [
  "arrow-flight",
  "futures",
  "prost",
+ "sqlparser",
  "tokio",
  "tonic",
  "zeroize",

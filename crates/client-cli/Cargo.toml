@@ -12,6 +12,7 @@ arrow = { workspace = true, features = ["ipc"] }
 arrow-flight.workspace = true
 prost.workspace = true
 futures.workspace = true
+sqlparser = { version = "=0.62.0", default-features = false, features = ["std"] }
 tokio.workspace = true
 tonic = { workspace = true, features = ["tls-ring", "tls-native-roots"] }
 zeroize = "1"

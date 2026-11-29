@@ -117,7 +117,14 @@ The Rust client connects to `http://127.0.0.1:50060` by default. Use `FLIGHT_SQL
 ./target/debug/client-cli 'SELECT kind, COUNT(*) FROM events GROUP BY kind'
 ```
 
-The remaining SQL examples use the same query/update distinction. Arrow Flight SQL clients, including the ADBC Flight SQL driver, can also connect. Use autocommit mode; general transactions are not supported.
+To run multiple statements in one connection, use `client-cli --interactive`. Put any connection options before `--interactive`. Finish each SQL statement with `;` (multiline input is supported). The shell chooses query or update automatically. Type `\r` on its own line to clear unfinished input, or `\q` to quit. One-shot commands still work as shown above.
+
+```text
+erica:root> SELECT catalog_name, schema_name
+      ...> FROM information_schema.schemata;
+```
+
+The remaining SQL examples use the same one-shot query/update distinction. Arrow Flight SQL clients, including the ADBC Flight SQL driver, can also connect. Use autocommit mode; general transactions are not supported.
 
 ### Username and password login
 
@@ -146,6 +153,8 @@ Use a certificate whose name matches `--uri`. The CLI checks the normal certific
   --ca-cert /path/to/ca.pem --password-file /path/to/password \
   'SELECT 1 AS value'
 ```
+
+To open a shell instead, replace the SQL argument with `--interactive`. Use a password file or the environment fallback; `--password-file -` is not supported in interactive mode because stdin is used for SQL. `ERICA_REQUEST_ID` remains a one-shot option; the shell never automatically retries writes.
 
 The flags take precedence over the existing `FLIGHT_SQL_URI`, `FLIGHT_SQL_USER`, `FLIGHT_SQL_CA_CERT`, and `FLIGHT_SQL_PASSWORD` environment fallbacks.
 
