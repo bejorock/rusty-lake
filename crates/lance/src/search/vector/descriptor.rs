@@ -23,7 +23,7 @@ pub struct VectorTable {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QueryEmbedding {
-    pub(super) profile: erica_embedding::provider::EmbeddingProfile,
+    pub(super) profile: rusty_lake_embedding::provider::EmbeddingProfile,
     pub(super) text: String,
 }
 impl fmt::Debug for QueryEmbedding {
@@ -128,7 +128,7 @@ impl VectorTable {
                 .profile
                 .validate()
                 .map_err(|_| invalid("Invalid query embedding profile"))?;
-            erica_embedding::validate_text(&embedding.text)?;
+            rusty_lake_embedding::validate_text(&embedding.text)?;
             if !self.query.is_empty() || embedding.profile.dimensions != dimension {
                 return Err(invalid("Query embedding profile dimensions must match the vector column; a literal vector and embedding cannot be combined"));
             }

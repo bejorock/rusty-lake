@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 pub use lance::RelationKind as WarehouseRelationKind;
 
-/// A warehouse table or view already readable under Erica Lake grants.
+/// A warehouse table or view already readable under rusty-lake grants.
 /// Paths are canonical, unquoted components; the ID changes on replacement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarehouseReadRelation {

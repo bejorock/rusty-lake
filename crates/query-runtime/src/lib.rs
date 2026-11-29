@@ -7,11 +7,11 @@ pub use ballista_executor::{
     config::Config as ExecutorArgs, executor_process::ExecutorProcessConfig,
 };
 pub use ballista_scheduler::config::{Config as SchedulerArgs, SchedulerConfig};
-pub use erica_embedding::{
+pub use extensions::{ConnectorCodec, ExecutionExtensions};
+pub use rusty_lake_embedding::{
     provider::{EmbeddingProfile, EmbeddingProvider},
     EmbeddingRuntime,
 };
-pub use extensions::{ConnectorCodec, ExecutionExtensions};
 
 use std::sync::Arc;
 

@@ -17,6 +17,11 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", args::USAGE);
         return Ok(());
     }
+    if first == "--version" {
+        anyhow::ensure!(args.next().is_none(), "--version takes no arguments");
+        println!("rusty-lake client-cli {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if first == "--interactive" {
         anyhow::ensure!(
             args.next().is_none(),

@@ -2,6 +2,7 @@ use std::{iter::Peekable, path::PathBuf};
 
 pub(super) const USAGE: &str = "Usage: client-cli [connection options] [SQL | --update SQL | --ingest TABLE FILE.arrow [max_rows_per_file] | --interactive]
 
+Print the release version with --version.
 Interactive mode: terminate SQL with ;, use \\r to clear input or \\q to quit.
 
 Connection options (before SQL or operation):
@@ -37,7 +38,10 @@ impl ConnectionArgs {
                     break;
                 }
                 flag if flag.starts_with("--")
-                    && !matches!(flag, "--help" | "--update" | "--ingest" | "--interactive") =>
+                    && !matches!(
+                        flag,
+                        "--help" | "--version" | "--update" | "--ingest" | "--interactive"
+                    ) =>
                 {
                     // Do not echo unidentified arguments: they may contain credentials.
                     anyhow::bail!("Unknown connection option; see client-cli --help");
@@ -93,7 +97,7 @@ mod tests {
             args.collect::<Vec<_>>(),
             ["--ingest", "sales.orders", "orders.arrow", "1000"]
         );
-        for flag in ["--update", "--help", "SELECT 1"] {
+        for flag in ["--update", "--help", "--version", "SELECT 1"] {
             let mut args = [flag].into_iter().map(str::to_owned).peekable();
             assert_eq!(
                 ConnectionArgs::parse(&mut args).unwrap(),

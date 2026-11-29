@@ -1,5 +1,5 @@
 [package]
-name = "erica-downstream-extensions-demo"
+name = "rusty-lake-downstream-extensions-demo"
 version = "0.1.0"
 edition = "2021"
 publish = false

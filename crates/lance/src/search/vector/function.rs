@@ -52,9 +52,9 @@ impl TableFunctionImpl for VectorFunction {
                     ));
                 }
                 let text = text(&f.args[1]).map_err(|_| invalid("Search embedding text must be a non-NULL string literal; document columns and subqueries are not supported"))?;
-                erica_embedding::validate_text(&text)?;
+                rusty_lake_embedding::validate_text(&text)?;
                 Some(QueryEmbedding {
-                    profile: erica_embedding::bound_profile(&f.func)?,
+                    profile: rusty_lake_embedding::bound_profile(&f.func)?,
                     text,
                 })
             }

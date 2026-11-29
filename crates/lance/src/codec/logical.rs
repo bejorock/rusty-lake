@@ -23,7 +23,7 @@ impl LogicalExtensionCodec for LogicalCodec {
         node: &datafusion::logical_expr::ScalarUDF,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        if erica_embedding::encode_udf(node, buf)? {
+        if rusty_lake_embedding::encode_udf(node, buf)? {
             Ok(())
         } else {
             self.fallback.try_encode_udf(node, buf)
@@ -34,7 +34,7 @@ impl LogicalExtensionCodec for LogicalCodec {
         name: &str,
         buf: &[u8],
     ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
-        match erica_embedding::decode_udf(name, buf)? {
+        match rusty_lake_embedding::decode_udf(name, buf)? {
             Some(udf) => Ok(udf),
             None => self.fallback.try_decode_udf(name, buf),
         }

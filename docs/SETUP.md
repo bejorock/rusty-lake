@@ -1,4 +1,4 @@
-# Set up Erica Lake
+# Set up rusty-lake
 
 Install Rust 1.98 or newer, a native compiler/linker, and `protoc`. For example, on Debian or Ubuntu the native packages are `build-essential` and `protobuf-compiler`. Check `rustc --version` and `protoc --version` before building:
 
@@ -8,13 +8,15 @@ cd rusty-lake
 cargo build --locked --workspace
 ```
 
+To build a specific published release, check out its tag before running `cargo build` (for example, `git checkout v0.1.0`). The `server --version` and `client-cli --version` commands report the version of the binary you built.
+
 No Docker, PostgreSQL, or object store is needed for the local quickstart. For package installation from a source checkout, `cargo install --locked --path crates/client-cli` installs just the CLI; the server side still needs all three matching binaries.
 
-Use the `server`, `scheduler`, `executor`, and `client-cli` binaries from `target/debug/`. Use binaries from the same revision; a stock Ballista binary does not have Erica Lake's Lance codecs. Run each binary with `--help` for its configuration options.
+Use the `server`, `scheduler`, `executor`, and `client-cli` binaries from `target/debug/`. Use binaries from the same revision; a stock Ballista binary does not have rusty-lake's Lance codecs. Run each binary with `--help` for its configuration options.
 
 ## Run locally
 
-Run these commands from the repository root in three terminals. If you already have PostgreSQL settings in exported variables or a `.env`, run the quickstart in a clean shell and directory with no inherited database setting or ancestor `.env`, and use absolute binary paths. A different working directory alone does not clear exported variables. Set dedicated data and journal paths when testing; the examples use `$HOME/.local/share/erica-lake`.
+Run these commands from the repository root in three terminals. If you already have PostgreSQL settings in exported variables or a `.env`, run the quickstart in a clean shell and directory with no inherited database setting or ancestor `.env`, and use absolute binary paths. A different working directory alone does not clear exported variables. Set dedicated data and journal paths when testing; the examples use `$HOME/.local/share/rusty-lake`.
 
 **1. Scheduler**
 
@@ -35,11 +37,11 @@ Run these commands from the repository root in three terminals. If you already h
 **3. Flight SQL server**
 
 ```sh
-mkdir -p "$HOME/.local/share/erica-lake/warehouse"
+mkdir -p "$HOME/.local/share/rusty-lake/warehouse"
 ./target/debug/server \
   --scheduler df://127.0.0.1:51050 \
-  --catalog-root "$HOME/.local/share/erica-lake/warehouse" \
-  --state-dir "$HOME/.local/share/erica-lake/control" \
+  --catalog-root "$HOME/.local/share/rusty-lake/warehouse" \
+  --state-dir "$HOME/.local/share/rusty-lake/control" \
   --flight-bind 127.0.0.1:50060
 ```
 

@@ -66,7 +66,7 @@ async fn minio_retention_deletes_only_unprotected_history() {
     let phase = std::env::var("ERICA_MINIO_CLEANUP_PHASE").unwrap();
     let catalog_root = std::env::var("ERICA_CLEANUP_FIXTURE_CATALOG").ok();
     let uri = if let Some(root) = &catalog_root {
-        assert!(root.starts_with("s3://erica-lake/maintenance-fault-verification/run-"));
+        assert!(root.starts_with("s3://rusty-lake-test/maintenance-fault-verification/run-"));
         let catalog = crate::LanceCatalog::open(root).await.unwrap();
         if phase == "prepare" {
             let data = batches(1);
@@ -90,7 +90,7 @@ async fn minio_retention_deletes_only_unprotected_history() {
     } else {
         let uri = std::env::var("ERICA_MINIO_CLEANUP_URI").unwrap();
         assert!(
-            uri.starts_with("s3://erica-lake/cleanup-deletion-verification/run-")
+            uri.starts_with("s3://rusty-lake-test/cleanup-deletion-verification/run-")
                 && uri.ends_with("/dataset"),
             "disposable URI required"
         );

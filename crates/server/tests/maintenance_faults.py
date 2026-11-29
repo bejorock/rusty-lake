@@ -15,7 +15,7 @@ p=argparse.ArgumentParser()
 p.add_argument('phase',choices=['prepare','submit','verify'])
 p.add_argument('--evidence',type=Path,required=True)
 a=p.parse_args();d=a.evidence.resolve();config=json.loads((d/'config.json').read_text())
-assert config['root'].startswith('s3://erica-lake/maintenance-fault-verification/run-')
+assert config['root'].startswith('s3://rusty-lake-test/maintenance-fault-verification/run-')
 client=d/'bin/client-cli';env=dict(os.environ,FLIGHT_SQL_URI='grpc://127.0.0.1:59960');env.pop('ERICA_REQUEST_ID',None)
 trace=[]
 def sql(query,update=False,request=None,fail=False):

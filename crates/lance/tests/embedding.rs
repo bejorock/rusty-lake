@@ -17,7 +17,7 @@ async fn ballista_async_embedding_null_batch() {
     let ctx = SessionContext::remote_with_state(&scheduler, state)
         .await
         .unwrap();
-    erica_embedding::register(&ctx).unwrap();
+    rusty_lake_embedding::register(&ctx).unwrap();
     for (sql, vector_column, rows) in [
         ("SELECT id, embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2),(3)) t(id)", 1, 3),
         ("SELECT embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2),(3)) t(id)", 0, 3),
@@ -44,7 +44,7 @@ async fn ballista_paid_embedding_and_cache() {
     let evidence = std::env::var("ERICA_EMBEDDING_LIVE_EVIDENCE").unwrap();
     let phase = std::env::var("ERICA_EMBEDDING_LIVE_PHASE").unwrap();
     assert!(matches!(phase.as_str(), "first" | "cached"));
-    let profile = erica_embedding::configured_profile().unwrap();
+    let profile = rusty_lake_embedding::configured_profile().unwrap();
     assert_eq!(profile.model, "text-embedding-3-small");
     assert_eq!(profile.dimensions, 32);
     assert!(profile.scope.starts_with("test-paid-"));
@@ -58,7 +58,7 @@ async fn ballista_paid_embedding_and_cache() {
     let ctx = SessionContext::remote_with_state(&scheduler, state)
         .await
         .unwrap();
-    erica_embedding::register(&ctx).unwrap();
+    rusty_lake_embedding::register(&ctx).unwrap();
     let sql = "SELECT embed('default', body) AS vector FROM (VALUES ('A lake stores analytical data.'), ('A vector represents semantic meaning.'), ('A lake stores analytical data.'), (CAST(NULL AS VARCHAR))) t(body)";
     let batches = tokio::time::timeout(std::time::Duration::from_secs(90), async {
         ctx.sql(sql).await.unwrap().collect().await.unwrap()
@@ -106,7 +106,7 @@ async fn ballista_paid_embedding_and_cache() {
 #[tokio::test]
 async fn embedding_logical_and_async_physical_codecs_roundtrip() {
     let ctx = SessionContext::new();
-    erica_embedding::register(&ctx).unwrap();
+    rusty_lake_embedding::register(&ctx).unwrap();
     let df = ctx
         .sql("SELECT id, embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2)) t(id)")
         .await
@@ -156,7 +156,7 @@ async fn embedding_logical_and_async_physical_codecs_roundtrip() {
 async fn embedding_subquery_aggregate_preserves_profile_and_schema() {
     let ctx =
         SessionContext::new_with_state(lance::scheduler_session_state(Default::default()).unwrap());
-    erica_embedding::register(&ctx).unwrap();
+    rusty_lake_embedding::register(&ctx).unwrap();
     for (sql, expected_rows) in [
         ("SELECT COUNT(*) AS rows_returned, COUNT(vector) AS non_null_vectors FROM (SELECT embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2),(3)) t(id)) q", 3),
         ("SELECT COUNT(*) AS rows_returned, COUNT(vector) AS non_null_vectors FROM (SELECT embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2),(3)) t(id) LIMIT 2) q", 2),
@@ -221,7 +221,7 @@ async fn embedding_subquery_aggregate_preserves_profile_and_schema() {
 async fn embedding_only_query_preserves_memory_row_count_over_physical_wire() {
     let ctx =
         SessionContext::new_with_state(lance::scheduler_session_state(Default::default()).unwrap());
-    erica_embedding::register(&ctx).unwrap();
+    rusty_lake_embedding::register(&ctx).unwrap();
     for (sql, rows) in [
         ("SELECT embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2),(3)) t(id)", 3),
         ("SELECT embed('default', CAST(NULL AS VARCHAR)) AS vector FROM (VALUES (1),(2),(3)) t(id) LIMIT 2", 2),

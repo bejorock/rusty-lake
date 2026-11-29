@@ -28,7 +28,7 @@ pub fn physical_codec() -> Arc<dyn PhysicalExtensionCodec> {
 }
 
 pub fn physical_codec_with_embedding(
-    runtime: erica_embedding::EmbeddingRuntime,
+    runtime: rusty_lake_embedding::EmbeddingRuntime,
 ) -> Arc<dyn PhysicalExtensionCodec> {
     Arc::new(physical::PhysicalCodec::with_embedding(runtime))
 }

@@ -1,4 +1,4 @@
-//! Reusable Erica Lake Flight SQL frontend over Ballista and a Lance catalog.
+//! Reusable rusty-lake Flight SQL frontend over Ballista and a Lance catalog.
 //!
 //! Embed [`FrontendServer`] to serve one fixed warehouse without using the OSS
 //! command-line entry point. Tenant routing and per-job storage credentials are

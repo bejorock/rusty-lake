@@ -1,8 +1,8 @@
-# Erica Lake
+# rusty-lake
 
 ## Introduction
 
-Erica Lake is a Rust lakehouse for **SQL analytics, full-text search, and vector search** in one warehouse. It stores tables in the [Lance format](https://lance.org/), plans SQL with [Apache DataFusion](https://datafusion.apache.org/), and distributes work with [Apache Ballista](https://datafusion.apache.org/ballista/). Applications connect through [Apache Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html).
+rusty-lake is a Rust lakehouse for **SQL analytics, full-text search, and vector search** in one warehouse. It stores tables in the [Lance format](https://lance.org/), plans SQL with [Apache DataFusion](https://datafusion.apache.org/), and distributes work with [Apache Ballista](https://datafusion.apache.org/ballista/). Applications connect through [Apache Arrow Flight SQL](https://arrow.apache.org/docs/format/FlightSql.html).
 
 The server accepts SQL and manages the catalog. The scheduler assigns tasks to executors, which read and write Lance data. Use a local directory for development or an S3-compatible bucket for shared storage. PostgreSQL can hold accounts, durable write records, and cached embeddings; analytical tables stay in Lance.
 
@@ -16,7 +16,7 @@ The server accepts SQL and manages the catalog. The scheduler assigns tasks to e
 | Recovery and maintenance | Check interrupted writes, retry with a stable request ID, compact or sort eligible tables, and preview offline cleanup. | [Operate the warehouse](docs/OPERATIONS.md) |
 | Extension APIs | Embed the server in a Rust application and add SQL functions, read-only sources, or providers through public APIs. | [Embed the server](docs/architecture/EMBEDDING_FRONTEND.md) · [Extend SQL and runtime](docs/architecture/QUERY_EXTENSIONS.md) |
 
-Erica Lake does not implement general multi-statement transactions, `UPDATE`, upserts, or general `ALTER TABLE`. Index and table maintenance are manual.
+rusty-lake does not implement general multi-statement transactions, `UPDATE`, upserts, or general `ALTER TABLE`. Index and table maintenance are manual.
 
 ## Installation
 
@@ -26,7 +26,7 @@ Install Rust **1.98 or newer**, a native compiler/linker, and the Protocol Buffe
 cargo build --locked --workspace
 ```
 
-Docker is not required. Follow the [setup guide](docs/SETUP.md) to start locally or use shared storage with PostgreSQL. See the [configuration reference](docs/CONFIGURATION.md) for settings and defaults, and [Users and access](docs/ACCESS.md) before exposing the server to other hosts.
+Docker is not required. Follow the [setup guide](docs/SETUP.md) to start locally or use shared storage with PostgreSQL. See the [configuration reference](docs/CONFIGURATION.md) for settings and defaults, and [Users and access](docs/ACCESS.md) before exposing the server to other hosts. See the [changelog](CHANGELOG.md) for release notes.
 
 ## Examples
 

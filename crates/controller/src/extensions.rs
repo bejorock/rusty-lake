@@ -117,7 +117,7 @@ impl QueryExtensions {
 
     pub(crate) fn register_read_embedding(&self, ctx: &SessionContext) -> Result<()> {
         if let Some(profile) = &self.embedding {
-            erica_embedding::register_profile(ctx, profile.clone())?;
+            rusty_lake_embedding::register_profile(ctx, profile.clone())?;
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 # Configuration reference
 
-Start with [Setup](SETUP.md) for commands and a working deployment. Keep all Erica Lake binaries on the same revision. `--help` on each binary lists the complete set of options, including the underlying Ballista tuning knobs.
+Start with [Setup](SETUP.md) for commands and a working deployment. Keep all rusty-lake binaries on the same revision. `--help` on each binary lists the complete set of options, including the underlying Ballista tuning knobs.
 
 ## Process settings
 
@@ -11,7 +11,7 @@ Start with [Setup](SETUP.md) for commands and a working deployment. Keep all Eri
 | `executor` | Scheduler, peers' advertised services, warehouse storage, writable local scratch; embedding cache and provider if used | Control database credentials unless reused for the embedding cache; TLS server private key |
 | `client-cli` or Flight SQL application | Flight SQL server, and a trusted CA and login when configured | Direct access to the scheduler, warehouse storage, or PostgreSQL |
 
-The server loads the nearest `.env` from its working directory or an ancestor, without overriding exported variables. The embedding runtime separately loads its configuration. **Export S3 variables for both the server and each worker**; do not rely on the embedding runtime to load storage settings. `PG_*` names below are Erica Lake's settings, not the standard `PGHOST`/`PGUSER` names used by `psql`.
+The server loads the nearest `.env` from its working directory or an ancestor, without overriding exported variables. The embedding runtime separately loads its configuration. **Export S3 variables for both the server and each worker**; do not rely on the embedding runtime to load storage settings. `PG_*` names below are rusty-lake's settings, not the standard `PGHOST`/`PGUSER` names used by `psql`.
 
 ### Flight SQL server
 

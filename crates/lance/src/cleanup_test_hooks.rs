@@ -35,7 +35,7 @@ pub(super) async fn wrap(ds: Dataset, uri: &str) -> datafusion::common::Result<D
     )
     .map_err(crate::external)?;
     if arm.uri != uri
-        || !uri.starts_with("s3://erica-lake/maintenance-fault-verification/run-")
+        || !uri.starts_with("s3://rusty-lake-test/maintenance-fault-verification/run-")
         || !matches!(arm.mode.as_str(), "pause" | "error")
     {
         return Err(crate::invalid(

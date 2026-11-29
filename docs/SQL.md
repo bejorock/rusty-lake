@@ -42,7 +42,7 @@ General transactions are not supported; use autocommit. General parameter bindin
 
 ### Prepared queries and result streams
 
-Preparation of a read can pin table versions. Reprepare after changing data or indexes if you need a fresh snapshot. Flight result tickets are single-use, and prepared handles and pending tickets expire after five minutes; the authenticated connection that created them must consume them. Close prepared statements you no longer need and consume each result once. If a read fails partway through, discard partial results before starting a new read; do not reuse the ticket or assume a new query has the same snapshot. See [Flight SQL driver options](https://arrow.apache.org/adbc/current/driver/flight_sql.html) for client-side timeouts and message limits. Erica Lake is not a PostgreSQL-wire endpoint.
+Preparation of a read can pin table versions. Reprepare after changing data or indexes if you need a fresh snapshot. Flight result tickets are single-use, and prepared handles and pending tickets expire after five minutes; the authenticated connection that created them must consume them. Close prepared statements you no longer need and consume each result once. If a read fails partway through, discard partial results before starting a new read; do not reuse the ticket or assume a new query has the same snapshot. See [Flight SQL driver options](https://arrow.apache.org/adbc/current/driver/flight_sql.html) for client-side timeouts and message limits. rusty-lake is not a PostgreSQL-wire endpoint.
 
 ## Create namespaces, tables, and views
 

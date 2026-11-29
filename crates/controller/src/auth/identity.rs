@@ -2,7 +2,7 @@
 use uuid::Uuid;
 
 /// Verify credentials from a standard Flight Basic handshake and return the
-/// UUID of an explicitly linked Erica Lake managed account. `None` means that
+/// UUID of an explicitly linked rusty-lake managed account. `None` means that
 /// the credentials or link were rejected; errors mean the provider is unavailable.
 ///
 /// Implementations are trusted server code. Bind an upstream identity to a

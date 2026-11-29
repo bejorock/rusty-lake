@@ -35,7 +35,7 @@ pub(crate) struct VectorExec {
     pub table: VectorTable,
     pub projection: Option<Vec<usize>>,
     properties: Arc<PlanProperties>,
-    embedding: Option<erica_embedding::EmbeddingRuntime>,
+    embedding: Option<rusty_lake_embedding::EmbeddingRuntime>,
 }
 impl VectorExec {
     pub(crate) fn new(table: VectorTable, projection: Option<Vec<usize>>) -> Result<Self> {
@@ -59,7 +59,7 @@ impl VectorExec {
 
     pub(crate) fn with_embedding(
         mut self,
-        runtime: Option<erica_embedding::EmbeddingRuntime>,
+        runtime: Option<rusty_lake_embedding::EmbeddingRuntime>,
     ) -> Self {
         self.embedding = runtime;
         self
@@ -121,7 +121,7 @@ impl ExecutionPlan for VectorExec {
             let inputs = [text];
             let mut vectors = match runtime {
                 Some(runtime) => runtime.embed(&profile, &inputs).await?,
-                None => erica_embedding::embed_texts(&profile, &inputs).await?,
+                None => rusty_lake_embedding::embed_texts(&profile, &inputs).await?,
             };
             if vectors.len() != 1 {
                 return Err(invalid("Query embedding response count mismatch"));
@@ -137,7 +137,7 @@ impl VectorExec {
         embed: F,
     ) -> Result<SendableRecordBatchStream>
     where
-        F: FnOnce(erica_embedding::provider::EmbeddingProfile, String) -> Fut + Send + 'static,
+        F: FnOnce(rusty_lake_embedding::provider::EmbeddingProfile, String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Vec<f32>>> + Send,
     {
         if self.table.sql_bounded_ann && self.table.native_top_k.is_none() {

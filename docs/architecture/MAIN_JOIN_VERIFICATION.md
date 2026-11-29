@@ -3,7 +3,7 @@
 ## Verdict: PASS; servers left running
 
 Started the main cluster with binaries byte-identical to the successful isolated
-MinIO/PostgreSQL verification. Used the existing `s3://erica-lake/warehouse`
+MinIO/PostgreSQL verification. Used the existing `s3://<verification-bucket>/warehouse`
 catalog and PostgreSQL control database loaded through the frontend's private
 `.env`. Normal thread stacks; no provider inference or paid API calls.
 

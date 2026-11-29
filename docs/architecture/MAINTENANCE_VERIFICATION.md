@@ -35,7 +35,7 @@ The local test above did not use MinIO/PostgreSQL. The subsequent authorized iso
 
 ## Isolated MinIO / PostgreSQL verification
 
-Approved follow-up: 25 November 2026. **PASS** against a unique temporary root, `s3://erica-lake/maintenance-verification/run-3532eb7b-5ce1-4cb4-b49f-a40b040a24c4` (the exact generated value in `.recovery-verification/maintenance-live/config.json` is authoritative).
+Approved follow-up: 25 November 2026. **PASS** against a unique temporary root, `s3://<verification-bucket>/maintenance-verification/run-3532eb7b-5ce1-4cb4-b49f-a40b040a24c4` (the exact generated value in `.recovery-verification/maintenance-live/config.json` is authoritative).
 
 Evidence: `.recovery-verification/maintenance-live/`, with frozen binary hashes, before/after main control state, archived isolated control payloads, actual cleanup JSON, job list and service logs. The retained `manage.py` documents startup/configuration and exact-prefix cleanup; it reads credentials from the existing processes / normal dotenv loader and never writes credential values into evidence.
 
@@ -54,7 +54,7 @@ Evidence: `.recovery-verification/maintenance-live/`, with frozen binary hashes,
 
 **PASS**, 25 November 2026. New opt-in test `crates/lance/src/minio_cleanup_tests.rs::minio_retention_deletes_only_unprotected_history` uses a disposable native Lance dataset; it calls the **unchanged production cleanup implementation** directly, not a mocked delete or forced test-only policy. No main services or PostgreSQL records are created by this test.
 
-Fixture: `s3://erica-lake/cleanup-deletion-verification/run-6bef34d1-dd96-45e0-bb89-fd39dda9bc28/dataset`. A native commit-handler adapter sets **manifest timestamps for versions 1 and 2** to January 2000 when publishing synthetic test data. It delegates actual atomic publication to `ConditionalPutCommitHandler`. Version 1 remains protected. Version 2 appends a unique row/data file; version 3 overwrites it, and version 4 publishes a protected Erica operation proof. The latest version also has a native tag.
+Fixture: `s3://<verification-bucket>/cleanup-deletion-verification/run-6bef34d1-dd96-45e0-bb89-fd39dda9bc28/dataset`. A native commit-handler adapter sets **manifest timestamps for versions 1 and 2** to January 2000 when publishing synthetic test data. It delegates actual atomic publication to `ConditionalPutCommitHandler`. Version 1 remains protected. Version 2 appends a unique row/data file; version 3 overwrites it, and version 4 publishes a protected Erica operation proof. The latest version also has a native tag.
 
 This is explicitly a **synthetic aged fixture**, not seven days of elapsed real time. S3 object LastModified values, production retention threshold (seven days), `delete_unverified=false`, recovery protection and cleanup implementation are **not modified**. This test proves deletion of files **verified as belonging to an expired manifest**; it does not prove deletion of unverified aged orphan objects on MinIO (local aged-orphan tests cover that separately).
 
@@ -72,7 +72,7 @@ Main service PIDs remained 152553 / 152586 / 152635 / 152666 and the exact main 
 
 ## Broader multi-table live regression
 
-**PASS**, 25 November 2026. User requested more tables/data, queries, deletes and optimization. Test source: `crates/server/tests/maintenance_stress.py`, with explicit before/after/cleanup phases. Isolated MinIO root `s3://erica-lake/maintenance-verification/run-3ae60156-8bd0-4cb7-baec-398c19d05d74`, PostgreSQL control, two executor processes; no paid API calls. Frozen binary hashes and exact SQL/stdout/stderr/exit codes are retained in `.recovery-verification/maintenance-multitable/`.
+**PASS**, 25 November 2026. User requested more tables/data, queries, deletes and optimization. Test source: `crates/server/tests/maintenance_stress.py`, with explicit before/after/cleanup phases. Isolated MinIO root `s3://<verification-bucket>/maintenance-verification/run-3ae60156-8bd0-4cb7-baec-398c19d05d74`, PostgreSQL control, two executor processes; no paid API calls. Frozen binary hashes and exact SQL/stdout/stderr/exit codes are retained in `.recovery-verification/maintenance-multitable/`.
 
 - Five persistent fixtures: customers (200), orders (6000), events (4000), documents (1000) and vectors (128): **11328 initial rows**. Indexed append added 200 documents and 32 vectors, reaching **11560 rows**. Deterministic deletes left **10354 rows**.
 - **84 result-check executions**, including repeated full independent Python row-oracle comparisons before/after layout operations and after cleanup/restart. Checks cover exact row content, sums/count/min/max, joins/grouping, semi/correlated predicates, NULL counts, empty aggregate, ORDER/LIMIT/OFFSET, FTS keyword membership and joins, exact vector results, all-partition ANN equivalence on this known fixture, and SQL-bounded ANN prefiltering. This is not a general ANN recall benchmark.

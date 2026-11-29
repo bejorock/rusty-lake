@@ -9,7 +9,7 @@ embedding calls, application changes, commits or production rollout were made.
 
 ## Frozen test setup
 
-- Catalog: `s3://erica-lake/coordinated-verification/run-2843ccdc-8524-4cbd-9e0c-ff71c7912a0c`
+- Catalog: `s3://<verification-bucket>/coordinated-verification/run-2843ccdc-8524-4cbd-9e0c-ff71c7912a0c`
 - Control: existing `erica_control` database, **unique catalog-root ledger**.
 - Scheduler PID **147556**, port **59450**, round-robin distribution.
 - Executor A PID **147606**, Flight **59461**, gRPC **59462**, one slot.

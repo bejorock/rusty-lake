@@ -1573,7 +1573,6 @@ dependencies = [
  "base64 0.22.1",
  "datafusion",
  "dotenvy",
- "erica-embedding",
  "futures",
  "http",
  "lance 0.1.0",
@@ -1581,6 +1580,7 @@ dependencies = [
  "query-runtime",
  "ring",
  "rustls",
+ "rusty-lake-embedding",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2644,25 +2644,6 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
-
-[[package]]
-name = "erica-embedding"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arrow",
- "async-trait",
- "datafusion",
- "datafusion-proto",
- "dotenvy",
- "rusty-bot-providers",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-postgres",
- "tokio-util",
-]
 
 [[package]]
 name = "errno"
@@ -3829,7 +3810,6 @@ dependencies = [
  "datafusion",
  "datafusion-datasource",
  "datafusion-proto",
- "erica-embedding",
  "futures",
  "lance 14.0.3",
  "lance-index",
@@ -3837,6 +3817,7 @@ dependencies = [
  "lance-namespace-impls",
  "lance-table",
  "object_store 0.14.2",
+ "rusty-lake-embedding",
  "serde",
  "serde_json",
  "tempfile",
@@ -5682,8 +5663,8 @@ dependencies = [
  "ballista-scheduler",
  "datafusion",
  "datafusion-proto",
- "erica-embedding",
  "lance 0.1.0",
+ "rusty-lake-embedding",
 ]
 
 [[package]]
@@ -6354,6 +6335,25 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "rusty-lake-embedding"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "async-trait",
+ "datafusion",
+ "datafusion-proto",
+ "dotenvy",
+ "rusty-bot-providers",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-postgres",
+ "tokio-util",
 ]
 
 [[package]]

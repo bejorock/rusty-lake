@@ -153,7 +153,7 @@ impl SqlService {
 
     pub(super) async fn sql_info(&self, query: CommandGetSqlInfo) -> Result<ResultPlan, Status> {
         let mut builder = SqlInfoDataBuilder::new();
-        builder.append(SqlInfo::FlightSqlServerName, "erica-lake");
+        builder.append(SqlInfo::FlightSqlServerName, "rusty-lake");
         builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
         builder.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
         builder.append(SqlInfo::FlightSqlServerReadOnly, false);

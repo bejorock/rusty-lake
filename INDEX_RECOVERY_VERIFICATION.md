@@ -28,7 +28,7 @@ Native MinIO test: `crates/lance/src/index_recovery_tests.rs`.
 ```sh
 cargo build -p server
 # Set the documented S3_* environment first. No credentials enter test files.
-ERICA_MINIO_TEST_ROOT=s3://erica-lake/index-recovery-verification \
+ERICA_MINIO_TEST_ROOT=s3://your-test-bucket/index-recovery-verification \
 ERICA_FRONTEND_BIN="$PWD/target/debug/server" \
 cargo test -p lance@0.1.0 --lib minio_index_recovery -- --ignored --nocapture
 ```
@@ -57,8 +57,8 @@ The hook deliberately preserves conservative handler outcome reporting so a post
 
 ## Evidence and cleanup
 
-- Native MinIO run: `s3://erica-lake/index-recovery-verification/index-run-48ba0458-15e1-44d5-bb87-f9e6166e8b19`; cleanup verified empty.
-- Isolated cluster root: `s3://erica-lake/index-ballista-verification/run-d0900a6d-9705-4bed-9dfd-09c464dfb465`; cleanup deleted 38 remaining metadata/staged objects and verified the prefix empty after test-table drops.
+- Native MinIO run: `s3://<verification-bucket>/index-recovery-verification/index-run-48ba0458-15e1-44d5-bb87-f9e6166e8b19`; cleanup verified empty.
+- Isolated cluster root: `s3://<verification-bucket>/index-ballista-verification/run-d0900a6d-9705-4bed-9dfd-09c464dfb465`; cleanup deleted 38 remaining metadata/staged objects and verified the prefix empty after test-table drops.
 - Local raw evidence (ignored, not committed): `.recovery-verification/minio-index.log`, `.recovery-verification/jobs-final.json`, `.recovery-verification/unavailable.log`, copied `bg-52`–`bg-58` logs, `.recovery-verification/state/operations.json`, `.recovery-verification/source-sha256.json`.
 - Final test journal: 4 fenced, 28 committed, 0 pending. Original user journal byte-identical: SHA-256 `6158bf242fdf9aac9da5692bd4b8055ddad30ad0c9471afbf5b8c5c8802e90b0`.
 - Existing scheduler/executors/frontend PIDs `2732094`, `2732144`, `2732200`, `2732816` remained running. Test services bg-52/53/58 stopped; bg-54/56 were intentionally crash-killed; submit tasks completed.

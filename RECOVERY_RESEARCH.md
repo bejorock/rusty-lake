@@ -1,6 +1,6 @@
 # Lance / Ballista coordination and recovery research
 
-Research scope: concurrency, rejected commits, process failures, lost responses, and implications for Erica Lake. Checked against the installed **Lance 14.0.3 / Ballista 54.1.0 / DataFusion 54.2.0** sources and primary documentation. Rolling documentation can describe features beyond these versions. The original investigation was source/documentation research, not a chaos-test certification. Subsequent implementation and controlled verification are summarized separately below; the original recommendations remain historical research.
+Research scope: concurrency, rejected commits, process failures, lost responses, and implications for rusty-lake. Checked against the installed **Lance 14.0.3 / Ballista 54.1.0 / DataFusion 54.2.0** sources and primary documentation. Rolling documentation can describe features beyond these versions. The original investigation was source/documentation research, not a chaos-test certification. Subsequent implementation and controlled verification are summarized separately below; the original recommendations remain historical research.
 
 ## Executive conclusion
 

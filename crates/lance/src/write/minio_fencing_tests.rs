@@ -252,7 +252,7 @@ async fn cases(root: &str) {
 #[ignore = "Requires explicit MinIO test root, storage credentials and built frontend; creates/deletes a unique prefix"]
 async fn minio_fixed_slot_fencing() {
     let base = std::env::var("ERICA_MINIO_TEST_ROOT")
-        .expect("Set ERICA_MINIO_TEST_ROOT, e.g. s3://erica-lake/fencing-verification");
+        .expect("Set ERICA_MINIO_TEST_ROOT, e.g. s3://your-test-bucket/fencing-verification");
     assert!(base.starts_with("s3://") && !base.contains(['?', '#', '@']));
     let root = format!(
         "{}/run-{}",

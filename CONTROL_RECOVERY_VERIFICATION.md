@@ -21,7 +21,7 @@ Scope: the three follow-up gaps after PostgreSQL control state—recoverable DDL
 
 Disposable root:
 
-`s3://erica-lake/scheduler-verification/run-18c45cf7-f20f-4b77-82fb-8269c7afe7db`
+`s3://<verification-bucket>/scheduler-verification/run-18c45cf7-f20f-4b77-82fb-8269c7afe7db`
 
 A separate scheduler (`:54050`), four-slot executor and PostgreSQL-backed frontend (`:54060`, execution timeout 45 seconds) used `recovery-test-hooks` binaries. The test hook is compiled out of normal builds. It pauses only explicitly armed dataset URIs at the actual publication handler boundary.
 
@@ -47,7 +47,7 @@ The explicitly requested fresh start cleared prior development catalog/data pref
 - scheduler `:51050`;
 - two executors, Flight `:51061` and `:51051`;
 - frontend Flight SQL `:50060`, default execution deadline 60 seconds;
-- catalog `s3://erica-lake/warehouse`, PostgreSQL database `erica_control`;
+- catalog `s3://<verification-bucket>/warehouse`, PostgreSQL database `erica_control`;
 - default database/schema `erica.public`.
 
 Temporary validation tables were removed. A final query found **zero registered user tables**, **99 committed control records**, and **zero pending records**. The ledger intentionally retains completed validation operations; a fresh SQL catalog does not require deleting its recovery history. No credentials are included here. No Git commit was made.

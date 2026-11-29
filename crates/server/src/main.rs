@@ -1,4 +1,4 @@
-//! OSS entry point for the Erica Lake server.
+//! OSS entry point for the rusty-lake server.
 mod args;
 mod cli;
 mod users;

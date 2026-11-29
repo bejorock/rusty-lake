@@ -14,11 +14,11 @@ use crate::{external, invalid, LanceScan, Snapshot};
 #[derive(Debug, Default)]
 pub(super) struct PhysicalCodec {
     fallback: BallistaPhysicalExtensionCodec,
-    embedding: Option<erica_embedding::EmbeddingRuntime>,
+    embedding: Option<rusty_lake_embedding::EmbeddingRuntime>,
 }
 
 impl PhysicalCodec {
-    pub(super) fn with_embedding(embedding: erica_embedding::EmbeddingRuntime) -> Self {
+    pub(super) fn with_embedding(embedding: rusty_lake_embedding::EmbeddingRuntime) -> Self {
         Self {
             embedding: Some(embedding),
             ..Self::default()
@@ -32,7 +32,7 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         node: &datafusion::logical_expr::ScalarUDF,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
-        if erica_embedding::encode_udf(node, buf)? {
+        if rusty_lake_embedding::encode_udf(node, buf)? {
             Ok(())
         } else {
             self.fallback.try_encode_udf(node, buf)
@@ -43,7 +43,7 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         name: &str,
         buf: &[u8],
     ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
-        match erica_embedding::decode_udf_with_runtime(name, buf, self.embedding.clone())? {
+        match rusty_lake_embedding::decode_udf_with_runtime(name, buf, self.embedding.clone())? {
             Some(udf) => Ok(udf),
             None => self.fallback.try_decode_udf(name, buf),
         }

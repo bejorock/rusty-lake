@@ -3,7 +3,8 @@ use std::net::SocketAddr;
 
 #[derive(Parser)]
 #[command(
-    about = "Lance catalog and SQL service over Arrow Flight SQL",
+    about = "rusty-lake SQL service over Arrow Flight SQL",
+    version,
     subcommand_negates_reqs = true
 )]
 pub(crate) struct Args {

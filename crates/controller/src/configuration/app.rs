@@ -123,7 +123,7 @@ impl App {
         }
         lance::register_vector(&ctx, fts_tables.clone());
         lance::register_fts(&ctx, fts_tables);
-        erica_embedding::register(&ctx)?;
+        rusty_lake_embedding::register(&ctx)?;
         Ok(ctx)
     }
 }

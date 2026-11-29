@@ -3,6 +3,8 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
+version = "0.1.0"
+repository = "https://github.com/bejorock/rusty-lake"
 edition = "2021"
 license = "MIT"
 rust-version = "1.98"
@@ -20,7 +22,7 @@ datafusion = "=54.2.0"
 datafusion-proto = "=54.2.0"
 datafusion-datasource = "=54.2.0"
 futures = "0.3"
-erica-embedding = { path = "crates/embedding" }
+rusty-lake-embedding = { path = "crates/embedding" }
 rusty-bot-providers = "=0.1.1"
 lance = { path = "crates/lance" }
 query-runtime = { path = "crates/query-runtime" }

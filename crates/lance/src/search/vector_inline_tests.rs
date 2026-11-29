@@ -10,8 +10,8 @@ use datafusion::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn profile() -> erica_embedding::provider::EmbeddingProfile {
-    erica_embedding::provider::EmbeddingProfile {
+fn profile() -> rusty_lake_embedding::provider::EmbeddingProfile {
+    rusty_lake_embedding::provider::EmbeddingProfile {
         provider: "openai".into(),
         model: "text-embedding-3-small".into(),
         dimensions: 2,
@@ -68,7 +68,7 @@ async fn context(catalog: &Arc<LanceCatalog>) -> SessionContext {
     let mut bytes = b"erica-embedding-v1\0".to_vec();
     bytes.extend(serde_json::to_vec(&profile()).unwrap());
     ctx.register_udf(
-        erica_embedding::decode_udf("embed", &bytes)
+        rusty_lake_embedding::decode_udf("embed", &bytes)
             .unwrap()
             .unwrap()
             .as_ref()
