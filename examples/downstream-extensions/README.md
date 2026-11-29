@@ -65,6 +65,15 @@ Use a private fixture directory with a **disposable** loopback PostgreSQL instan
 
    Repeat with `warm` to verify no provider calls. Restart just the frontend with `DEMO_EMBEDDING_VERSION=2` and run `mismatch` to verify rejection on the version 1 workers. Then restart both workers with version 2 and run `version2`, passing the new worker logs. Both profiles share the same database, but use different cache entries. This fixture does not call OpenAI or any remote provider.
 
-10. Stop the disposable processes and discard the fixture.
+10. To verify delegated login, use a fresh fixture and put the pre-provisioned `demo_admin` and `demo_reader` UUIDs from `users list` in `FIXTURE_DIR/identity-admin` and `FIXTURE_DIR/identity-reader`, respectively (one plain UUID per file). With the ordinary demo frontend running, seed local permissions:
+
+   ```bash
+   python examples/downstream-extensions/verify_identity.py FIXTURE_DIR seed \
+     --evidence /path/to/identity-seed.json
+   ```
+
+   Stop only the demo frontend. Start it as `frontend-with-identity FIXTURE_DIR account:ADMIN_UUID`, keeping the same PostgreSQL and warehouse. Repeat the command with `delegated` and a different evidence path. The demo checks that directory-style aliases use the same local grants, that local password fallback is disabled, and that disabled accounts cannot log in or reuse an existing session. Its fixed credentials and identity mappings are test fixtures only.
+
+11. Stop the disposable processes and discard the fixture.
 
 See [the extension contract](../../docs/architecture/QUERY_EXTENSIONS.md) for the production boundaries. This demo is not an Enterprise distribution or a tenant service.

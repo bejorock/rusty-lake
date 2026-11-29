@@ -11,7 +11,7 @@ use crate::{
     configuration::App,
     control::{Control, Journal, Postgres},
     flight::SqlService,
-    QueryExtensions,
+    IdentityProvider, QueryExtensions,
 };
 
 /// Configuration for a single warehouse. Construction doesn't open storage or
@@ -118,6 +118,30 @@ impl FrontendServer {
         config: FrontendConfig,
         extensions: QueryExtensions,
     ) -> anyhow::Result<Self> {
+        Self::start_configured(config, extensions, None).await
+    }
+
+    /// Replace Basic credential verification, not managed accounts or local
+    /// permissions. The provider must link to an existing enabled account.
+    /// In this mode, a rejected or unavailable provider never falls back to
+    /// the account's stored password.
+    pub async fn start_with_identity_provider(
+        config: FrontendConfig,
+        extensions: QueryExtensions,
+        identity: impl IdentityProvider,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            matches!(config.auth, FrontendAuth::Managed) && config.namespace_authorization_preview,
+            "Identity providers require managed accounts and protected warehouse authorization"
+        );
+        Self::start_configured(config, extensions, Some(Arc::new(identity))).await
+    }
+
+    async fn start_configured(
+        config: FrontendConfig,
+        extensions: QueryExtensions,
+        identity: Option<Arc<dyn IdentityProvider>>,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
         let mut server = Server::builder();
         if let Some(FrontendTls { cert, key }) = config.tls {
@@ -137,16 +161,18 @@ impl FrontendServer {
         let auth = match config.auth {
             FrontendAuth::None => None,
             FrontendAuth::PasswordFile(path) => Some(Auth::load(&path, limits)?),
-            FrontendAuth::Managed => Some(
-                Auth::managed(
-                    config
-                        .control_database
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("Managed accounts require PostgreSQL"))?,
-                    limits,
-                )
-                .await?,
-            ),
+            FrontendAuth::Managed => {
+                let database = config
+                    .control_database
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Managed accounts require PostgreSQL"))?;
+                Some(match identity {
+                    Some(provider) => {
+                        Auth::managed_with_identity(database, limits, provider).await?
+                    }
+                    None => Auth::managed(database, limits).await?,
+                })
+            }
         };
         let journal = match config.control_database.as_deref() {
             Some(database) => Control::Postgres(

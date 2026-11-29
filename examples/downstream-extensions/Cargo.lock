@@ -2641,6 +2641,7 @@ dependencies = [
  "futures",
  "query-runtime",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@
 mod aggregate;
 mod embedding;
 mod functions;
+mod identity;
 mod planning;
 mod source;
 mod window;
@@ -84,7 +85,7 @@ async fn main() -> Result<()> {
                 start_executor(config, execution).await
             }
         }
-        "frontend" | "frontend-with-optimizer" => {
+        "frontend" | "frontend-with-optimizer" | "frontend-with-identity" => {
             let visible = args.next().context("Provide the visible principal")?;
             let catalog_root = root.join("catalog");
             let marker = root.join("visible");
@@ -153,8 +154,17 @@ async fn main() -> Result<()> {
                 cert: root.join("tls/server.crt"),
                 key: root.join("tls/server.key"),
             });
-            FrontendServer::start_with_extensions(config, queries)
+            let server = if mode == "frontend-with-identity" {
+                FrontendServer::start_with_identity_provider(
+                    config,
+                    queries,
+                    identity::FixtureIdentity::load(&root)?,
+                )
                 .await?
+            } else {
+                FrontendServer::start_with_extensions(config, queries).await?
+            };
+            server
                 .serve(async {
                     let _ = tokio::signal::ctrl_c().await;
                 })

@@ -104,6 +104,19 @@ impl Accounts {
         .transpose()
     }
 
+    pub(super) async fn enabled_stamp(&self, id: Uuid) -> Result<Option<AccountStamp>, Status> {
+        Ok(self
+            .run(self.client.query_opt(
+                "SELECT revision FROM erica_auth.accounts WHERE id=$1 AND enabled",
+                &[&id],
+            ))
+            .await?
+            .map(|row| AccountStamp {
+                id,
+                revision: row.get(0),
+            }))
+    }
+
     pub(super) async fn is_current(&self, stamp: AccountStamp) -> Result<bool, Status> {
         Ok(self
             .run(self.client.query_opt(

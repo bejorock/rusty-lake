@@ -2,6 +2,7 @@
 //! never enter query plans, scheduling messages, or the write journal.
 pub(crate) mod accounts;
 mod administration;
+mod identity;
 mod middleware;
 pub(crate) mod password;
 
@@ -30,6 +31,7 @@ use zeroize::Zeroizing;
 pub(crate) use accounts::AccountStamp;
 use accounts::Accounts;
 pub(crate) use administration::UserChange;
+pub use identity::IdentityProvider;
 pub(crate) use middleware::AuthLayer;
 pub(crate) use password::valid_username;
 pub use password::MAX_PASSWORD;
@@ -71,6 +73,7 @@ enum Users {
 pub(crate) struct Auth {
     users: Users,
     dummy: password::Verifier,
+    identity: Option<Arc<dyn IdentityProvider>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     password_checks: Arc<tokio::sync::Semaphore>,
     limits: SessionLimits,
@@ -92,10 +95,31 @@ impl Auth {
         Self::new(Users::Managed(Accounts::open(database).await?), limits)
     }
 
+    pub(crate) async fn managed_with_identity(
+        database: &str,
+        limits: SessionLimits,
+        identity: Arc<dyn IdentityProvider>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::configured(
+            Users::Managed(Accounts::open(database).await?),
+            limits,
+            Some(identity),
+        )
+    }
+
     fn new(users: Users, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
+        Self::configured(users, limits, None)
+    }
+
+    fn configured(
+        users: Users,
+        limits: SessionLimits,
+        identity: Option<Arc<dyn IdentityProvider>>,
+    ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             users,
             dummy: password::Verifier::derive(b"not a user credential")?,
+            identity,
             sessions: Default::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(limits.max_password_checks)),
             limits,
@@ -138,6 +162,26 @@ impl Auth {
             .map_err(|_| {
                 Status::resource_exhausted("Too many concurrent login attempts; retry later")
             })?;
+        if let Some(identity) = &self.identity {
+            let credential = std::str::from_utf8(password).map_err(|_| invalid())?;
+            let id = tokio::time::timeout(
+                Duration::from_secs(5),
+                identity.authenticate(&username, credential),
+            )
+            .await
+            .map_err(|_| provider_unavailable())?
+            .map_err(|_| provider_unavailable())?
+            .ok_or_else(invalid)?;
+            let Users::Managed(users) = &self.users else {
+                return Err(Status::internal(
+                    "Identity provider requires managed accounts",
+                ));
+            };
+            let account = users.enabled_stamp(id).await?.ok_or_else(invalid)?;
+            return self
+                .finish_login(account_principal(account), Some(account))
+                .await;
+        }
         let (account, verifier) = match &self.users {
             Users::File(users) => (None, users.get(&username).cloned()),
             Users::Managed(users) => match users.credentials(&username).await? {
@@ -156,26 +200,22 @@ impl Auth {
         })
         .await
         .map_err(|_| Status::internal("Login verification failed"))?;
-        if !valid || !self.is_current(account).await? {
+        if !valid {
             return Err(invalid());
         }
-        let principal = account.map_or_else(
-            || username.into(),
-            |account| {
-                // A colon is not legal in a legacy file username. Migration never
-                // awards a managed user access to another identity's replay history.
-                format!("account:{}", account.id).into()
-            },
-        );
-        self.issue_session(principal, account).await
+        let principal = account.map_or_else(|| username.into(), account_principal);
+        self.finish_login(principal, account).await
     }
 
-    async fn issue_session(
+    async fn finish_login(
         &self,
         principal: Arc<str>,
         account: Option<AccountStamp>,
     ) -> Result<MetadataValue<Ascii>, Status> {
         self.reclaim_revoked_at_capacity().await?;
+        if !self.is_current(account).await? {
+            return Err(invalid());
+        }
         let mut random = Zeroizing::new([0; 32]);
         SystemRandom::new()
             .fill(random.as_mut())
@@ -301,6 +341,15 @@ impl Auth {
             .cloned()
             .ok_or_else(expired)
     }
+}
+
+fn account_principal(account: AccountStamp) -> Arc<str> {
+    // A colon is not legal in a legacy file username.
+    format!("account:{}", account.id).into()
+}
+
+fn provider_unavailable() -> Status {
+    Status::unavailable("Identity provider unavailable")
 }
 
 fn authorization(headers: &MetadataMap) -> Result<&str, Status> {

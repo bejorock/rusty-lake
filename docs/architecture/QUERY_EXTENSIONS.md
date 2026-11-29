@@ -13,6 +13,7 @@ Use [`controller`](../../crates/controller/) for the Flight SQL server and [`que
 | Store used by an existing scan | `ExecutionExtensions::with_object_store` | Scheduler and executors resolve a dedicated origin using a local factory |
 | Custom table provider or physical scan | `ExecutionExtensions::with_connector_codec` and `ConnectorCodec` | Frontend-to-scheduler provider transport, scheduler-to-worker scan transport |
 | Embedding provider | `QueryExtensions::with_embedding_profile` and `start_executor_with_embeddings` | Profile declared on the frontend; provider and credentials live on the workers |
+| Login credential verifier | `controller::IdentityProvider` and `FrontendServer::start_with_identity_provider` | Frontend Basic handshake only; existing managed accounts and warehouse permissions still apply |
 
 Build one `ExecutionExtensions` bundle and use identical registrations in all three roles. Compose `QueryExtensions::new().with_execution(execution)` on the frontend, attach the source factories, and call `FrontendServer::start_with_extensions`. Use `query_runtime::start_scheduler` and `query_runtime::start_executor` on the other processes. The scheduler's existing Lance planning rules, built-in functions, and Ballista shuffle codec remain in place. An ordinary Parquet `ListingTable` can use the built-in codecs; only a custom provider or scan needs a connector codec.
 
@@ -25,6 +26,14 @@ Implement `query_runtime::EmbeddingProvider` in your downstream package. Its `em
 3. Use the existing `embed('default', text)` and inline query embedding in `vector_search` or `vector_search_ann`. Keep stored vectors in the same embedding space as the query; dimensions alone do not prove compatibility.
 
 The custom worker binding supports one profile. Use a distinct provider ID, not `openai`. Plans carry only the non-secret profile and required query data, not the provider or its credentials. If an executing worker lacks the matching binding, inference fails rather than switching providers. The shared PostgreSQL cache separates results by full profile and exact input text. Bump the profile version when the provider's vectors change. Cache access remains worker-local; cache failures do not silently bypass it. This provider is available to every caller allowed to run read queries, not a per-user or per-tenant hook. Default OSS startup keeps its existing OpenAI configuration and permissions.
+
+## Bring your own login verifier
+
+Implement `controller::IdentityProvider` and pass it to `FrontendServer::start_with_identity_provider(config, queries, provider)`. This requires managed PostgreSQL accounts, TLS, and `namespace_authorization_preview` enabled. The ordinary OSS startup APIs still use the configured local password verifier.
+
+Stock Flight SQL clients send a login name and credential through the standard Basic handshake over TLS. The provider verifies the credential and returns the UUID of an **existing, explicitly linked** Erica Lake account. The UUID is the authorization identity even if the external login name differs from the local username. The server issues its usual session token; workers receive neither the credential nor the identity provider. Use a verified, stable upstream subject for linking; the adapter must not trust the presented name alone or derive local roles from provider claims.
+
+`None` or an unknown/disabled local account rejects login. A provider error or five-second timeout returns `UNAVAILABLE` without exposing the provider's error message. Delegated login uses the existing concurrent-login and session limits and never falls back to the stored local password. The hook runs at login only: upstream revocation is not checked on each RPC. Erica Lake still checks local account status and revision on each RPC, and local account disable or deletion revokes later requests. Account provisioning, role membership, grants and ownership remain local. This is not an OIDC browser flow or an external bearer-token endpoint. See the [test provider](../../examples/downstream-extensions/src/identity.rs) for a runnable example, not production credentials or policy.
 
 ## Access and operational contract
 
