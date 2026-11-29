@@ -85,4 +85,4 @@ Use a private fixture directory with a **disposable** loopback PostgreSQL instan
 
 12. Stop the disposable processes and discard the fixture.
 
-See [the extension contract](../../docs/architecture/QUERY_EXTENSIONS.md) for the production boundaries. This demo is not an Enterprise distribution or a tenant service.
+See [the extension contract](../../docs/architecture/QUERY_EXTENSIONS.md) for the supported APIs and operational boundaries. The demo uses test fixtures, not production credentials or services.

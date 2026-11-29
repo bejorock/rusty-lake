@@ -90,7 +90,7 @@ Create, drop and manual optimize must use the existing PostgreSQL ownership, per
 
 By default, Lance searches indexed rows plus unindexed appended data. Keep that behavior. `fast_search` deliberately skips unindexed data and should not be a hidden default. Deletions must affect fresh search results before index optimization. Manual optimization adds coverage; distribution drift may require retraining, a separate measured decision. Automatic maintenance remains out of scope.
 
-Distributed index builds are a separate feature from distributed queries. Lance's current guide exposes worker build / segment merge / commit concepts but explicitly leaves scheduling to the caller. LanceDB Enterprise provides orchestration beyond native Lance. Do not assume its distributed service or all rolling segment APIs exist in our pinned release.
+Distributed index builds are a separate feature from distributed queries. Lance's guide describes worker builds, segment merges, and a final commit, but leaves scheduling to the caller. Do not assume all current segment APIs exist in the pinned release.
 
 ## 6. Resource management and acceptance tests
 
@@ -119,11 +119,9 @@ Pinned registry source inspected under `/home/ranalubis/.cargo/registry/src/inde
 Primary documentation:
 
 1. [Native Lance vector search](https://lance.org/guide/vector_search/) — scanner semantics, metric/index controls, fallback and maintenance.
-2. [LanceDB vector search](https://docs.lancedb.com/enterprise/v1-14-0/search/vector-search) — higher-level defaults, distance fidelity, ANN evaluation and newer-version caveats.
-3. [Lance DataFusion integration](https://lance.org/integrations/datafusion/) — provider, projection/filter and streaming extension pattern; not a turnkey Ballista vector connector.
-4. [Extending Ballista](https://datafusion.apache.org/ballista/user-guide/extending-components.html) — codecs and custom-node partition responsibilities; rolling API caveat above.
-5. [Native distributed indexing](https://lance.org/guide/distributed_indexing/) — storage APIs versus caller orchestration responsibilities.
-6. [LanceDB Enterprise distributed indexing](https://docs.lancedb.com/enterprise/distributed-indexing) — train/shuffle/merge/commit architecture to learn from, not a component automatically included in our system.
-7. [Lance performance guide](https://lance.org/guide/performance/) — caching, internal concurrency and index-training resource requirements; rolling defaults are not deployment sizing guarantees.
+2. [Lance DataFusion integration](https://lance.org/integrations/datafusion/) — provider, projection/filter and streaming extension pattern; not a turnkey Ballista vector connector.
+3. [Extending Ballista](https://datafusion.apache.org/ballista/user-guide/extending-components.html) — codecs and custom-node partition responsibilities; rolling API caveat above.
+4. [Native distributed indexing](https://lance.org/guide/distributed_indexing/) — storage APIs versus caller orchestration responsibilities.
+5. [Lance performance guide](https://lance.org/guide/performance/) — caching, internal concurrency and index-training resource requirements; rolling defaults are not deployment sizing guarantees.
 
 OpenAI's embedding guide was searched and fetched, but the fetch returned a login landing page, so this report does not rely on it for model-specific dimensions or normalization claims. No model API calls were made.

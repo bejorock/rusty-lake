@@ -16,13 +16,7 @@ native/external ownership. The older `current-architecture.drawio` remains a
 historical three-page design artifact, not the pinned entry point. A dedicated
 logical search node / `ExtensionPlanner` is not required or currently implemented.
 
-The source implementation has passed local and isolated **MinIO + PostgreSQL**
-live verification. The main cluster is now running the same verified binaries;
-ordinary join live tests passed. See [CODE_MAP.md](CODE_MAP.md) for the current
-folder layout, [COORDINATED_LIVE_VERIFICATION.md](COORDINATED_LIVE_VERIFICATION.md)
-for isolated query/write/restart evidence, and
-[MAIN_JOIN_VERIFICATION.md](MAIN_JOIN_VERIFICATION.md) for the main rollout,
-join cases and current service endpoints.
+See [the code map](CODE_MAP.md) for the source layout. To build on these components from a separate Rust application, start with [Embedding the server](EMBEDDING_FRONTEND.md) and the [query extension guide](QUERY_EXTENSIONS.md). The [isolated verification report](COORDINATED_LIVE_VERIFICATION.md) and [join verification report](MAIN_JOIN_VERIFICATION.md) record the checks and endpoints used for the baseline; they are not deployment instructions.
 
 
 ## Trace into the code
@@ -75,6 +69,4 @@ All paths below are relative to the repository root.
 The coordinated boundary is now covered by local mixed-source tests, including
 ANN + FTS + ordinary joins and two independently bounded ANN inputs. Joining
 bounded search results is not equivalent to searching arbitrary joined input.
-Wire formats and public APIs are preserved. The matching verified binaries are
-now deployed; future protocol/planning changes should roll out all affected
-runtime components together.
+For installation and rollout, use [matching server, scheduler, and executor binaries](../SETUP.md).
