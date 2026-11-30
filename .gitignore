@@ -2,6 +2,8 @@
 /.erica-state/
 /.recovery-verification/
 /.pi-workflow/
+/.pi/
+/.mcp.json
 /.history
 /logs/
 .env
