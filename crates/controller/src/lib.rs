@@ -6,6 +6,7 @@
 mod auth;
 mod authorization;
 mod catalog;
+mod catalog_free;
 mod cleanup;
 mod configuration;
 mod control;
@@ -22,6 +23,7 @@ pub use auth::IdentityProvider;
 pub use authorization::{
     ScopedReadAccess, WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind,
 };
+pub use catalog_free::{CatalogFreeSql, SESSION_HEADER};
 pub use configuration::environment::load as load_environment;
 pub use extensions::{
     CatalogSnapshot, ExtensionCaller, QueryExtensions, SourceSnapshot, TableFunctionSnapshot,

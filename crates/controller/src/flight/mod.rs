@@ -139,6 +139,7 @@ impl FlightSqlService for SqlService {
         if request.get_ref().r#type == session::CLOSE_SESSION {
             return self.close_session(request);
         }
+        Caller::of(&request).reject_catalog_free()?;
         Err(Status::invalid_argument(format!(
             "do_action: The defined request is invalid: {:?}",
             request.get_ref().r#type
@@ -160,6 +161,7 @@ impl FlightSqlService for SqlService {
         command: CommandStatementIngest,
         request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        Caller::of(&request).reject_catalog_free()?;
         self.ingest_statement(command, request).await
     }
 
@@ -168,6 +170,7 @@ impl FlightSqlService for SqlService {
         command: CommandPreparedStatementUpdate,
         request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        Caller::of(&request).reject_catalog_free()?;
         self.prepared_update(command, request).await
     }
 
@@ -204,10 +207,12 @@ impl FlightSqlService for SqlService {
         query: ActionCreatePreparedStatementRequest,
         request: Request<arrow_flight::Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
+        let caller = Caller::of(&request);
+        caller.reject_catalog_free()?;
         if query.transaction_id.is_some() {
             return Err(Status::unimplemented("Transactions are not supported"));
         }
-        self.create_prepared(query, Caller::of(&request)).await
+        self.create_prepared(query, caller).await
     }
 
     async fn get_flight_info_prepared_statement(
@@ -230,10 +235,9 @@ impl FlightSqlService for SqlService {
         query: ActionClosePreparedStatementRequest,
         request: Request<arrow_flight::Action>,
     ) -> Result<(), Status> {
-        self.close_prepared(
-            &query.prepared_statement_handle,
-            Caller::of(&request).session,
-        )
+        let caller = Caller::of(&request);
+        caller.reject_catalog_free()?;
+        self.close_prepared(&query.prepared_statement_handle, caller.session)
     }
 
     async fn get_flight_info_catalogs(

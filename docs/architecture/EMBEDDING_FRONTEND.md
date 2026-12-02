@@ -85,3 +85,11 @@ The frontend stages the empty Lance table and publishes it to the bound catalog 
 `config.with_create_ingest(max_upload_bytes)` enables the standard Flight SQL Arrow upload command with a positive per-upload byte limit. It requires a bound journal and the same namespace permissions as `CREATE TABLE`, but does not require `with_create_table()`. Use `if_exists=FAIL` and `if_not_exist=CREATE`; uploading into an existing table, temporary tables, and transaction IDs are unsupported.
 
 The server spools the upload before taking the warehouse write lock. Failed decoding or a canceled RPC before upload completion publishes nothing. After receiving the complete upload, the server checks current permissions and journals the operation before staging and publishing the table. A matching `erica-request-id` retry with the same target, options, and Arrow payload returns the recorded row count. Reusing the ID with different data is rejected.
+
+## Handle host-owned SQL on the same listener
+
+With delegated identity, `config.with_catalog_free_sql(handler)` registers a `controller::CatalogFreeSql` handler. Clients send one `x-rusty-lake-session: catalog-free` header (`controller::SESSION_HEADER`) on the Basic handshake **without** a warehouse header. This selects a different session type on the same TLS address, not a fallback for missing or denied warehouse access. Request headers cannot switch session types after login.
+
+The handler authorizes the verified UUID at login, before each RPC, and again before dispatching a statement after receiving its complete request. A denial invalidates an existing session; an authorization error or timeout returns `UNAVAILABLE`. Catalog-free sessions support Flight SQL statement updates and session close only. They cannot query, discover a catalog, use prepared statements, upload data, or redeem tickets. Warehouse sessions do not dispatch to this handler.
+
+The controller passes the SQL, verified UUID, and optional `erica-request-id` without planning the statement or sending it to workers. The host must authorize each operation and own its time limits, idempotency, and recovery.

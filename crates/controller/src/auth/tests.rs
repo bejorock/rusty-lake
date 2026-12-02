@@ -18,7 +18,7 @@ async fn expired_sessions_do_not_authenticate() {
         Session {
             principal: "alice".into(),
             account: None,
-            warehouse: None,
+            scope: SessionScope::Fixed,
             expires: Instant::now(),
         },
     );

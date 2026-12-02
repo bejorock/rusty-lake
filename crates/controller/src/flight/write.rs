@@ -106,9 +106,13 @@ impl SqlService {
         command: CommandStatementUpdate,
         mut request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        let caller = crate::auth::Caller::of(&request);
         let scoped = self.app.is_scoped();
-        if !scoped
-            || !(self.scoped_insert_values || self.scoped_insert_select || self.scoped_create_table)
+        if caller.catalog_free.is_none()
+            && (!scoped
+                || !(self.scoped_insert_values
+                    || self.scoped_insert_select
+                    || self.scoped_create_table))
         {
             self.app.fixed()?;
         }
@@ -138,8 +142,22 @@ impl SqlService {
         } else {
             drain.await?;
         }
-        let caller = crate::auth::Caller::of(&request);
         let request_id = client_request_id(request.metadata())?;
+        if let Some(principal) = caller.catalog_free {
+            let denied = crate::catalog_free::denied;
+            let auth = self.auth.as_ref().ok_or_else(denied)?;
+            // Login or capability may have been revoked during client I/O.
+            let current = auth
+                .recheck_session(caller.session.ok_or_else(denied)?)
+                .await?;
+            if current.catalog_free != Some(principal) {
+                return Err(denied());
+            }
+            return auth
+                .catalog_free_handler()?
+                .execute_update(principal, &command.query, request_id.as_deref())
+                .await;
+        }
         if scoped {
             if crate::catalog::management::is_create_table(&command.query) {
                 return self

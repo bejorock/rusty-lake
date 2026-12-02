@@ -66,6 +66,17 @@ where
             };
             match result {
                 Ok(caller) => {
+                    // The SQL service separately gates these two multiplexed
+                    // RPCs: only StatementUpdate and CloseSession can act.
+                    if !matches!(
+                        request.uri().path(),
+                        "/arrow.flight.protocol.FlightService/DoPut"
+                            | "/arrow.flight.protocol.FlightService/DoAction"
+                    ) {
+                        if let Err(error) = caller.reject_catalog_free() {
+                            return Ok(error.into_http());
+                        }
+                    }
                     request.extensions_mut().insert(caller);
                 }
                 Err(error) => return Ok(error.into_http()),

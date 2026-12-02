@@ -22,8 +22,9 @@ use arrow_flight::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use controller::{
-    users::password_verifier, ExtensionCaller, FrontendAuth, FrontendConfig, FrontendServer,
-    FrontendTls, IdentityProvider, ScopedReadAccess, ScopedReadConfig, WAREHOUSE_HEADER,
+    users::password_verifier, CatalogFreeSql, ExtensionCaller, FrontendAuth, FrontendConfig,
+    FrontendServer, FrontendTls, IdentityProvider, ScopedReadAccess, ScopedReadConfig,
+    SESSION_HEADER, WAREHOUSE_HEADER,
 };
 use datafusion::{
     arrow::{
@@ -117,6 +118,7 @@ impl IdentityProvider for TestIdentity {
     async fn authenticate(&self, login: &str, token: &str) -> Result<Option<Uuid>> {
         match (login, token) {
             ("alias", "accepted") => Ok(Some(ALICE_ID)),
+            ("operator", "accepted") => Ok(Some(BOB_ID)),
             ("alias", "outage") => anyhow::bail!("private provider detail"),
             _ => Ok(None),
         }
@@ -198,6 +200,188 @@ async fn check_scoped_delegated_login() -> Result<()> {
     rejected(&mut client, &ticket, Code::PermissionDenied).await?;
     allowed.store(true, Ordering::SeqCst);
     expect_code(client.get_catalogs().await, Code::Unauthenticated)?;
+    services.shutdown().await;
+    Ok(())
+}
+
+struct TestCatalogFreeSql {
+    allowed: Arc<AtomicBool>,
+    updates: Arc<AtomicU8>,
+}
+
+#[tonic::async_trait]
+impl CatalogFreeSql for TestCatalogFreeSql {
+    async fn authorize(&self, principal: Uuid) -> Result<bool> {
+        Ok(principal == BOB_ID && self.allowed.load(Ordering::SeqCst))
+    }
+
+    async fn execute_update(
+        &self,
+        principal: Uuid,
+        sql: &str,
+        request_id: Option<&str>,
+    ) -> Result<i64, tonic::Status> {
+        assert_eq!(principal, BOB_ID);
+        if sql != "RESET FIXTURE" {
+            return Err(tonic::Status::invalid_argument("Unsupported test command"));
+        }
+        assert_eq!(request_id, Some("24bfe5ae-40b3-4a44-a3ff-987a42640be7"));
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn catalog_free_sql_shares_listener_without_warehouse_access() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_catalog_free_sql()).await?
+}
+
+async fn check_catalog_free_sql() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("a");
+    let (catalog, _) = seed(&path, "a", "only_a", 41, ALICE_ID).await?;
+    let execution = ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([
+        ("a", path),
+        ("unused", root.path().join("unused")),
+    ]));
+    let (mut services, port) = cluster(root.path(), execution.clone()).await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let allowed = Arc::new(AtomicBool::new(true));
+    let updates = Arc::new(AtomicU8::new(0));
+    let mut config = ScopedReadConfig::new_with_identity_provider(tls, TestIdentity)
+        .with_catalog_free_sql(TestCatalogFreeSql {
+            allowed: allowed.clone(),
+            updates: updates.clone(),
+        });
+    config.scheduler = format!("df://127.0.0.1:{port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let selected_principal = format!("account:{ALICE_ID}");
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        execution,
+        move |caller, requested| {
+            let binding = (caller.principal() == Some(selected_principal.as_str())
+                && requested == "a")
+                .then(|| (catalog.clone(), ALICE_ID));
+            async move { Ok(binding) }
+        },
+        |_, _| async { Ok(Some(ScopedReadAccess::new(ALICE_ID))) },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let mut flight = FlightServiceClient::new(endpoint.connect().await?);
+    for (login, password, warehouse, modes, code) in [
+        (
+            "operator",
+            "accepted",
+            Some("a"),
+            &[][..],
+            Code::PermissionDenied,
+        ),
+        ("operator", "accepted", None, &[][..], Code::InvalidArgument),
+        (
+            "operator",
+            "accepted",
+            Some("a"),
+            &["catalog-free"][..],
+            Code::InvalidArgument,
+        ),
+        (
+            "operator",
+            "accepted",
+            None,
+            &["catalog-free", "catalog-free"][..],
+            Code::InvalidArgument,
+        ),
+        (
+            "operator",
+            "accepted",
+            None,
+            &["unknown"][..],
+            Code::InvalidArgument,
+        ),
+        (
+            "operator",
+            "rejected",
+            None,
+            &["catalog-free"][..],
+            Code::Unauthenticated,
+        ),
+        (
+            "alias",
+            "accepted",
+            None,
+            &["catalog-free"][..],
+            Code::PermissionDenied,
+        ),
+    ] {
+        let mut request = tonic::Request::new(stream::empty::<HandshakeRequest>());
+        let basic = STANDARD.encode(format!("{login}:{password}"));
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Basic {basic}").parse()?);
+        if let Some(warehouse) = warehouse {
+            request
+                .metadata_mut()
+                .insert(WAREHOUSE_HEADER, warehouse.parse()?);
+        }
+        for mode in modes {
+            request.metadata_mut().append(SESSION_HEADER, mode.parse()?);
+        }
+        assert_eq!(flight.handshake(request).await.unwrap_err().code(), code);
+    }
+    let mut operator = Client::new(endpoint.connect().await?);
+    operator.set_header(SESSION_HEADER, "catalog-free");
+    operator.handshake("operator", "accepted").await?;
+    let mut warehouse = Client::new(endpoint.connect().await?);
+    warehouse.set_header(WAREHOUSE_HEADER, "a");
+    warehouse.handshake("alias", "accepted").await?;
+    let sql = "SELECT value FROM erica.public.orders";
+    let ticket = issue(&mut warehouse, sql).await?;
+    operator.set_header(WAREHOUSE_HEADER, "a"); // RPC headers do not change the session.
+    expect_code(
+        operator.execute(sql.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    expect_code(operator.get_catalogs().await, Code::PermissionDenied)?;
+    expect_code(
+        operator.prepare(sql.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    rejected(&mut operator, &ticket, Code::PermissionDenied).await?;
+    assert_eq!(values(&mut warehouse, &ticket).await?, [41]);
+    warehouse.set_header(SESSION_HEADER, "catalog-free");
+    assert!(warehouse
+        .execute_update("RESET FIXTURE".into(), None)
+        .await
+        .is_err());
+    assert_eq!(updates.load(Ordering::SeqCst), 0);
+    operator.set_header("erica-request-id", "24bfe5ae-40b3-4a44-a3ff-987a42640be7");
+    expect_code(
+        operator.execute_update(sql.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    assert_eq!(
+        operator
+            .execute_update("RESET FIXTURE".into(), None)
+            .await?,
+        1
+    );
+    allowed.store(false, Ordering::SeqCst);
+    expect_code(
+        operator.execute_update("RESET FIXTURE".into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    allowed.store(true, Ordering::SeqCst);
+    expect_code(
+        operator.execute_update("RESET FIXTURE".into(), None).await,
+        Code::Unauthenticated,
+    )?;
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    assert_eq!(values_for_sql(&mut warehouse, sql).await?, [41]);
     services.shutdown().await;
     Ok(())
 }

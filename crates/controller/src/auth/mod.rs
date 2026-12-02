@@ -49,9 +49,17 @@ pub(crate) struct Caller {
     pub(crate) principal: Option<Arc<str>>,
     pub(crate) session: Option<[u8; 32]>,
     pub(crate) warehouse: Option<WarehouseReader>,
+    pub(crate) catalog_free: Option<uuid::Uuid>,
 }
 
 impl Caller {
+    pub(crate) fn reject_catalog_free(&self) -> Result<(), Status> {
+        if self.catalog_free.is_some() {
+            return Err(crate::catalog_free::denied());
+        }
+        Ok(())
+    }
+
     pub(crate) fn of<T>(request: &Request<T>) -> Self {
         request
             .extensions()
@@ -65,14 +73,24 @@ impl Caller {
 struct Session {
     principal: Arc<str>,
     account: Option<AccountStamp>,
-    warehouse: Option<WarehouseBinding>,
+    scope: SessionScope,
     expires: Instant,
+}
+
+#[derive(Clone)]
+enum SessionScope {
+    Fixed,
+    Warehouse(WarehouseBinding),
+    CatalogFree(uuid::Uuid),
 }
 
 enum Users {
     File(HashMap<String, Arc<password::Verifier>>),
     Managed(Accounts, Option<Arc<dyn IdentityProvider>>),
-    ScopedIdentity(Arc<dyn IdentityProvider>),
+    ScopedIdentity {
+        provider: Arc<dyn IdentityProvider>,
+        catalog_free: Option<Arc<dyn crate::CatalogFreeSql>>,
+    },
 }
 
 pub(crate) struct Auth {
@@ -111,10 +129,18 @@ impl Auth {
 
     pub(crate) fn scoped_with_identity(
         limits: SessionLimits,
-        identity: Arc<dyn IdentityProvider>,
+        provider: Arc<dyn IdentityProvider>,
         warehouses: ScopedWarehouses,
+        catalog_free: Option<Arc<dyn crate::CatalogFreeSql>>,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::configured(Users::ScopedIdentity(identity), limits, Some(warehouses))
+        Self::configured(
+            Users::ScopedIdentity {
+                provider,
+                catalog_free,
+            },
+            limits,
+            Some(warehouses),
+        )
     }
 
     pub(crate) async fn managed(
@@ -194,23 +220,36 @@ impl Auth {
                 Status::resource_exhausted("Too many concurrent login attempts; retry later")
             })?;
         let (account, verifier) = match &self.users {
-            Users::ScopedIdentity(identity) => {
-                let id = verify_identity(identity.as_ref(), &username, password).await?;
+            Users::ScopedIdentity { provider, .. } => {
+                let id = verify_identity(provider.as_ref(), &username, password).await?;
                 drop(credentials);
                 let principal = identity_principal(id);
-                let warehouses = self.warehouses.as_ref().ok_or_else(provider_unavailable)?;
-                let warehouse = warehouses
-                    .select(metadata, principal.clone(), Some(id))
-                    .await?;
+                let scope = if crate::catalog_free::requested(metadata)? {
+                    if !crate::catalog_free::authorized(self.catalog_free_handler()?, id).await? {
+                        return Err(crate::catalog_free::denied());
+                    }
+                    SessionScope::CatalogFree(id)
+                } else {
+                    let warehouses = self.warehouses.as_ref().ok_or_else(provider_unavailable)?;
+                    SessionScope::Warehouse(
+                        warehouses
+                            .select(metadata, principal.clone(), Some(id))
+                            .await?,
+                    )
+                };
                 drop(permit);
-                return self.finish_login(principal, None, Some(warehouse)).await;
+                return self.finish_login(principal, None, scope).await;
             }
             Users::Managed(users, Some(identity)) => {
                 let id = verify_identity(identity.as_ref(), &username, password).await?;
                 drop(credentials);
                 let account = users.enabled_stamp(id).await?.ok_or_else(invalid)?;
                 return self
-                    .finish_login(identity_principal(account.id), Some(account), None)
+                    .finish_login(
+                        identity_principal(account.id),
+                        Some(account),
+                        SessionScope::Fixed,
+                    )
                     .await;
             }
             Users::File(users) => (None, users.get(&username).cloned()),
@@ -236,19 +275,24 @@ impl Auth {
         let principal =
             account.map_or_else(|| username.into(), |account| identity_principal(account.id));
         // Keep the login concurrency permit during optional catalog selection.
-        let warehouse = match &self.warehouses {
-            Some(warehouses) => Some(warehouses.select(metadata, principal.clone(), None).await?),
-            None => None,
+        let scope = match &self.warehouses {
+            Some(warehouses) => {
+                if crate::catalog_free::requested(metadata)? {
+                    return Err(crate::catalog_free::denied());
+                }
+                SessionScope::Warehouse(warehouses.select(metadata, principal.clone(), None).await?)
+            }
+            None => SessionScope::Fixed,
         };
         drop(permit);
-        self.finish_login(principal, account, warehouse).await
+        self.finish_login(principal, account, scope).await
     }
 
     async fn finish_login(
         &self,
         principal: Arc<str>,
         account: Option<AccountStamp>,
-        warehouse: Option<WarehouseBinding>,
+        scope: SessionScope,
     ) -> Result<MetadataValue<Ascii>, Status> {
         self.reclaim_revoked_at_capacity().await?;
         if !self.is_current(account).await? {
@@ -279,7 +323,7 @@ impl Auth {
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Session {
                 principal,
                 account,
-                warehouse,
+                scope,
                 expires: now + self.limits.ttl,
             }),
             std::collections::hash_map::Entry::Occupied(_) => {
@@ -317,7 +361,7 @@ impl Auth {
 
     async fn is_current(&self, account: Option<AccountStamp>) -> Result<bool, Status> {
         match (&self.users, account) {
-            (Users::File(_) | Users::ScopedIdentity(_), None) => Ok(true),
+            (Users::File(_) | Users::ScopedIdentity { .. }, None) => Ok(true),
             (Users::Managed(users, _), Some(account)) => users.is_current(account).await,
             _ => Ok(false),
         }
@@ -367,15 +411,25 @@ impl Auth {
             self.close(&id)?;
             return Err(expired());
         }
-        let warehouse = if let Some(warehouses) = &self.warehouses {
-            let binding = before.warehouse.as_ref().ok_or_else(expired)?;
-            let Some(reader) = warehouses.recheck(before.principal, binding).await? else {
-                self.close(&id)?;
-                return Err(Status::permission_denied("Warehouse access denied"));
-            };
-            Some(reader)
-        } else {
-            None
+        let (warehouse, catalog_free) = match &before.scope {
+            SessionScope::Fixed => (None, None),
+            SessionScope::Warehouse(binding) => {
+                let warehouses = self.warehouses.as_ref().ok_or_else(expired)?;
+                let Some(reader) = warehouses.recheck(before.principal, binding).await? else {
+                    self.close(&id)?;
+                    return Err(Status::permission_denied("Warehouse access denied"));
+                };
+                (Some(reader), None)
+            }
+            SessionScope::CatalogFree(principal) => {
+                if !crate::catalog_free::authorized(self.catalog_free_handler()?, *principal)
+                    .await?
+                {
+                    self.close(&id)?;
+                    return Err(crate::catalog_free::denied());
+                }
+                (None, Some(*principal))
+            }
         };
         // Logout, revocation, or expiration may have happened during an async check.
         let session = self.live_session(&id)?;
@@ -383,7 +437,18 @@ impl Auth {
             principal: Some(session.principal),
             session: Some(id),
             warehouse,
+            catalog_free,
         })
+    }
+
+    pub(crate) fn catalog_free_handler(&self) -> Result<&dyn crate::CatalogFreeSql, Status> {
+        match &self.users {
+            Users::ScopedIdentity {
+                catalog_free: Some(handler),
+                ..
+            } => Ok(handler.as_ref()),
+            _ => Err(crate::catalog_free::denied()),
+        }
     }
 
     fn live_session(&self, id: &[u8; 32]) -> Result<Session, Status> {

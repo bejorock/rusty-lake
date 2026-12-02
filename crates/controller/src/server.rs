@@ -110,6 +110,7 @@ pub struct ScopedReadConfig {
     insert_select: bool,
     create_table: bool,
     create_ingest_max_bytes: Option<u64>,
+    catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
@@ -141,6 +142,7 @@ impl ScopedReadConfig {
             insert_select: false,
             create_table: false,
             create_ingest_max_bytes: None,
+            catalog_free_sql: None,
             login,
             tls,
             scheduler: defaults.scheduler,
@@ -193,6 +195,13 @@ impl ScopedReadConfig {
     /// bound journal, namespace CREATE access, and a positive per-upload byte limit.
     pub fn with_create_ingest(mut self, max_upload_bytes: u64) -> Self {
         self.create_ingest_max_bytes = Some(max_upload_bytes);
+        self
+    }
+
+    /// Allow explicitly selected catalog-free SQL updates on the same listener.
+    /// Requires delegated identity; a password-file configuration fails startup.
+    pub fn with_catalog_free_sql(mut self, handler: impl crate::CatalogFreeSql) -> Self {
+        self.catalog_free_sql = Some(Arc::new(handler));
         self
     }
 }
@@ -273,6 +282,11 @@ impl FrontendServer {
         )?;
         let server = server_builder(Some(config.tls))?;
         ensure!(
+            config.catalog_free_sql.is_none()
+                || matches!(&config.login, ScopedLogin::IdentityProvider(_)),
+            "Catalog-free SQL requires a delegated identity provider"
+        );
+        ensure!(
             !(config.insert_values || config.insert_select) || !config.local_journals.is_empty(),
             "Scoped inserts require a local write journal"
         );
@@ -291,7 +305,7 @@ impl FrontendServer {
         let auth = Some(match config.login {
             ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,
             ScopedLogin::IdentityProvider(provider) => {
-                Auth::scoped_with_identity(limits, provider, warehouses)?
+                Auth::scoped_with_identity(limits, provider, warehouses, config.catalog_free_sql)?
             }
         });
         let app = App {
