@@ -59,7 +59,13 @@ impl SqlService {
         let plan = if scope.includes_table(&path) {
             management::plan_mutation(&ctx, statement).await?
         } else {
-            let table = self.app.catalog.table_at(&path).await.map_err(internal)?;
+            let table = self
+                .app
+                .fixed()?
+                .catalog
+                .table_at(&path)
+                .await
+                .map_err(internal)?;
             let provider = std::sync::Arc::new(lance::LanceProvider::table(table));
             management::plan_insert_with_hidden_target(&ctx, statement, name, provider).await?
         };

@@ -1,9 +1,12 @@
 #[allow(unused_imports)]
 use super::*;
+use crate::storage::ScanStorageHook;
+
 #[derive(Debug)]
 pub(crate) struct FtsExec {
     pub table: FtsTable,
     pub projection: Option<Vec<usize>>,
+    storage: Option<ScanStorageHook>,
     properties: Arc<PlanProperties>,
 }
 impl FtsExec {
@@ -22,8 +25,14 @@ impl FtsExec {
         Ok(Self {
             table,
             projection,
+            storage: None,
             properties,
         })
+    }
+
+    pub(crate) fn with_storage(mut self, storage: Option<ScanStorageHook>) -> Self {
+        self.storage = storage;
+        self
     }
 }
 impl DisplayAs for FtsExec {
@@ -76,10 +85,16 @@ impl FtsExec {
         let projection = self.projection.clone();
         let schema = self.schema();
         let task = context.task_id();
+        let storage = self.storage.clone();
         let stream = async_stream::try_stream! {
             let snapshot = &table.snapshot;
             let writing = table.is_write();
-            let mut builder = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version).with_storage_options(storage_options());
+            let builder = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version);
+            let mut builder = match (table.scan_scope.as_deref(), &storage) {
+                (Some(scope), Some(storage)) if table.is_search() => storage.configure(builder, scope, &snapshot.uri).await?,
+                (None, None) => builder.with_storage_options(storage_options()),
+                _ => Err(invalid("Lance scan storage denied"))?,
+            };
             if writing {
                 use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler, RenameCommitHandler};
                 let inner: Arc<dyn CommitHandler> = handler.unwrap_or_else(|| if snapshot.uri.starts_with("s3://") { Arc::new(ConditionalPutCommitHandler) } else { Arc::new(RenameCommitHandler) });
@@ -106,6 +121,9 @@ impl FtsExec {
                 }
             }
             let mut ds = builder.load().await.map_err(external)?;
+            if table.scan_scope.is_some() && !ds.manifest().base_paths.is_empty() {
+                Err(invalid("Lance scan storage denied: external base paths are unsupported"))?;
+            }
             if Schema::from(ds.schema()) != snapshot.schema { Err(invalid("FTS snapshot schema mismatch"))?; }
             let mut rows = 0usize;
             match &table.operation {

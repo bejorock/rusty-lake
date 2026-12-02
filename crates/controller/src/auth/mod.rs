@@ -28,6 +28,8 @@ use tonic::{
 };
 use zeroize::Zeroizing;
 
+use crate::warehouse::{ScopedWarehouses, WarehouseBinding, WarehouseReader};
+
 pub(crate) use accounts::AccountStamp;
 use accounts::Accounts;
 pub(crate) use administration::UserChange;
@@ -46,6 +48,7 @@ pub(crate) struct SessionLimits {
 pub(crate) struct Caller {
     pub(crate) principal: Option<Arc<str>>,
     pub(crate) session: Option<[u8; 32]>,
+    pub(crate) warehouse: Option<WarehouseReader>,
 }
 
 impl Caller {
@@ -62,18 +65,20 @@ impl Caller {
 struct Session {
     principal: Arc<str>,
     account: Option<AccountStamp>,
+    warehouse: Option<WarehouseBinding>,
     expires: Instant,
 }
 
 enum Users {
     File(HashMap<String, Arc<password::Verifier>>),
-    Managed(Accounts),
+    Managed(Accounts, Option<Arc<dyn IdentityProvider>>),
+    ScopedIdentity(Arc<dyn IdentityProvider>),
 }
 
 pub(crate) struct Auth {
     users: Users,
     dummy: password::Verifier,
-    identity: Option<Arc<dyn IdentityProvider>>,
+    warehouses: Option<ScopedWarehouses>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     password_checks: Arc<tokio::sync::Semaphore>,
     limits: SessionLimits,
@@ -81,18 +86,45 @@ pub(crate) struct Auth {
 
 impl Auth {
     pub(crate) fn load(path: &Path, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
+        Self::load_file(path, limits, None)
+    }
+
+    pub(crate) fn load_scoped(
+        path: &Path,
+        limits: SessionLimits,
+        warehouses: ScopedWarehouses,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::load_file(path, limits, Some(warehouses))
+    }
+
+    fn load_file(
+        path: &Path,
+        limits: SessionLimits,
+        warehouses: Option<ScopedWarehouses>,
+    ) -> anyhow::Result<Arc<Self>> {
         let users = password::load(path)?
             .into_iter()
             .map(|(name, secret)| (name, Arc::new(secret)))
             .collect();
-        Self::new(Users::File(users), limits)
+        Self::configured(Users::File(users), limits, warehouses)
+    }
+
+    pub(crate) fn scoped_with_identity(
+        limits: SessionLimits,
+        identity: Arc<dyn IdentityProvider>,
+        warehouses: ScopedWarehouses,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::configured(Users::ScopedIdentity(identity), limits, Some(warehouses))
     }
 
     pub(crate) async fn managed(
         database: &str,
         limits: SessionLimits,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::new(Users::Managed(Accounts::open(database).await?), limits)
+        Self::new(
+            Users::Managed(Accounts::open(database).await?, None),
+            limits,
+        )
     }
 
     pub(crate) async fn managed_with_identity(
@@ -100,10 +132,9 @@ impl Auth {
         limits: SessionLimits,
         identity: Arc<dyn IdentityProvider>,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::configured(
-            Users::Managed(Accounts::open(database).await?),
+        Self::new(
+            Users::Managed(Accounts::open(database).await?, Some(identity)),
             limits,
-            Some(identity),
         )
     }
 
@@ -114,12 +145,12 @@ impl Auth {
     fn configured(
         users: Users,
         limits: SessionLimits,
-        identity: Option<Arc<dyn IdentityProvider>>,
+        warehouses: Option<ScopedWarehouses>,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             users,
             dummy: password::Verifier::derive(b"not a user credential")?,
-            identity,
+            warehouses,
             sessions: Default::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(limits.max_password_checks)),
             limits,
@@ -162,55 +193,62 @@ impl Auth {
             .map_err(|_| {
                 Status::resource_exhausted("Too many concurrent login attempts; retry later")
             })?;
-        if let Some(identity) = &self.identity {
-            let credential = std::str::from_utf8(password).map_err(|_| invalid())?;
-            let id = tokio::time::timeout(
-                Duration::from_secs(5),
-                identity.authenticate(&username, credential),
-            )
-            .await
-            .map_err(|_| provider_unavailable())?
-            .map_err(|_| provider_unavailable())?
-            .ok_or_else(invalid)?;
-            let Users::Managed(users) = &self.users else {
-                return Err(Status::internal(
-                    "Identity provider requires managed accounts",
-                ));
-            };
-            let account = users.enabled_stamp(id).await?.ok_or_else(invalid)?;
-            return self
-                .finish_login(account_principal(account), Some(account))
-                .await;
-        }
         let (account, verifier) = match &self.users {
+            Users::ScopedIdentity(identity) => {
+                let id = verify_identity(identity.as_ref(), &username, password).await?;
+                drop(credentials);
+                let principal = identity_principal(id);
+                let warehouses = self.warehouses.as_ref().ok_or_else(provider_unavailable)?;
+                let warehouse = warehouses
+                    .select(metadata, principal.clone(), Some(id))
+                    .await?;
+                drop(permit);
+                return self.finish_login(principal, None, Some(warehouse)).await;
+            }
+            Users::Managed(users, Some(identity)) => {
+                let id = verify_identity(identity.as_ref(), &username, password).await?;
+                drop(credentials);
+                let account = users.enabled_stamp(id).await?.ok_or_else(invalid)?;
+                return self
+                    .finish_login(identity_principal(account.id), Some(account), None)
+                    .await;
+            }
             Users::File(users) => (None, users.get(&username).cloned()),
-            Users::Managed(users) => match users.credentials(&username).await? {
+            Users::Managed(users, None) => match users.credentials(&username).await? {
                 Some((account, verifier)) => (Some(account), Some(Arc::new(verifier))),
                 None => (None, None),
             },
         };
         let auth = self.clone();
-        let valid = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            verifier
+        let (valid, permit) = tokio::task::spawn_blocking(move || {
+            let valid = verifier
                 .as_deref()
                 .unwrap_or(&auth.dummy)
                 .verify(&credentials[name_end + 1..])
-                && verifier.is_some()
+                && verifier.is_some();
+            (valid, permit)
         })
         .await
         .map_err(|_| Status::internal("Login verification failed"))?;
         if !valid {
             return Err(invalid());
         }
-        let principal = account.map_or_else(|| username.into(), account_principal);
-        self.finish_login(principal, account).await
+        let principal =
+            account.map_or_else(|| username.into(), |account| identity_principal(account.id));
+        // Keep the login concurrency permit during optional catalog selection.
+        let warehouse = match &self.warehouses {
+            Some(warehouses) => Some(warehouses.select(metadata, principal.clone(), None).await?),
+            None => None,
+        };
+        drop(permit);
+        self.finish_login(principal, account, warehouse).await
     }
 
     async fn finish_login(
         &self,
         principal: Arc<str>,
         account: Option<AccountStamp>,
+        warehouse: Option<WarehouseBinding>,
     ) -> Result<MetadataValue<Ascii>, Status> {
         self.reclaim_revoked_at_capacity().await?;
         if !self.is_current(account).await? {
@@ -241,6 +279,7 @@ impl Auth {
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Session {
                 principal,
                 account,
+                warehouse,
                 expires: now + self.limits.ttl,
             }),
             std::collections::hash_map::Entry::Occupied(_) => {
@@ -278,14 +317,14 @@ impl Auth {
 
     async fn is_current(&self, account: Option<AccountStamp>) -> Result<bool, Status> {
         match (&self.users, account) {
-            (Users::File(_), None) => Ok(true),
-            (Users::Managed(users), Some(account)) => users.is_current(account).await,
+            (Users::File(_) | Users::ScopedIdentity(_), None) => Ok(true),
+            (Users::Managed(users, _), Some(account)) => users.is_current(account).await,
             _ => Ok(false),
         }
     }
 
     async fn reclaim_revoked_at_capacity(&self) -> Result<(), Status> {
-        let Users::Managed(users) = &self.users else {
+        let Users::Managed(users, _) = &self.users else {
             return Ok(());
         };
         let candidates = {
@@ -319,16 +358,31 @@ impl Auth {
             return Err(invalid());
         }
         let id: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.recheck_session(id).await
+    }
+
+    pub(crate) async fn recheck_session(&self, id: [u8; 32]) -> Result<Caller, Status> {
         let before = self.live_session(&id)?;
         if !self.is_current(before.account).await? {
             self.close(&id)?;
             return Err(expired());
         }
-        // Explicit logout or expiration may have happened during the database check.
+        let warehouse = if let Some(warehouses) = &self.warehouses {
+            let binding = before.warehouse.as_ref().ok_or_else(expired)?;
+            let Some(reader) = warehouses.recheck(before.principal, binding).await? else {
+                self.close(&id)?;
+                return Err(Status::permission_denied("Warehouse access denied"));
+            };
+            Some(reader)
+        } else {
+            None
+        };
+        // Logout, revocation, or expiration may have happened during an async check.
         let session = self.live_session(&id)?;
         Ok(Caller {
             principal: Some(session.principal),
             session: Some(id),
+            warehouse,
         })
     }
 
@@ -343,9 +397,25 @@ impl Auth {
     }
 }
 
-fn account_principal(account: AccountStamp) -> Arc<str> {
+async fn verify_identity(
+    identity: &dyn IdentityProvider,
+    username: &str,
+    password: &[u8],
+) -> Result<uuid::Uuid, Status> {
+    let credential = std::str::from_utf8(password).map_err(|_| invalid())?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        identity.authenticate(username, credential),
+    )
+    .await
+    .map_err(|_| provider_unavailable())?
+    .map_err(|_| provider_unavailable())?
+    .ok_or_else(invalid)
+}
+
+fn identity_principal(id: uuid::Uuid) -> Arc<str> {
     // A colon is not legal in a legacy file username.
-    format!("account:{}", account.id).into()
+    format!("account:{id}").into()
 }
 
 fn provider_unavailable() -> Status {

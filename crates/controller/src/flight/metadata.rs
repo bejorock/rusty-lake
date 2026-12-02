@@ -9,7 +9,7 @@ use crate::auth::Caller;
 
 impl SqlService {
     async fn metadata_scope(&self, caller: &Caller) -> Result<Option<ReadScope>, Status> {
-        if self.namespace_preview {
+        if self.namespace_preview || self.app.is_scoped() {
             Ok(Some(self.read_scope(caller).await?))
         } else {
             Ok(None)
@@ -19,11 +19,15 @@ impl SqlService {
     async fn metadata_paths(
         &self,
         scope: Option<&ReadScope>,
+        caller: &Caller,
     ) -> Result<Vec<lance::ObjectPath>, Status> {
         if let Some(scope) = scope {
             Ok(scope.namespaces.iter().cloned().collect())
         } else {
-            self.app.catalog.namespace_paths().await.map_err(internal)
+            self.catalog(caller)?
+                .namespace_paths()
+                .await
+                .map_err(internal)
         }
     }
 
@@ -35,7 +39,7 @@ impl SqlService {
         let _catalog = self.namespace_gate.read().await;
         let scope = self.metadata_scope(caller).await?;
         let mut builder = query.into_builder();
-        let paths = self.metadata_paths(scope.as_ref()).await?;
+        let paths = self.metadata_paths(scope.as_ref(), caller).await?;
         for catalog in paths
             .iter()
             .map(|path| lance::sql_namespace(path).0)
@@ -64,7 +68,7 @@ impl SqlService {
         let _catalog = self.namespace_gate.read().await;
         let scope = self.metadata_scope(caller).await?;
         let mut builder = query.into_builder();
-        for path in self.metadata_paths(scope.as_ref()).await? {
+        for path in self.metadata_paths(scope.as_ref(), caller).await? {
             let (catalog, schema) = lance::sql_namespace(&path);
             builder.append(catalog, schema);
         }
@@ -90,13 +94,21 @@ impl SqlService {
     ) -> Result<ResultPlan, Status> {
         use datafusion::logical_expr::TableType;
         let _catalog = self.namespace_gate.read().await;
-        let scope = self.metadata_scope(caller).await?;
-        let ctx = if let Some(scope) = &scope {
-            self.scoped_session(scope, false, true).await?
+        let (ctx, scope) = if self.app.is_scoped() {
+            let (ctx, snapshot, scope) = self.warehouse_session(caller, false).await?;
+            self.register_warehouse_views(&ctx, &snapshot, &scope, None)
+                .await?;
+            (ctx, Some(scope))
         } else {
-            crate::catalog::views::metadata_context(&self.app.catalog)
-                .await
-                .map_err(internal)?
+            let scope = self.metadata_scope(caller).await?;
+            let ctx = if let Some(scope) = &scope {
+                self.scoped_session(scope, false, true).await?
+            } else {
+                crate::catalog::views::metadata_context(self.catalog(caller)?)
+                    .await
+                    .map_err(internal)?
+            };
+            (ctx, scope)
         };
         let revisions = self
             .extension_sources(caller, false)
@@ -151,17 +163,32 @@ impl SqlService {
         Ok(ResultPlan::Metadata(builder.build().map_err(internal)?))
     }
 
-    pub(super) async fn sql_info(&self, query: CommandGetSqlInfo) -> Result<ResultPlan, Status> {
+    pub(super) async fn sql_info(
+        &self,
+        query: CommandGetSqlInfo,
+        caller: &crate::auth::Caller,
+    ) -> Result<ResultPlan, Status> {
         let mut builder = SqlInfoDataBuilder::new();
         builder.append(SqlInfo::FlightSqlServerName, "rusty-lake");
         builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
         builder.append(SqlInfo::FlightSqlServerArrowVersion, "1.3");
-        builder.append(SqlInfo::FlightSqlServerReadOnly, false);
-        builder.append(SqlInfo::FlightSqlServerBulkIngestion, true);
+        let scoped = self.app.is_scoped();
+        let has_journal = caller
+            .warehouse
+            .as_ref()
+            .is_some_and(|reader| reader.write_state.is_some());
+        let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
+        let can_create = has_journal && self.scoped_create_table;
+        let can_ingest = has_journal && self.app.max_upload_bytes > 0;
+        builder.append(
+            SqlInfo::FlightSqlServerReadOnly,
+            scoped && !(can_insert || can_create || can_ingest),
+        );
+        builder.append(SqlInfo::FlightSqlServerBulkIngestion, !scoped || can_ingest);
         builder.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, false);
-        builder.append(SqlInfo::SqlDdlTable, true);
-        builder.append(SqlInfo::SqlDdlSchema, !self.namespace_preview);
-        builder.append(SqlInfo::SqlDdlCatalog, !self.namespace_preview);
+        builder.append(SqlInfo::SqlDdlTable, !scoped || can_create);
+        builder.append(SqlInfo::SqlDdlSchema, !scoped && !self.namespace_preview);
+        builder.append(SqlInfo::SqlDdlCatalog, !scoped && !self.namespace_preview);
         builder.append(SqlInfo::FlightSqlServerSql, true);
         builder.append(SqlInfo::FlightSqlServerSubstrait, false);
         builder.append(SqlInfo::FlightSqlServerTransaction, 0i32);

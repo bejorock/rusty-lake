@@ -1,5 +1,7 @@
 #[allow(unused_imports)]
 use super::*;
+use crate::storage::ScanStorageHook;
+
 #[async_trait]
 impl TableProvider for VectorTable {
     fn schema(&self) -> SchemaRef {
@@ -36,6 +38,7 @@ pub(crate) struct VectorExec {
     pub projection: Option<Vec<usize>>,
     properties: Arc<PlanProperties>,
     embedding: Option<rusty_lake_embedding::EmbeddingRuntime>,
+    storage: Option<ScanStorageHook>,
 }
 impl VectorExec {
     pub(crate) fn new(table: VectorTable, projection: Option<Vec<usize>>) -> Result<Self> {
@@ -48,6 +51,7 @@ impl VectorExec {
             table,
             projection,
             embedding: None,
+            storage: None,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(1),
@@ -62,6 +66,11 @@ impl VectorExec {
         runtime: Option<rusty_lake_embedding::EmbeddingRuntime>,
     ) -> Self {
         self.embedding = runtime;
+        self
+    }
+
+    pub(crate) fn with_storage(mut self, storage: Option<ScanStorageHook>) -> Self {
+        self.storage = storage;
         self
     }
 }
@@ -147,9 +156,20 @@ impl VectorExec {
         let projection = self.projection.clone();
         let schema = self.schema();
         let task = context.task_id();
+        let storage = self.storage.clone();
         let stream = async_stream::try_stream! {
             let snapshot = &table.snapshot;
-            let ds = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version).with_storage_options(storage_options()).load().await.map_err(external)?;
+            // Authorize before opening data or invoking the query embedding provider.
+            let builder = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version);
+            let builder = match (table.scan_scope.as_deref(), &storage) {
+                (Some(scope), Some(storage)) => storage.configure(builder, scope, &snapshot.uri).await?,
+                (None, None) => builder.with_storage_options(storage_options()),
+                _ => Err(invalid("Lance scan storage denied"))?,
+            };
+            let ds = builder.load().await.map_err(external)?;
+            if table.scan_scope.is_some() && !ds.manifest().base_paths.is_empty() {
+                Err(invalid("Lance scan storage denied: external base paths are unsupported"))?;
+            }
             if Schema::from(ds.schema()) != snapshot.schema { Err(invalid("Vector snapshot schema mismatch"))?; }
             let mut scanner = ds.scan();
             if let Some(filter) = table.filter_expr()? {

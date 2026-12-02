@@ -1,4 +1,96 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt, sync::Arc};
+
+use datafusion::common::Result;
+use lance_sdk::dataset::builder::DatasetBuilder;
+use object_store::aws::AwsCredentialProvider;
+
+/// Worker-local configuration for an authorized dataset scan or append. This
+/// value is never serialized or formatted as part of a query plan.
+pub enum ScanStorage {
+    Local,
+    S3 {
+        /// Object-store options such as endpoint and region. Use a credential
+        /// provider, not storage options, for access keys and tokens.
+        options: HashMap<String, String>,
+        credentials: AwsCredentialProvider,
+    },
+}
+
+/// Authorize a dataset URI for a storage scope and resolve its configuration.
+/// Return `None` when the scope or URI is unauthorized or cannot be resolved.
+/// There is no environment fallback on denial.
+///
+/// The scope is a non-secret lookup key, not proof of identity. A trusted host
+/// must assign it before submitting work and keep Ballista RPC private.
+#[async_trait::async_trait]
+pub trait ScanStorageResolver: Send + Sync + 'static {
+    async fn resolve(&self, scope: &str, dataset_uri: &str) -> Option<ScanStorage>;
+
+    /// Authorize an append independently of reads. Resolvers that only grant
+    /// scans deny all appends by default.
+    async fn resolve_append(&self, _scope: &str, _dataset_uri: &str) -> Option<ScanStorage> {
+        None
+    }
+}
+
+pub(crate) fn validate_scan_scope(scope: &str) -> Result<()> {
+    if !scope.is_empty()
+        && scope.len() <= 128
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(crate::invalid("Invalid Lance scan storage scope"))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ScanStorageHook(pub Arc<dyn ScanStorageResolver>);
+
+impl fmt::Debug for ScanStorageHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScanStorageHook(..)")
+    }
+}
+
+impl ScanStorageHook {
+    pub async fn configure(
+        &self,
+        builder: DatasetBuilder,
+        scope: &str,
+        uri: &str,
+    ) -> Result<DatasetBuilder> {
+        self.0
+            .resolve(scope, uri)
+            .await
+            .and_then(|storage| storage.configure(builder, uri))
+            .ok_or_else(|| crate::invalid("Lance scan storage denied"))
+    }
+
+    pub(crate) async fn resolve_append(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        self.0.resolve_append(scope, uri).await
+    }
+}
+
+impl ScanStorage {
+    pub(crate) fn configure(&self, builder: DatasetBuilder, uri: &str) -> Option<DatasetBuilder> {
+        let is_s3 = uri.starts_with("s3://");
+        match self {
+            Self::Local if !is_s3 => Some(builder),
+            Self::S3 {
+                options,
+                credentials,
+            } if is_s3 => Some(
+                builder
+                    .with_storage_options(options.clone())
+                    .with_aws_credentials_provider(credentials.clone()),
+            ),
+            _ => None,
+        }
+    }
+}
 
 /// Process-local storage settings. Credentials never enter serialized query plans.
 /// Set these variables independently on frontend, scheduler and every executor.

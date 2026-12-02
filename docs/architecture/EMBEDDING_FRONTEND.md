@@ -41,4 +41,47 @@ Start a matching scheduler and executor as usual. The default listener is loopba
 
 For downstream SQL functions, catalogs, and read-only connectors, see [the query extension contract](QUERY_EXTENSIONS.md) and its standalone Cargo demo.
 
-This API serves **one configured warehouse** and retains the server's authentication and write-control checks. For custom worker and scheduler startup, use [`query-runtime`](QUERY_EXTENSIONS.md) from the same revision.
+The standard startup APIs serve **one configured warehouse** and retain the server's authentication and write-control checks. For custom worker and scheduler startup, use [`query-runtime`](QUERY_EXTENSIONS.md) from the same revision.
+
+## Bind a session to a warehouse
+
+`FrontendServer::start_scoped_reads(config, execution, select, recheck)` is an experimental alternative using `ScopedReadConfig` with TLS. There is no default warehouse, and writes are disabled unless explicitly enabled below. After credential verification, the server passes the verified caller and requested warehouse ID to the host's async `select` callback. It must authorize that pair and return `Ok(Some((catalog, principal_id)))`, where `catalog` is an `Arc<LanceCatalog>` opened with `LanceCatalog::open_scoped` and `principal_id` is a stable account UUID. Return `Ok(None)` to deny login.
+
+Use `ScopedReadConfig::new(passwords, tls)` for a password-verifier file, or `ScopedReadConfig::new_with_identity_provider(tls, provider)` to delegate Basic credential verification to the host without a password file or managed-account database. The provider returns a verified UUID, not a warehouse grant. Both callbacks receive `account:<uuid>` as the principal, and `select` must return the same UUID. There is no fallback if verification fails or the provider is unavailable. The provider runs at login only; use `recheck` to deny subsequent requests if either the account or its warehouse access has been revoked.
+
+Clients send one `x-rusty-lake-warehouse` header (`controller::WAREHOUSE_HEADER`) on the Basic handshake. IDs are 1–128 ASCII letters, digits, hyphens, or underscores. Use a stable ID for each warehouse. Later headers cannot change the catalog: start a new authenticated session to select another.
+
+Before each authenticated RPC, the server calls `recheck` with the verified caller and warehouse ID saved at login. Return `Ok(Some(ScopedReadAccess))` with the same account UUID and current effective grants and roles for that warehouse. `Ok(None)` or a changed UUID invalidates the session; renewed access requires a new login. An error or five-second timeout returns `UNAVAILABLE` without invalidating the session. This check does not cancel already admitted requests or streams.
+
+SQL and metadata use the same native ownership rules: each ancestor namespace requires ownership or `USAGE`, and the table requires ownership or `SELECT`. The host supplies role membership and effective grants keyed by native resource UUIDs. Unowned legacy resources are not exposed. Prepared reads and issued tickets are checked again; a catalog change or loss of previously visible access requires resubmitting the query.
+
+`fts_search`, exact `vector_search`, and indexed `vector_search_ann` use the same table permissions and bound catalog as `SELECT`. Prepared searches and result tickets are rechecked like other reads. Fuzzy full-text search needs a prebuilt inverted index covering the queried snapshot; approximate vector search needs a prebuilt vector index matching the column and metric. Use literal query vectors: this mode does not configure `embed(...)`.
+
+Existing saved views can be queried and discovered only when the caller can read both the view and every base table it references. Definitions and ownership come from the same warehouse catalog snapshot. The server checks the view's actual dependencies against the saved list, hides its SQL text from metadata, and rechecks permissions on prepared reads and result tickets.
+
+Creating or dropping views, index discovery and administration, and managed accounts are not available in this mode. Configure [worker storage scoping](QUERY_EXTENSIONS.md#scope-lance-storage-on-workers) for each returned catalog and keep the scheduler and workers private. The stock startup APIs and clients do not need this header.
+
+Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepares a local journal at startup. Give each warehouse a separate private directory and have `select` return a clone of the same `Arc<LanceCatalog>` for that ID. The journal records the warehouse ID, catalog root, and manifest generation; a different identity cannot reopen it, and stock startup cannot use it. The directory lock protects against another process opening the same directory, not against owners on separate hosts. At startup the journal can confirm a pending append or table creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching table and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials. Journal inspection and manual recovery are not exposed in this mode.
+
+### Opt in to inserts
+
+After registering a journal, enable either or both Flight SQL statement update forms:
+
+- `config.with_insert_values()` allows literal inserts such as `INSERT INTO erica.public.orders (value) VALUES (42)`.
+- `config.with_insert_select()` allows `INSERT INTO erica.public.orders SELECT value FROM erica.public.staging_orders`. Sources must be ordinary Lance tables in the same warehouse; views, search functions, and system tables are not supported.
+
+A session without a matching journal stays read-only. Each ancestor requires ownership or `USAGE`. The destination requires ownership or `INSERT` (`ScopedReadAccess::with_insert`); each source requires ownership or `SELECT`, including tables referenced in CTEs and subqueries. `INSERT` alone does not let the caller read the destination. Workers must authorize each scan with the scoped resolver and the destination separately with `resolve_append`. Use the same Rusty Lake revision on the frontend, scheduler, and workers.
+
+Matching `erica-request-id` retries by the same authorized principal return the recorded row count without appending again. `INSERT … SELECT` retries check current source access without running the query again. Request IDs are independent across warehouse journals. Use only one active writer frontend per warehouse and do not mutate its catalog or data out of band while serving writes. Nonliteral `VALUES` and prepared updates remain disabled. These insert options do not enable bulk ingestion.
+
+### Opt in to table creation
+
+`config.with_create_table()` enables schema-only `CREATE TABLE erica.public.orders (value INTEGER)` through Flight SQL statement updates. The schema must already exist. The caller needs ownership or `USAGE` on each ancestor and ownership or `CREATE` (`ScopedReadAccess::with_create`) on the containing schema. New tables are owned by the caller. A bound journal is required; a matching request ID replays only after checking current creation permissions.
+
+The frontend stages the empty Lance table and publishes it to the bound catalog using that catalog’s explicit storage credentials. Publication is serialized with inserts within the warehouse. Unconfirmed publication retains its journal barrier. `CREATE TABLE AS SELECT`, drop/alter operations, schema creation, and bulk ingestion are not enabled by this option.
+
+### Opt in to Arrow bulk ingestion
+
+`config.with_create_ingest(max_upload_bytes)` enables the standard Flight SQL Arrow upload command with a positive per-upload byte limit. It requires a bound journal and the same namespace permissions as `CREATE TABLE`, but does not require `with_create_table()`. Use `if_exists=FAIL` and `if_not_exist=CREATE`; uploading into an existing table, temporary tables, and transaction IDs are unsupported.
+
+The server spools the upload before taking the warehouse write lock. Failed decoding or a canceled RPC before upload completion publishes nothing. After receiving the complete upload, the server checks current permissions and journals the operation before staging and publishing the table. A matching `erica-request-id` retry with the same target, options, and Arrow payload returns the recorded row count. Reusing the ID with different data is rejected.

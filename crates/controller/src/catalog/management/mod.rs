@@ -10,14 +10,15 @@ mod namespace;
 #[cfg(test)]
 pub(crate) use ddl::update;
 pub(crate) use ddl::{
-    catalog_change, catalog_change_in, ddl_plan, is_catalog_ddl, target, write_options,
+    catalog_change, catalog_change_in, ddl_plan, is_catalog_ddl, is_create_table,
+    scoped_create_table, target, write_options,
 };
 pub(crate) use ingest::decode_ingest;
 #[cfg(test)]
 pub(crate) use ingest::ingest;
 pub(crate) use mutation::{
     has_insert_query_source, insert_target, mutation_plan, mutation_statement,
-    plan_insert_with_hidden_target, plan_mutation,
+    plan_insert_with_hidden_target, plan_mutation, scoped_insert_statement, ScopedInsertSource,
 };
 pub(crate) use namespace::{is_namespace_ddl, parse as namespace_change};
 

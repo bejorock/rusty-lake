@@ -7,7 +7,7 @@ use datafusion::{
     datasource::{provider_as_source, source_as_provider},
     logical_expr::LogicalPlan,
 };
-use lance_sdk::dataset::builder::DatasetBuilder;
+use lance_sdk::dataset::{builder::DatasetBuilder, Dataset};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -88,19 +88,12 @@ pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option
         .load()
         .await
         .map_err(external)?;
-    let creation = ds
-        .read_transaction_by_version(1)
-        .await
-        .map_err(external)?
-        .ok_or_else(|| {
-            invalid("Missing creation transaction: cannot safely journal this dataset")
-        })?;
     let intent = WriteIntent {
         kind: WriteKind::Dml,
         uri: table.snapshot.uri.clone(),
         read_version: table.snapshot.version,
         mutation_id: table.snapshot.mutation_id.clone(),
-        creation_transaction: creation.uuid,
+        creation_transaction: creation_transaction(&ds).await?,
     };
     dml.target = if unified.is_some() {
         provider_as_source(Arc::new(crate::LanceProvider::table(table)))
@@ -108,6 +101,14 @@ pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option
         provider_as_source(Arc::new(table))
     };
     Ok((plan, Some(intent)))
+}
+
+pub(crate) async fn creation_transaction(ds: &Dataset) -> Result<String> {
+    ds.read_transaction_by_version(1)
+        .await
+        .map_err(external)?
+        .map(|tx| tx.uuid)
+        .ok_or_else(|| invalid("Missing creation transaction: cannot safely journal this dataset"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,15 +126,67 @@ pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
     if intent.mutation_id.is_empty() {
         return Ok(WriteResolution::Unresolved);
     }
-    let candidate = intent
-        .read_version
-        .checked_add(1)
-        .ok_or_else(|| invalid("Version overflow"))?;
+    let candidate = candidate_version(intent)?;
     let ds = DatasetBuilder::from_uri(&intent.uri)
         .with_storage_options(storage_options())
         .load()
         .await
         .map_err(external)?;
+    resolve_loaded_write(&ds, intent, candidate, Evidence::Stock).await
+}
+
+pub(crate) async fn resolve_scoped_append(
+    ds: &Dataset,
+    intent: &WriteIntent,
+) -> Result<Option<u64>> {
+    scoped_commit(ds, intent, Evidence::Append).await
+}
+
+pub(crate) async fn resolve_scoped_creation(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    table: &[String],
+) -> Result<Option<u64>> {
+    let path = serde_json::to_string(table).map_err(external)?;
+    scoped_commit(ds, intent, Evidence::CatalogCreation(&path)).await
+}
+
+async fn scoped_commit(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    evidence: Evidence<'_>,
+) -> Result<Option<u64>> {
+    if intent.mutation_id.is_empty() {
+        return Ok(None);
+    }
+    Ok(
+        match resolve_loaded_write(ds, intent, candidate_version(intent)?, evidence).await? {
+            WriteResolution::Committed(rows) => Some(rows),
+            _ => None,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Evidence<'a> {
+    Stock,
+    Append,
+    CatalogCreation(&'a str),
+}
+
+fn candidate_version(intent: &WriteIntent) -> Result<u64> {
+    intent
+        .read_version
+        .checked_add(1)
+        .ok_or_else(|| invalid("Version overflow"))
+}
+
+async fn resolve_loaded_write(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    candidate: u64,
+    evidence: Evidence<'_>,
+) -> Result<WriteResolution> {
     let Some(creation) = ds.read_transaction_by_version(1).await.map_err(external)? else {
         return Ok(WriteResolution::Unresolved);
     };
@@ -150,7 +203,13 @@ pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
     let Some(properties) = tx.transaction_properties else {
         return Ok(WriteResolution::Unresolved);
     };
-    if tx.read_version != intent.read_version {
+    if tx.read_version != intent.read_version
+        || (matches!(evidence, Evidence::Append)
+            && !matches!(
+                &tx.operation,
+                lance_table::transaction::Operation::Append { .. }
+            ))
+    {
         return Ok(WriteResolution::Unresolved);
     }
     if properties.get("erica.fenced_mutation_id") == Some(&intent.mutation_id)
@@ -160,12 +219,20 @@ pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
     }
     if intent.kind == WriteKind::Catalog {
         use lance_table::transaction::Operation;
-        let catalog_operation = matches!(&tx.operation, Operation::Overwrite { .. })
-            || matches!(&tx.operation, Operation::UpdateConfig {
+        let catalog_operation = (matches!(&tx.operation, Operation::Overwrite { .. })
+            && match evidence {
+                Evidence::Stock => true,
+                Evidence::Append => false,
+                Evidence::CatalogCreation(path) => {
+                    properties.get("erica.scoped_creation").map(String::as_str) == Some(path)
+                }
+            })
+            || (matches!(evidence, Evidence::Stock)
+                && matches!(&tx.operation, Operation::UpdateConfig {
                 config_updates: None, table_metadata_updates: Some(update),
                 schema_metadata_updates: None, field_metadata_updates,
             } if !update.replace && field_metadata_updates.is_empty()
-                && matches!(update.update_entries.as_slice(), [entry] if entry.key == "erica.sql_views.v1"));
+                && matches!(update.update_entries.as_slice(), [entry] if entry.key == "erica.sql_views.v1")));
         return Ok(
             if catalog_operation
                 && properties.get("erica.catalog_operation_id") == Some(&intent.mutation_id)

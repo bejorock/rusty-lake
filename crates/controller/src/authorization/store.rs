@@ -15,7 +15,7 @@ pub(crate) struct Principal {
     pub id: Uuid,
     pub admin: bool,
     pub roles: HashSet<Uuid>,
-    grants: HashSet<(Uuid, Privilege)>,
+    pub(super) grants: HashSet<(Uuid, Privilege)>,
 }
 
 impl Principal {

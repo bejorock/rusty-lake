@@ -1,0 +1,147 @@
+use super::*;
+use datafusion::arrow::{
+    array::Int64Array,
+    record_batch::{RecordBatch, RecordBatchIterator},
+};
+use lance_sdk::{dataset::WriteMode, Dataset};
+use std::collections::HashMap;
+
+#[tokio::test]
+#[ignore = "requires disposable loopback MinIO; run query-runtime/tests/run_minio_scoped_scan.py"]
+async fn scoped_publication_and_append_recovery_use_the_catalog_key() {
+    let endpoint = std::env::var("RUSTY_LAKE_TEST_MINIO_ENDPOINT").unwrap();
+    assert!(endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0));
+    let root = "s3://scope-scan-b/catalog/recovery";
+    let options = |key: &str| {
+        let read =
+            |field: &str| std::env::var(format!("RUSTY_LAKE_TEST_MINIO_{field}_{key}")).unwrap();
+        HashMap::from([
+            ("aws_endpoint_url_s3".to_owned(), endpoint.clone()),
+            ("aws_region".into(), "us-east-1".into()),
+            ("allow_http".into(), "true".into()),
+            ("virtual_hosted_style_request".into(), "false".into()),
+            ("aws_access_key_id".into(), read("ACCESS_KEY")),
+            ("aws_secret_access_key".into(), read("SECRET_KEY")),
+        ])
+    };
+    let catalog = Arc::new(
+        LanceCatalog::open_scoped(root, "b", options("B"))
+            .await
+            .unwrap(),
+    );
+    catalog.create_database("erica", false).await.unwrap();
+    let reader = |value| {
+        let batch =
+            RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![value])) as _)])
+                .unwrap();
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
+    };
+    catalog
+        .for_database("erica")
+        .await
+        .unwrap()
+        .create_from_reader("orders", reader(1), Default::default())
+        .await
+        .unwrap();
+    let snapshot = catalog.scoped_snapshot().await.unwrap();
+    let created = ["erica", "public", "created"].map(str::to_owned);
+    let change = CatalogChange::CreateOwnedTable {
+        path: created.to_vec(),
+        if_not_exists: false,
+        identity: super::super::NamespaceIdentity::new(super::super::NamespaceOwner::User(
+            uuid::Uuid::new_v4(),
+        )),
+    };
+    let create_intent = snapshot.prepare_create_table(&change).await.unwrap();
+    assert_eq!(
+        snapshot
+            .committed_table_creation(&created, &create_intent)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        snapshot
+            .publish_create_from_reader(
+                &create_intent,
+                &change,
+                Box::new(reader(91)),
+                Default::default()
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let snapshot = catalog.scoped_snapshot().await.unwrap();
+    assert_eq!(
+        snapshot
+            .committed_table_creation(&created, &create_intent)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let created_uri = catalog
+        .resolve_relative_location(&snapshot.locations[created.as_slice()])
+        .unwrap();
+    let storage = catalog.storage.as_ref().unwrap();
+    assert_eq!(
+        catalog
+            .load_scoped_dataset(&created_uri, storage)
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+    let table = ["erica", "public", "orders"].map(str::to_owned);
+    let uri = catalog
+        .resolve_relative_location(&snapshot.locations[table.as_slice()])
+        .unwrap();
+    let original = catalog.load_scoped_dataset(&uri, storage).await.unwrap();
+    let mut intent = WriteIntent {
+        kind: WriteKind::Dml,
+        uri: uri.clone(),
+        read_version: original.version_id(),
+        mutation_id: uuid::Uuid::new_v4().to_string(),
+        creation_transaction: original
+            .read_transaction_by_version(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .uuid,
+    };
+    assert_eq!(
+        snapshot.committed_append(&table, &intent).await.unwrap(),
+        None
+    );
+    let mut params = crate::WriteOptions::default()
+        .params_with_storage(storage.options())
+        .unwrap();
+    params.mode = WriteMode::Append;
+    let params = params.with_transaction_properties(HashMap::from([
+        ("erica.mutation_id".into(), intent.mutation_id.clone()),
+        ("erica.rows".into(), "1".into()),
+    ]));
+    Dataset::write(reader(2), &uri, Some(params)).await.unwrap();
+    assert_eq!(
+        snapshot.committed_append(&table, &intent).await.unwrap(),
+        Some(1)
+    );
+    intent.creation_transaction = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        snapshot.committed_append(&table, &intent).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        catalog
+            .load_scoped_dataset(&uri, storage)
+            .await
+            .unwrap()
+            .version_id(),
+        2
+    );
+}

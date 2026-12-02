@@ -8,13 +8,15 @@ pub use ownership::{
 };
 pub use path::*;
 mod registration;
+mod scoped_snapshot;
+pub use scoped_snapshot::ScopedCatalogSnapshot;
 mod tables;
 mod views;
 pub(crate) mod write;
 
 pub use views::{view_definitions, ViewDefinition, ViewPath};
 
-use std::sync::Arc;
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use crate::{external, invalid, storage_options, validate_uri};
 use datafusion::common::Result;
@@ -28,25 +30,63 @@ pub const DATABASE: &str = "erica";
 pub const DEFAULT_SCHEMA: &str = "public";
 
 /// SQL schemas map to real Lance child namespaces, never inferred prefixes.
-#[derive(Debug)]
 pub struct LanceCatalog {
     namespace: Arc<dyn LanceNamespace>,
     database: String,
     root: String,
+    storage: Option<Arc<options::ScopedStorage>>,
 }
+
+impl fmt::Debug for LanceCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanceCatalog")
+            .field("database", &self.database)
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LanceCatalog {
     pub async fn open(root: &str) -> Result<Self> {
+        Self::open_catalog(root, None).await
+    }
+
+    /// Open one catalog with explicit storage settings and attach the scope to
+    /// its tables. For S3, supply `aws_region`, `aws_endpoint_url_s3`,
+    /// `aws_access_key_id`, and `aws_secret_access_key` (optionally
+    /// `aws_session_token`). Local catalogs take no options. The scope is a
+    /// non-secret lookup key supported by the execution storage resolver.
+    /// This does not configure root-based publication or maintenance APIs, or
+    /// route frontend sessions. Do not use those stock APIs for scoped catalogs.
+    pub async fn open_scoped(
+        root: &str,
+        scope: &str,
+        storage_options: HashMap<String, String>,
+    ) -> Result<Self> {
+        validate_uri(root)?;
+        let storage = options::ScopedStorage::new(root, scope, storage_options)?;
+        Self::open_catalog(root, Some(Arc::new(storage))).await
+    }
+
+    async fn open_catalog(
+        root: &str,
+        storage: Option<Arc<options::ScopedStorage>>,
+    ) -> Result<Self> {
         validate_uri(root)?;
         let mut builder = ConnectBuilder::new("dir")
             .property("root", root)
             .property("dir_listing_enabled", "false");
-        for (key, value) in storage_options() {
+        let options = storage
+            .as_ref()
+            .map_or_else(storage_options, |scoped| scoped.options());
+        for (key, value) in options {
             builder = builder.property(format!("storage.{key}"), value);
         }
         let catalog = Self {
             namespace: builder.connect().await.map_err(external)?,
             database: DATABASE.to_owned(),
             root: root.to_owned(),
+            storage,
         };
         // The pinned Directory Catalog initializes its empty V2 manifest on
         // the write path. It then reports that the implicit root already
@@ -56,6 +96,10 @@ impl LanceCatalog {
     }
     pub fn root(&self) -> &str {
         &self.root
+    }
+    /// Whether this catalog was opened with an explicit execution storage scope.
+    pub fn has_explicit_storage_scope(&self) -> bool {
+        self.storage.is_some()
     }
     pub fn database(&self) -> &str {
         &self.database
@@ -75,22 +119,23 @@ impl LanceCatalog {
                 "Database does not exist; use CREATE DATABASE first",
             ));
         }
-        Ok(Arc::new(Self {
-            namespace: self.namespace.clone(),
-            database: database.to_owned(),
-            root: self.root.clone(),
-        }))
+        Ok(Arc::new(self.database_handle(database)))
     }
     pub async fn create_database(&self, database: &str, if_not_exists: bool) -> Result<()> {
         validate_schema(database)?;
         self.create_namespace(vec![database.to_owned()], if_not_exists)
             .await?;
-        let scoped = Self {
+        self.database_handle(database)
+            .create_schema(DEFAULT_SCHEMA, true)
+            .await
+    }
+    fn database_handle(&self, database: &str) -> Self {
+        Self {
             namespace: self.namespace.clone(),
             database: database.to_owned(),
             root: self.root.clone(),
-        };
-        scoped.create_schema(DEFAULT_SCHEMA, true).await
+            storage: self.storage.clone(),
+        }
     }
     pub async fn schema_names(&self) -> Result<Vec<String>> {
         self.list_namespaces(vec![self.database.clone()]).await

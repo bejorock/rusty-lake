@@ -1,7 +1,7 @@
 //! Admission of catalog mutations against the pinned manifest. Absence or
 //! existence in the manifest is never recovery evidence; only the validated
 //! rows and keep set produced here are published.
-use crate::{external, invalid, storage_options, WriteIntent, WriteKind};
+use crate::{external, invalid, WriteIntent, WriteKind};
 use datafusion::{
     arrow::{
         array::{Array, StringArray},
@@ -86,16 +86,27 @@ pub enum CatalogChange {
 
 /// Validate against the pinned manifest before admitting effects. Returns the
 /// rows to retain and new entries; absence/existence is never recovery evidence.
-pub(super) async fn change_rows(intent: &WriteIntent, change: &CatalogChange) -> Result<Changes> {
+pub(super) async fn change_rows(
+    intent: &WriteIntent,
+    change: &CatalogChange,
+    storage: std::collections::HashMap<String, String>,
+    scoped: bool,
+) -> Result<Changes> {
     if intent.kind != WriteKind::Catalog {
         return Err(invalid("Expected catalog write intent"));
     }
     let ds = DatasetBuilder::from_uri(&intent.uri)
         .with_version(intent.read_version)
-        .with_storage_options(storage_options())
+        .with_storage_options(storage)
         .load()
         .await
         .map_err(external)?;
+    if scoped
+        && (!ds.manifest().base_paths.is_empty()
+            || crate::recovery::creation_transaction(&ds).await? != intent.creation_transaction)
+    {
+        return Err(invalid("Scoped catalog manifest changed"));
+    }
     // Match the pinned Directory Catalog's forward-compatibility contract:
     // no catalog feature bits are understood by this build. Never silently
     // overwrite a newer manifest, even if its Arrow columns look familiar.

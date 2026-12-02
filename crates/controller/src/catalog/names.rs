@@ -3,8 +3,8 @@ use datafusion::sql::{
     parser::Statement,
     sqlparser::ast::{
         visit_expressions_mut, visit_relations_mut, Expr, Ident, ObjectName, ObjectNamePart,
-        Select, SelectItem, SelectItemQualifiedWildcardKind, Statement as Ast, TableObject,
-        VisitMut, VisitorMut,
+        Select, SelectItem, SelectItemQualifiedWildcardKind, Statement as Ast, TableFactor,
+        TableObject, Visit, VisitMut, Visitor, VisitorMut,
     },
 };
 use std::ops::ControlFlow;
@@ -58,7 +58,7 @@ pub(crate) fn adapt(statement: &mut Statement) -> datafusion::common::Result<()>
                 }
             }
         }
-        let _: ControlFlow<()> = ast.visit(&mut Wildcards(&deep_names));
+        let _: ControlFlow<()> = VisitMut::visit(ast, &mut Wildcards(&deep_names));
         let _: ControlFlow<()> = visit_expressions_mut(ast, |expr| {
             if let Expr::CompoundIdentifier(idents) = expr {
                 if idents.len() >= 4 {
@@ -86,6 +86,41 @@ pub(crate) fn adapt(statement: &mut Statement) -> datafusion::common::Result<()>
         });
     }
     Ok(())
+}
+
+/// Detect calls in nested queries too, without matching strings or comments.
+pub(crate) fn uses_table_function(statement: &Statement, function: &str) -> bool {
+    struct Find<'a>(&'a str);
+    impl Visitor for Find<'_> {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+            let name = match table {
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    ..
+                }
+                | TableFactor::Function { name, .. } => name,
+                _ => return ControlFlow::Continue(()),
+            };
+            if name
+                .0
+                .iter()
+                .filter_map(ObjectNamePart::as_ident)
+                .any(|part| part.value.eq_ignore_ascii_case(self.0))
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    match statement {
+        Statement::Explain(explain) => uses_table_function(&explain.statement, function),
+        Statement::Statement(ast) => Visit::visit(ast, &mut Find(function)).is_break(),
+        _ => false,
+    }
 }
 
 struct Wildcards<'a>(&'a [lance::ObjectPath]);

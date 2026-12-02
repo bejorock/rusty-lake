@@ -3,15 +3,20 @@ use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Durat
 use anyhow::{anyhow, ensure};
 use arrow_flight::flight_service_server::FlightServiceServer;
 use lance::LanceCatalog;
+use query_runtime::ExecutionExtensions;
 use tokio::net::TcpListener;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use crate::{
     auth::{Auth, AuthLayer, SessionLimits},
-    configuration::App,
+    configuration::{App, FixedWarehouse},
     control::{Control, Journal, Postgres},
     flight::SqlService,
-    IdentityProvider, QueryExtensions,
+    warehouse::{
+        journals::{JournalConfig, LocalWriteJournals},
+        ScopedWarehouses,
+    },
+    ExtensionCaller, IdentityProvider, QueryExtensions, ScopedReadAccess,
 };
 
 /// Configuration for a single warehouse. Construction doesn't open storage or
@@ -70,12 +75,11 @@ impl FrontendConfig {
                 "Managed accounts require PostgreSQL"
             );
         }
-        ensure!(
-            self.auth_session_ttl_seconds > 0
-                && self.auth_max_sessions > 0
-                && (1..=1024).contains(&self.auth_max_password_checks),
-            "Invalid authentication session limits"
-        );
+        session_limits(
+            self.auth_session_ttl_seconds,
+            self.auth_max_sessions,
+            self.auth_max_password_checks,
+        )?;
         Ok(())
     }
 }
@@ -94,8 +98,107 @@ pub struct FrontendTls {
     pub key: PathBuf,
 }
 
-/// A bound Flight SQL server that holds the warehouse's write-control owner.
-/// Dropping it before serving releases its listener and state.
+enum ScopedLogin {
+    PasswordFile(PathBuf),
+    IdentityProvider(Arc<dyn IdentityProvider>),
+}
+
+/// TLS configuration for catalog-bound, read-only-by-default sessions.
+pub struct ScopedReadConfig {
+    local_journals: Vec<JournalConfig>,
+    insert_values: bool,
+    insert_select: bool,
+    create_table: bool,
+    create_ingest_max_bytes: Option<u64>,
+    login: ScopedLogin,
+    pub tls: FrontendTls,
+    pub scheduler: String,
+    pub flight_bind: SocketAddr,
+    pub execution_timeout: Duration,
+    pub auth_session_ttl_seconds: u32,
+    pub auth_max_sessions: u32,
+    pub auth_max_password_checks: u32,
+}
+
+impl ScopedReadConfig {
+    /// Verify Basic credentials against a local password file.
+    pub fn new(passwords: PathBuf, tls: FrontendTls) -> Self {
+        Self::with_login(tls, ScopedLogin::PasswordFile(passwords))
+    }
+
+    /// Verify Basic credentials through a host-owned provider, without a local
+    /// password file or managed accounts. The provider returns a stable account
+    /// UUID. A rejection or outage never falls back to another verifier.
+    pub fn new_with_identity_provider(tls: FrontendTls, identity: impl IdentityProvider) -> Self {
+        Self::with_login(tls, ScopedLogin::IdentityProvider(Arc::new(identity)))
+    }
+
+    fn with_login(tls: FrontendTls, login: ScopedLogin) -> Self {
+        let defaults = FrontendConfig::new("");
+        Self {
+            local_journals: Vec::new(),
+            insert_values: false,
+            insert_select: false,
+            create_table: false,
+            create_ingest_max_bytes: None,
+            login,
+            tls,
+            scheduler: defaults.scheduler,
+            flight_bind: defaults.flight_bind,
+            execution_timeout: defaults.execution_timeout,
+            auth_session_ttl_seconds: defaults.auth_session_ttl_seconds,
+            auth_max_sessions: defaults.auth_max_sessions,
+            auth_max_password_checks: defaults.auth_max_password_checks,
+        }
+    }
+
+    /// Prepare a local write journal for this warehouse ID and catalog before
+    /// serving. The login callback must return a clone of this catalog's `Arc`
+    /// for this ID. A journal alone does not enable writes or recovery RPCs.
+    pub fn with_local_write_journal(
+        mut self,
+        warehouse_id: impl Into<String>,
+        catalog: Arc<LanceCatalog>,
+        directory: impl Into<PathBuf>,
+    ) -> Self {
+        self.local_journals
+            .push((warehouse_id.into(), catalog, directory.into()));
+        self
+    }
+
+    /// Allow `INSERT … VALUES` into existing tables. Only sessions with a
+    /// bound local journal may write, subject to native warehouse privileges
+    /// and a worker storage resolver that independently authorizes append.
+    pub fn with_insert_values(mut self) -> Self {
+        self.insert_values = true;
+        self
+    }
+
+    /// Allow `INSERT … SELECT` from admitted native tables in the same
+    /// warehouse. Requires a bound journal, SELECT on all sources and INSERT
+    /// on the destination (or ownership), and a worker resolver for both.
+    pub fn with_insert_select(mut self) -> Self {
+        self.insert_select = true;
+        self
+    }
+
+    /// Allow schema-only CREATE TABLE in an existing namespace. Requires a
+    /// bound journal and native namespace ownership or USAGE and CREATE grants.
+    pub fn with_create_table(mut self) -> Self {
+        self.create_table = true;
+        self
+    }
+
+    /// Allow Flight SQL Arrow ingestion that creates a new table. Requires a
+    /// bound journal, namespace CREATE access, and a positive per-upload byte limit.
+    pub fn with_create_ingest(mut self, max_upload_bytes: u64) -> Self {
+        self.create_ingest_max_bytes = Some(max_upload_bytes);
+        self
+    }
+}
+
+/// A bound Flight SQL server. A fixed warehouse holds a write-control owner.
+/// Dropping the server before serving releases its listener and state.
 pub struct FrontendServer {
     server: Server,
     service: SqlService,
@@ -137,6 +240,75 @@ impl FrontendServer {
         Self::start_configured(config, extensions, Some(Arc::new(identity))).await
     }
 
+    /// Start a read-only-by-default frontend with no ambient warehouse. After successful
+    /// credential verification, `select` authorizes the requested [`crate::WAREHOUSE_HEADER`]
+    /// for the caller and returns a catalog opened with [`LanceCatalog::open_scoped`].
+    /// Return the catalog and stable principal ID, or `Ok(None)` to deny login.
+    /// With an identity provider, both callbacks receive `account:<uuid>` and
+    /// the selection must return that same UUID.
+    /// Before each authenticated RPC, `recheck` receives the same caller and
+    /// warehouse ID, regardless of request headers. Return current grants
+    /// for the bound principal. No access or a changed principal ID revokes the
+    /// session; an error or timeout rejects only that RPC.
+    /// Neither callback runs on workers, which must resolve storage for the bound
+    /// catalog. Keep the scheduler and workers trusted and private.
+    pub async fn start_scoped_reads<F, Fut, C, Check>(
+        config: ScopedReadConfig,
+        execution: ExecutionExtensions,
+        select: F,
+        recheck: C,
+    ) -> anyhow::Result<Self>
+    where
+        F: Fn(ExtensionCaller, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Option<(Arc<LanceCatalog>, uuid::Uuid)>>>
+            + Send
+            + 'static,
+        C: Fn(ExtensionCaller, String) -> Check + Send + Sync + 'static,
+        Check: Future<Output = anyhow::Result<Option<ScopedReadAccess>>> + Send + 'static,
+    {
+        let limits = session_limits(
+            config.auth_session_ttl_seconds,
+            config.auth_max_sessions,
+            config.auth_max_password_checks,
+        )?;
+        let server = server_builder(Some(config.tls))?;
+        ensure!(
+            !(config.insert_values || config.insert_select) || !config.local_journals.is_empty(),
+            "Scoped inserts require a local write journal"
+        );
+        if let Some(limit) = config.create_ingest_max_bytes {
+            ensure!(
+                limit > 0,
+                "Scoped ingestion requires a positive upload byte limit"
+            );
+            ensure!(
+                !config.local_journals.is_empty(),
+                "Scoped ingestion requires a local write journal"
+            );
+        }
+        let journals = LocalWriteJournals::open(config.local_journals).await?;
+        let warehouses = ScopedWarehouses::new(select, recheck, journals);
+        let auth = Some(match config.login {
+            ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,
+            ScopedLogin::IdentityProvider(provider) => {
+                Auth::scoped_with_identity(limits, provider, warehouses)?
+            }
+        });
+        let app = App {
+            fixed: None,
+            scheduler: config.scheduler,
+            max_upload_bytes: config.create_ingest_max_bytes.unwrap_or(0),
+            execution_timeout: config.execution_timeout.max(Duration::from_secs(1)),
+            extensions: QueryExtensions::default().with_execution(execution),
+        };
+        app.remote_session().await?;
+        let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
+        frontend.service.scoped_insert_values = config.insert_values;
+        frontend.service.scoped_insert_select = config.insert_select;
+        frontend.service.scoped_create_table = config.create_table;
+        Ok(frontend)
+    }
+
     async fn start_configured(
         config: FrontendConfig,
         extensions: QueryExtensions,
@@ -147,21 +319,12 @@ impl FrontendServer {
             extensions.warehouse_read_policy().is_none() || config.namespace_authorization_preview,
             "Warehouse read policies require protected warehouse authorization"
         );
-        let mut server = Server::builder();
-        if let Some(FrontendTls { cert, key }) = config.tls {
-            // AWS storage also enables AWS-LC. Select ring only when the
-            // host hasn't already selected a rustls provider.
-            if rustls::crypto::CryptoProvider::get_default().is_none() {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
-            let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
-            server = server.tls_config(ServerTlsConfig::new().identity(identity))?;
-        }
-        let limits = SessionLimits {
-            ttl: Duration::from_secs(config.auth_session_ttl_seconds.into()),
-            max_sessions: config.auth_max_sessions as usize,
-            max_password_checks: config.auth_max_password_checks as usize,
-        };
+        let server = server_builder(config.tls)?;
+        let limits = session_limits(
+            config.auth_session_ttl_seconds,
+            config.auth_max_sessions,
+            config.auth_max_password_checks,
+        )?;
         let auth = match config.auth {
             FrontendAuth::None => None,
             FrontendAuth::PasswordFile(path) => Some(Auth::load(&path, limits)?),
@@ -190,25 +353,45 @@ impl FrontendServer {
             None => Control::Local(Journal::open(&config.state_dir, &config.catalog_root)?),
         };
         journal.reconcile(None).await?;
+        let catalog = Arc::new(LanceCatalog::open(&config.catalog_root).await?);
+        extensions.check_catalog_names(&catalog).await?;
         let app = App {
-            journal: Arc::new(journal),
+            fixed: Some(FixedWarehouse {
+                catalog,
+                journal: Arc::new(journal),
+            }),
             scheduler: config.scheduler,
-            catalog: Arc::new(LanceCatalog::open(&config.catalog_root).await?),
             max_upload_bytes: config.max_upload_bytes,
             execution_timeout: config.execution_timeout.max(Duration::from_secs(1)),
             extensions,
         };
-        app.extensions.check_catalog_names(&app.catalog).await?;
         if !config.namespace_authorization_preview {
             app.session().await?;
         }
+        Self::bind(
+            server,
+            app,
+            auth,
+            config.namespace_authorization_preview,
+            config.flight_bind,
+        )
+        .await
+    }
+
+    async fn bind(
+        server: Server,
+        app: App,
+        auth: Option<Arc<Auth>>,
+        namespace_preview: bool,
+        flight_bind: SocketAddr,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             server,
             service: SqlService::new(app)
                 .with_auth(auth.clone())
-                .with_namespace_preview(config.namespace_authorization_preview),
+                .with_namespace_preview(namespace_preview),
             auth,
-            listener: TcpListener::bind(config.flight_bind).await?,
+            listener: TcpListener::bind(flight_bind).await?,
         })
     }
 
@@ -231,6 +414,36 @@ impl FrontendServer {
             .await?;
         Ok(())
     }
+}
+
+fn session_limits(
+    ttl_seconds: u32,
+    max_sessions: u32,
+    max_password_checks: u32,
+) -> anyhow::Result<SessionLimits> {
+    ensure!(
+        ttl_seconds > 0 && max_sessions > 0 && (1..=1024).contains(&max_password_checks),
+        "Invalid authentication session limits"
+    );
+    Ok(SessionLimits {
+        ttl: Duration::from_secs(ttl_seconds.into()),
+        max_sessions: max_sessions as usize,
+        max_password_checks: max_password_checks as usize,
+    })
+}
+
+fn server_builder(tls: Option<FrontendTls>) -> anyhow::Result<Server> {
+    let server = Server::builder();
+    let Some(FrontendTls { cert, key }) = tls else {
+        return Ok(server);
+    };
+    // AWS storage also enables AWS-LC. Select ring only if the host hasn't
+    // already selected a rustls provider.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+    Ok(server.tls_config(ServerTlsConfig::new().identity(identity))?)
 }
 
 pub(crate) async fn open_control(

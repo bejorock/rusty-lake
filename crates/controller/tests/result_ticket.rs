@@ -1,0 +1,1751 @@
+//! Authenticated Flight SQL result delivery over a disposable Ballista cluster.
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use anyhow::{ensure, Context, Result};
+use arrow_flight::{
+    error::FlightError,
+    flight_service_client::FlightServiceClient,
+    sql::{
+        client::FlightSqlServiceClient, CommandGetDbSchemas, CommandGetTables,
+        CommandStatementIngest, TableDefinitionOptions, TableExistsOption, TableNotExistOption,
+    },
+    HandshakeRequest, Ticket,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use controller::{
+    users::password_verifier, ExtensionCaller, FrontendAuth, FrontendConfig, FrontendServer,
+    FrontendTls, IdentityProvider, ScopedReadAccess, ScopedReadConfig, WAREHOUSE_HEADER,
+};
+use datafusion::{
+    arrow::{
+        array::{Array, FixedSizeListArray, Int64Array, StringArray},
+        datatypes::{DataType, Field, Float32Type, Schema},
+        record_batch::{RecordBatch, RecordBatchIterator},
+    },
+    prelude::SessionContext,
+};
+use futures::{stream, StreamExt, TryStreamExt};
+use lance::{CatalogChange, LanceCatalog, NamespaceIdentity, NamespaceOwner};
+use query_runtime::{
+    start_executor, start_scheduler, ExecutionExtensions, ExecutorProcessConfig, ScanStorage,
+    ScanStorageResolver, SchedulerConfig,
+};
+use tonic::{
+    transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
+    Code,
+};
+use uuid::Uuid;
+
+type Client = FlightSqlServiceClient<Channel>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires openssl to generate a disposable TLS identity"]
+async fn distributed_statement_ticket_belongs_to_the_issuing_session() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_result_ownership()).await?
+}
+
+async fn check_result_ownership() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut services, scheduler_port) = cluster(root.path(), ExecutionExtensions::new()).await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let auth = passwords(root.path())?;
+    let warehouse = root.path().join("warehouse");
+    std::fs::create_dir(&warehouse)?;
+    let mut config = FrontendConfig::new(warehouse.to_str().unwrap());
+    config.scheduler = format!("df://127.0.0.1:{scheduler_port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    config.state_dir = root.path().join("control");
+    config.tls = Some(tls);
+    config.auth = FrontendAuth::PasswordFile(auth);
+    config.execution_timeout = Duration::from_secs(15);
+    let frontend = FrontendServer::start(config).await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let mut alice = login(&endpoint, "alice", ALICE_PASSWORD).await?;
+    let mut second_alice = login(&endpoint, "alice", ALICE_PASSWORD).await?;
+    let mut bob = login(&endpoint, "bob", BOB_PASSWORD).await?;
+    let mut anonymous = Client::new(endpoint.connect().await?);
+
+    alice
+        .execute_update("CREATE TABLE results (value BIGINT)".into(), None)
+        .await?;
+    assert_eq!(
+        alice
+            .execute_update("INSERT INTO results VALUES (41), (73)".into(), None)
+            .await?,
+        2
+    );
+    let ticket = issue(&mut alice, "SELECT value FROM results WHERE value = 41").await?;
+    let bob_ticket = issue(&mut bob, "SELECT value FROM results WHERE value = 73").await?;
+
+    rejected(&mut anonymous, &ticket, Code::Unauthenticated).await?;
+    rejected(&mut bob, &ticket, Code::NotFound).await?;
+    rejected(&mut second_alice, &ticket, Code::NotFound).await?;
+    rejected(&mut alice, &bob_ticket, Code::NotFound).await?;
+
+    let (alice_values, bob_values) =
+        tokio::try_join!(values(&mut alice, &ticket), values(&mut bob, &bob_ticket))?;
+    assert_eq!(alice_values, [41]);
+    assert_eq!(bob_values, [73]);
+    rejected(&mut alice, &ticket, Code::NotFound).await?;
+    rejected(&mut bob, &bob_ticket, Code::NotFound).await?;
+
+    services.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires openssl to generate a disposable TLS identity"]
+async fn scoped_flight_sessions_use_only_the_bound_catalog() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_sessions()).await?
+}
+
+struct TestIdentity;
+
+#[tonic::async_trait]
+impl IdentityProvider for TestIdentity {
+    async fn authenticate(&self, login: &str, token: &str) -> Result<Option<Uuid>> {
+        match (login, token) {
+            ("alias", "accepted") => Ok(Some(ALICE_ID)),
+            ("alias", "outage") => anyhow::bail!("private provider detail"),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_delegated_login_binds_the_verified_identity() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_delegated_login()).await?
+}
+
+async fn check_scoped_delegated_login() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("a");
+    let (catalog, _) = seed(&path, "a", "only_a", 41, ALICE_ID).await?;
+    let execution = ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([
+        ("a", path),
+        ("unused", root.path().join("unused")),
+    ]));
+    let (mut services, scheduler_port) = cluster(root.path(), execution.clone()).await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let mut config = ScopedReadConfig::new_with_identity_provider(tls, TestIdentity);
+    config.scheduler = format!("df://127.0.0.1:{scheduler_port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let verified_principal = format!("account:{ALICE_ID}");
+    let selected_principal = verified_principal.clone();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let membership = allowed.clone();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        execution,
+        move |caller, requested| {
+            assert_eq!(caller.principal(), Some(selected_principal.as_str()));
+            let result = match requested.as_str() {
+                "a" => Some((catalog.clone(), ALICE_ID)),
+                "mismatched" => Some((catalog.clone(), BOB_ID)),
+                _ => None,
+            };
+            async move { Ok(result) }
+        },
+        move |caller, bound| {
+            assert_eq!(caller.principal(), Some(verified_principal.as_str()));
+            assert_eq!(bound, "a");
+            let allow = membership.load(Ordering::SeqCst);
+            async move { Ok(allow.then(|| ScopedReadAccess::new(ALICE_ID))) }
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let mut flight = FlightServiceClient::new(endpoint.connect().await?);
+    for (token, warehouse, code) in [
+        ("rejected", "a", Code::Unauthenticated),
+        ("outage", "a", Code::Unavailable),
+        ("accepted", "missing", Code::PermissionDenied),
+        ("accepted", "mismatched", Code::PermissionDenied),
+    ] {
+        let mut request = tonic::Request::new(stream::empty::<HandshakeRequest>());
+        let basic = STANDARD.encode(format!("alias:{token}"));
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Basic {basic}").parse()?);
+        request
+            .metadata_mut()
+            .insert(WAREHOUSE_HEADER, warehouse.parse()?);
+        let status = flight.handshake(request).await.unwrap_err();
+        assert_eq!(status.code(), code);
+        assert!(!status.message().contains("private provider detail"));
+    }
+    let mut client = Client::new(endpoint.connect().await?);
+    client.set_header(WAREHOUSE_HEADER, "a");
+    client.handshake("alias", "accepted").await?;
+    let sql = "SELECT value FROM erica.public.orders";
+    assert_eq!(values_for_sql(&mut client, sql).await?, [41]);
+    let ticket = issue(&mut client, sql).await?;
+    allowed.store(false, Ordering::SeqCst);
+    rejected(&mut client, &ticket, Code::PermissionDenied).await?;
+    allowed.store(true, Ordering::SeqCst);
+    expect_code(client.get_catalogs().await, Code::Unauthenticated)?;
+    services.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires openssl to generate a disposable TLS identity"]
+async fn scoped_insert_values_uses_only_the_bound_warehouse() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_inserts(false)).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_arrow_upload_creates_only_in_the_bound_catalog() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_upload()).await?
+}
+
+async fn check_scoped_upload() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let (catalog_a, database, schema, _) = seed_orders(&a, "a", 41, ALICE_ID).await?;
+    let (catalog_b, ..) = seed_orders(&b, "b", 73, BOB_ID).await?;
+    let (mut services, port) = cluster(
+        root.path(),
+        ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([("a", a), ("b", b)])),
+    )
+    .await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let mut config = ScopedReadConfig::new(passwords(root.path())?, tls)
+        .with_local_write_journal("a", catalog_a.clone(), root.path().join("journal-a"))
+        .with_local_write_journal("b", catalog_b.clone(), root.path().join("journal-b"))
+        .with_create_ingest(64 * 1024);
+    config.scheduler = format!("df://127.0.0.1:{port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let grant = Arc::new(AtomicBool::new(true));
+    let policy = grant.clone();
+    let selected_a = catalog_a.clone();
+    let selected_b = catalog_b.clone();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        ExecutionExtensions::new(),
+        move |caller: ExtensionCaller, warehouse: String| {
+            let binding = match (caller.principal(), warehouse.as_str()) {
+                (Some("alice"), "a" | "a-read") => Some((selected_a.clone(), ALICE_ID)),
+                (Some("bob"), "a") => Some((selected_a.clone(), BOB_ID)),
+                (Some("bob"), "b") => Some((selected_b.clone(), BOB_ID)),
+                _ => None,
+            };
+            async move { Ok(binding) }
+        },
+        move |caller: ExtensionCaller, warehouse: String| {
+            let access = if caller.principal() == Some("alice") {
+                ScopedReadAccess::new(ALICE_ID)
+            } else if warehouse == "a" {
+                let access = ScopedReadAccess::new(BOB_ID)
+                    .with_usage(database)
+                    .with_usage(schema);
+                if policy.load(Ordering::SeqCst) {
+                    access.with_create(schema)
+                } else {
+                    access
+                }
+            } else {
+                ScopedReadAccess::new(BOB_ID)
+            };
+            async move { Ok(Some(access)) }
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let mut alice = Client::new(endpoint.connect().await?);
+    alice.set_header(WAREHOUSE_HEADER, "a");
+    alice.handshake("alice", ALICE_PASSWORD).await?;
+    alice.set_header(WAREHOUSE_HEADER, "b");
+    let mut bob = Client::new(endpoint.connect().await?);
+    bob.set_header(WAREHOUSE_HEADER, "a");
+    bob.handshake("bob", BOB_PASSWORD).await?;
+    let mut bob_b = Client::new(endpoint.connect().await?);
+    bob_b.set_header(WAREHOUSE_HEADER, "b");
+    bob_b.handshake("bob", BOB_PASSWORD).await?;
+    let mut no_journal = Client::new(endpoint.connect().await?);
+    no_journal.set_header(WAREHOUSE_HEADER, "a-read");
+    no_journal.handshake("alice", ALICE_PASSWORD).await?;
+
+    let upload = |table: &str| CommandStatementIngest {
+        table_definition_options: Some(TableDefinitionOptions {
+            if_not_exist: TableNotExistOption::Create as i32,
+            if_exists: TableExistsOption::Fail as i32,
+        }),
+        table: table.into(),
+        catalog: Some("erica".into()),
+        schema: Some("public".into()),
+        ..Default::default()
+    };
+    let batch = |values: Vec<i64>| {
+        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(values)) as _)]).unwrap()
+    };
+    let payload = move |values| stream::iter([Ok(batch(values))]);
+    let a_before = catalog_a.scoped_snapshot().await?.version();
+    let b_before = catalog_b.scoped_snapshot().await?.version();
+    expect_code(
+        no_journal
+            .execute_ingest(upload("incoming"), payload(vec![1]))
+            .await,
+        Code::PermissionDenied,
+    )?;
+    expect_code(
+        alice
+            .execute_ingest(upload("oversized"), payload(vec![7; 16_384]))
+            .await,
+        Code::ResourceExhausted,
+    )?;
+
+    // Revoke CREATE while a client is still sending; admission must use current grants.
+    let (started, receiving) = tokio::sync::oneshot::channel();
+    let (finish, end) = tokio::sync::oneshot::channel();
+    let mut pending = tokio::spawn(async move {
+        bob.execute_ingest(
+            upload("revoked"),
+            payload(vec![7]).chain(stream::once(async move {
+                let _ = started.send(());
+                let _ = end.await;
+                Ok(batch(vec![8]))
+            })),
+        )
+        .await
+    });
+    tokio::select! {
+        ready = receiving => ready?,
+        result = &mut pending => anyhow::bail!("Upload ended early: {result:?}"),
+    }
+    grant.store(false, Ordering::SeqCst);
+    finish.send(()).unwrap();
+    expect_code(pending.await?, Code::PermissionDenied)?;
+
+    let mut interrupted = Client::new(endpoint.connect().await?);
+    interrupted.set_header(WAREHOUSE_HEADER, "a");
+    interrupted.handshake("alice", ALICE_PASSWORD).await?;
+    let (started, receiving) = tokio::sync::oneshot::channel();
+    let mut pending = tokio::spawn(async move {
+        interrupted
+            .execute_ingest(
+                upload("incoming"),
+                payload(vec![999]).chain(stream::once(async move {
+                    let _ = started.send(());
+                    std::future::pending().await
+                })),
+            )
+            .await
+    });
+    tokio::select! {
+        ready = receiving => ready?,
+        result = &mut pending => anyhow::bail!("Upload ended early: {result:?}"),
+    }
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before);
+    assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+
+    let mut append = upload("orders");
+    append.table_definition_options.as_mut().unwrap().if_exists = TableExistsOption::Append as i32;
+    expect_code(
+        alice.execute_ingest(append, payload(vec![0])).await,
+        Code::Unimplemented,
+    )?;
+    expect_code(
+        alice
+            .execute_ingest(upload("orders"), payload(vec![0]))
+            .await,
+        Code::FailedPrecondition,
+    )?;
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before);
+    let id = "24bfe5ae-40b3-4a44-a3ff-987a42640be7";
+    alice.set_header("erica-request-id", id);
+    bob_b.set_header("erica-request-id", id);
+    for _ in 0..2 {
+        assert_eq!(
+            alice
+                .execute_ingest(upload("incoming"), payload(vec![11, 12]))
+                .await
+                .context("upload or replay in warehouse a")?,
+            2
+        );
+    }
+    expect_code(
+        alice
+            .execute_ingest(upload("incoming"), payload(vec![11, 13]))
+            .await,
+        Code::InvalidArgument,
+    )?;
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before + 1);
+    assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+    assert_eq!(
+        bob_b
+            .execute_ingest(upload("incoming"), payload(vec![77]))
+            .await
+            .context("independent upload in warehouse b")?,
+        1
+    );
+    assert_eq!(
+        values_for_sql(
+            &mut alice,
+            "SELECT value FROM erica.public.incoming ORDER BY value"
+        )
+        .await?,
+        [11, 12]
+    );
+    assert_eq!(
+        values_for_sql(&mut bob_b, "SELECT value FROM erica.public.incoming").await?,
+        [77]
+    );
+    assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before + 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires openssl to generate a disposable TLS identity"]
+async fn scoped_create_table_uses_only_the_bound_catalog() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let (catalog_a, database, schema, _) = seed_orders(&a, "a", 41, ALICE_ID).await?;
+    let (catalog_b, ..) = seed_orders(&b, "b", 73, BOB_ID).await?;
+    let (mut services, port) = cluster(
+        root.path(),
+        ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([("a", a), ("b", b)])),
+    )
+    .await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let mut config = ScopedReadConfig::new(passwords(root.path())?, tls)
+        .with_local_write_journal("a", catalog_a.clone(), root.path().join("journal-a"))
+        .with_local_write_journal("b", catalog_b.clone(), root.path().join("journal-b"))
+        .with_create_table();
+    config.scheduler = format!("df://127.0.0.1:{port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let grant = Arc::new(AtomicU8::new(0));
+    let policy = grant.clone();
+    let selected_a = catalog_a.clone();
+    let selected_b = catalog_b.clone();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        ExecutionExtensions::new(),
+        move |caller: ExtensionCaller, warehouse: String| {
+            let binding = match (caller.principal(), warehouse.as_str()) {
+                (Some("alice"), "a") => Some((selected_a.clone(), ALICE_ID)),
+                (Some("bob"), "a") => Some((selected_a.clone(), BOB_ID)),
+                (Some("bob"), "b" | "b-read") => Some((selected_b.clone(), BOB_ID)),
+                _ => None,
+            };
+            async move { Ok(binding) }
+        },
+        move |caller: ExtensionCaller, warehouse: String| {
+            let access = if caller.principal() == Some("alice") {
+                ScopedReadAccess::new(ALICE_ID)
+            } else if warehouse == "a" {
+                match policy.load(Ordering::SeqCst) {
+                    1 => ScopedReadAccess::new(BOB_ID).with_create(schema),
+                    2 => ScopedReadAccess::new(BOB_ID)
+                        .with_usage(database)
+                        .with_usage(schema)
+                        .with_create(schema),
+                    _ => ScopedReadAccess::new(BOB_ID)
+                        .with_usage(database)
+                        .with_usage(schema),
+                }
+            } else {
+                ScopedReadAccess::new(BOB_ID)
+            };
+            async move { Ok(Some(access)) }
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let mut alice = Client::new(endpoint.connect().await?);
+    alice.set_header(WAREHOUSE_HEADER, "a");
+    alice.handshake("alice", ALICE_PASSWORD).await?;
+    alice.set_header(WAREHOUSE_HEADER, "b");
+    let mut bob = Client::new(endpoint.connect().await?);
+    bob.set_header(WAREHOUSE_HEADER, "a");
+    bob.handshake("bob", BOB_PASSWORD).await?;
+    let mut bob_b = Client::new(endpoint.connect().await?);
+    bob_b.set_header(WAREHOUSE_HEADER, "b");
+    bob_b.handshake("bob", BOB_PASSWORD).await?;
+    let mut no_journal = Client::new(endpoint.connect().await?);
+    no_journal.set_header(WAREHOUSE_HEADER, "b-read");
+    no_journal.handshake("bob", BOB_PASSWORD).await?;
+
+    let create = "CREATE TABLE erica.public.new_orders (value INTEGER)";
+    let a_before = catalog_a.scoped_snapshot().await?.version();
+    let b_before = catalog_b.scoped_snapshot().await?.version();
+    expect_code(
+        no_journal.execute_update(create.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    for state in [0, 1] {
+        grant.store(state, Ordering::SeqCst);
+        expect_code(
+            bob.execute_update(create.into(), None).await,
+            Code::PermissionDenied,
+        )?;
+    }
+    expect_code(
+        alice
+            .execute_update(
+                "CREATE TABLE erica.public.new_orders AS SELECT 1 AS value".into(),
+                None,
+            )
+            .await,
+        Code::Unimplemented,
+    )?;
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before);
+    assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+
+    let key = "24bfe5ae-40b3-4a44-a3ff-987a42640bd7";
+    alice.set_header("erica-request-id", key);
+    bob_b.set_header("erica-request-id", key);
+    assert_eq!(alice.execute_update(create.into(), None).await?, 0);
+    assert_eq!(alice.execute_update(create.into(), None).await?, 0);
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before + 1);
+    assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+    assert!(
+        values_for_sql(&mut alice, "SELECT value FROM erica.public.new_orders")
+            .await?
+            .is_empty()
+    );
+    assert!(bob
+        .execute("SELECT value FROM erica.public.new_orders".into(), None)
+        .await
+        .is_err());
+    assert!(bob_b
+        .execute("SELECT value FROM erica.public.new_orders".into(), None)
+        .await
+        .is_err());
+    assert_eq!(bob_b.execute_update(create.into(), None).await?, 0);
+
+    grant.store(2, Ordering::SeqCst);
+    let granted = "CREATE TABLE erica.public.bob_orders (value INTEGER)";
+    bob.set_header("erica-request-id", "24bfe5ae-40b3-4a44-a3ff-987a42640bd8");
+    assert_eq!(bob.execute_update(granted.into(), None).await?, 0);
+    assert!(
+        values_for_sql(&mut bob, "SELECT value FROM erica.public.bob_orders")
+            .await?
+            .is_empty()
+    );
+    grant.store(0, Ordering::SeqCst);
+    expect_code(
+        bob.execute_update(granted.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before + 2);
+    assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before + 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_insert_select_checks_every_source_in_the_bound_warehouse() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_inserts(true)).await?
+}
+
+async fn check_scoped_inserts(insert_select: bool) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let (catalog_a, database, schema, table) = seed_orders(&a, "a", 41, ALICE_ID).await?;
+    let (catalog_b, ..) = seed_orders(&b, "b", 73, BOB_ID).await?;
+    let source_a = seed_int_table(&a, "staging_orders", 111, ALICE_ID).await?;
+    seed_int_table(&b, "staging_orders", 222, BOB_ID).await?;
+    if insert_select {
+        lance::publish_catalog_change(
+            &lance::prepare_catalog_write(a.to_str().unwrap()).await?,
+            &CatalogChange::CreateView {
+                path: ["erica", "public", "staging_view"]
+                    .map(String::from)
+                    .to_vec(),
+                definition: lance::ViewDefinition {
+                    query: "SELECT value FROM erica.public.staging_orders".into(),
+                    dependencies: [["erica", "public", "staging_orders"]
+                        .map(String::from)
+                        .to_vec()]
+                    .into(),
+                    root_resolution: true,
+                    identity: Some(NamespaceIdentity::new(NamespaceOwner::User(ALICE_ID))),
+                },
+            },
+            None,
+            Default::default(),
+        )
+        .await?;
+    }
+    let (mut services, scheduler_port) = cluster(
+        root.path(),
+        ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([("a", a), ("b", b)])),
+    )
+    .await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let journal_a = root.path().join("journal-a");
+    let journal_b = root.path().join("journal-b");
+    let mut config = ScopedReadConfig::new(passwords(root.path())?, tls)
+        .with_local_write_journal("a", catalog_a.clone(), &journal_a)
+        .with_local_write_journal("b", catalog_b.clone(), &journal_b)
+        .with_insert_values();
+    if insert_select {
+        config = config.with_insert_select();
+    }
+    config.scheduler = format!("df://127.0.0.1:{scheduler_port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    config.execution_timeout = Duration::from_secs(10);
+    let grant = Arc::new(AtomicU8::new(0));
+    let policy = grant.clone();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        ExecutionExtensions::new(),
+        move |caller: ExtensionCaller, warehouse: String| {
+            let binding = match (caller.principal(), warehouse.as_str()) {
+                (Some("alice"), "a") => Some((catalog_a.clone(), ALICE_ID)),
+                (Some("bob"), "a") => Some((catalog_a.clone(), BOB_ID)),
+                (Some("bob"), "b") => Some((catalog_b.clone(), BOB_ID)),
+                // A readable alias with no journal must not pick up another warehouse's journal.
+                (Some("bob"), "b-read") => Some((catalog_b.clone(), BOB_ID)),
+                _ => None,
+            };
+            async move { Ok(binding) }
+        },
+        move |caller: ExtensionCaller, warehouse: String| {
+            let access = match (caller.principal(), warehouse.as_str()) {
+                (Some("alice"), "a") => ScopedReadAccess::new(ALICE_ID),
+                (Some("bob"), "a") => match policy.load(Ordering::SeqCst) {
+                    0 => ScopedReadAccess::new(BOB_ID)
+                        .with_usage(database)
+                        .with_usage(schema)
+                        .with_select(table),
+                    1 => ScopedReadAccess::new(BOB_ID).with_insert(table),
+                    3 => ScopedReadAccess::new(BOB_ID)
+                        .with_usage(database)
+                        .with_usage(schema)
+                        .with_insert(table)
+                        .with_select(source_a),
+                    _ => ScopedReadAccess::new(BOB_ID)
+                        .with_usage(database)
+                        .with_usage(schema)
+                        .with_insert(table),
+                },
+                _ => ScopedReadAccess::new(BOB_ID),
+            };
+            async move { Ok(Some(access)) }
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+
+    let mut alice = Client::new(endpoint.connect().await?);
+    alice.set_header(WAREHOUSE_HEADER, "a");
+    alice.handshake("alice", ALICE_PASSWORD).await?;
+    alice.set_header(WAREHOUSE_HEADER, "b");
+    let mut bob_a = Client::new(endpoint.connect().await?);
+    bob_a.set_header(WAREHOUSE_HEADER, "a");
+    bob_a.handshake("bob", BOB_PASSWORD).await?;
+    let mut bob_b = Client::new(endpoint.connect().await?);
+    bob_b.set_header(WAREHOUSE_HEADER, "b");
+    bob_b.handshake("bob", BOB_PASSWORD).await?;
+    let mut no_journal = Client::new(endpoint.connect().await?);
+    no_journal.set_header(WAREHOUSE_HEADER, "b-read");
+    no_journal.handshake("bob", BOB_PASSWORD).await?;
+
+    let select = "SELECT value FROM erica.public.orders ORDER BY value";
+    let insert = "INSERT INTO erica.public.orders (value) VALUES (99), (100)";
+    let request_id = "24bfe5ae-40b3-4a44-a3ff-987a42640bd7";
+    alice.set_header("erica-request-id", request_id);
+    bob_b.set_header("erica-request-id", request_id);
+    expect_code(
+        no_journal.execute_update(insert.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    assert_eq!(values_for_sql(&mut bob_a, select).await?, [41]);
+    expect_code(
+        bob_a.execute_update(insert.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    grant.store(1, Ordering::SeqCst);
+    expect_code(
+        bob_a.execute_update(insert.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    assert_eq!(alice.execute_update(insert.into(), None).await?, 2);
+    assert_eq!(alice.execute_update(insert.into(), None).await?, 2);
+    assert_eq!(values_for_sql(&mut alice, select).await?, [41, 99, 100]);
+    assert_eq!(values_for_sql(&mut bob_b, select).await?, [73]);
+    assert_eq!(bob_b.execute_update(insert.into(), None).await?, 2);
+    assert_eq!(values_for_sql(&mut bob_b, select).await?, [73, 99, 100]);
+
+    grant.store(2, Ordering::SeqCst);
+    // A grant does not let another principal replay our request ID.
+    bob_a.set_header("erica-request-id", request_id);
+    expect_code(
+        bob_a.execute_update(insert.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    bob_a.set_header("erica-request-id", "e90de95b-469d-4766-ae3a-8ff4f3754b54");
+    let bob_insert = "INSERT INTO erica.public.orders VALUES (+101)";
+    assert_eq!(bob_a.execute_update(bob_insert.into(), None).await?, 1);
+    expect_code(
+        bob_a.execute(select.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    grant.store(0, Ordering::SeqCst);
+    expect_code(
+        bob_a.execute_update(bob_insert.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    for sql in [
+        "INSERT INTO erica.public.orders SELECT 102",
+        "INSERT INTO erica.public.orders VALUES ((SELECT MAX(value) FROM erica.public.orders))",
+        "INSERT INTO erica.public.orders VALUES (abs(-42))",
+        "DROP TABLE erica.public.orders",
+        "DELETE FROM orders WHERE value = 41",
+    ] {
+        expect_code(
+            alice.execute_update(sql.into(), None).await,
+            Code::Unimplemented,
+        )?;
+    }
+    assert_eq!(
+        values_for_sql(&mut alice, select).await?,
+        [41, 99, 100, 101]
+    );
+    let copy = "INSERT INTO erica.public.orders SELECT value FROM erica.public.staging_orders";
+    if insert_select {
+        let id = "c42725bb-e049-4a28-8468-1dc6ef30ad8f";
+        for client in [&mut bob_a, &mut bob_b, &mut alice] {
+            client.set_header("erica-request-id", id);
+        }
+        expect_code(
+            no_journal.execute_update(copy.into(), None).await,
+            Code::PermissionDenied,
+        )?;
+        expect_code(
+            bob_a.execute_update(copy.into(), None).await,
+            Code::PermissionDenied,
+        )?;
+        grant.store(2, Ordering::SeqCst);
+        expect_code(
+            bob_a.execute_update(copy.into(), None).await,
+            Code::InvalidArgument,
+        )?;
+        assert_eq!(
+            values_for_sql(&mut alice, select).await?,
+            [41, 99, 100, 101]
+        );
+        assert_eq!(alice.execute_update(copy.into(), None).await?, 1);
+        assert_eq!(alice.execute_update(copy.into(), None).await?, 1);
+        assert_eq!(
+            values_for_sql(&mut alice, select).await?,
+            [41, 99, 100, 101, 111]
+        );
+        assert_eq!(bob_b.execute_update(copy.into(), None).await?, 1);
+        assert_eq!(
+            values_for_sql(&mut bob_b, select).await?,
+            [73, 99, 100, 222]
+        );
+
+        let bob_request = "c077575d-241f-4c2c-b1fc-31fa53c1ef17";
+        bob_a.set_header("erica-request-id", bob_request);
+        grant.store(3, Ordering::SeqCst); // Destination INSERT, not SELECT.
+        let hidden_source = "INSERT INTO erica.public.orders SELECT value FROM erica.public.staging_orders WHERE EXISTS (SELECT 1 FROM erica.public.orders)";
+        expect_code(
+            bob_a.execute_update(hidden_source.into(), None).await,
+            Code::InvalidArgument,
+        )?;
+        let search = "INSERT INTO erica.public.orders SELECT value FROM fts_search('erica.public.staging_orders', 'x')";
+        expect_code(
+            bob_a.execute_update(search.into(), None).await,
+            Code::Unimplemented,
+        )?;
+        let view = "SELECT value FROM erica.public.staging_view";
+        assert_eq!(values_for_sql(&mut alice, view).await?, [111]);
+        expect_code(
+            alice
+                .execute_update(format!("INSERT INTO erica.public.orders {view}"), None)
+                .await,
+            Code::InvalidArgument,
+        )?;
+        let system =
+            "INSERT INTO erica.public.orders SELECT count(*) FROM information_schema.tables";
+        expect_code(
+            alice.execute_update(system.into(), None).await,
+            Code::Unimplemented,
+        )?;
+        let cte_copy = "INSERT INTO erica.public.orders WITH batch_rows AS (SELECT value FROM erica.public.staging_orders) SELECT value FROM batch_rows";
+        assert_eq!(bob_a.execute_update(cte_copy.into(), None).await?, 1);
+        grant.store(2, Ordering::SeqCst);
+        expect_code(
+            bob_a.execute_update(cte_copy.into(), None).await,
+            Code::InvalidArgument,
+        )?;
+        assert_eq!(
+            values_for_sql(&mut alice, select).await?,
+            [41, 99, 100, 101, 111, 111]
+        );
+    } else {
+        expect_code(
+            alice.execute_update(copy.into(), None).await,
+            Code::Unimplemented,
+        )?;
+    }
+    for (dir, count) in [
+        (journal_a, if insert_select { 4 } else { 2 }),
+        (journal_b, if insert_select { 2 } else { 1 }),
+    ] {
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("operations.json"))?)?;
+        let operations = ledger["operations"].as_object().unwrap();
+        assert_eq!(operations.len(), count);
+        assert!(operations.values().all(|op| op["state"] == "committed"));
+    }
+    services.shutdown().await;
+    Ok(())
+}
+
+async fn seed_orders(
+    root: &Path,
+    scope: &str,
+    value: i64,
+    owner: Uuid,
+) -> Result<(Arc<LanceCatalog>, Uuid, Uuid, Uuid)> {
+    std::fs::create_dir(root)?;
+    let root = root.to_str().unwrap();
+    let catalog = Arc::new(LanceCatalog::open_scoped(root, scope, Default::default()).await?);
+    let owned = || NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let (database, schema) = (owned(), owned());
+    for (path, identity) in [(vec!["erica"], database), (vec!["erica", "public"], schema)] {
+        lance::publish_catalog_change(
+            &lance::prepare_catalog_write(root).await?,
+            &CatalogChange::CreateOwnedNamespace {
+                path: path.into_iter().map(String::from).collect(),
+                if_not_exists: false,
+                identity,
+            },
+            None,
+            Default::default(),
+        )
+        .await?;
+    }
+    let table = seed_int_table(Path::new(root), "orders", value, owner).await?;
+    Ok((catalog, database.id, schema.id, table))
+}
+
+async fn seed_int_table(root: &Path, name: &str, value: i64, owner: Uuid) -> Result<Uuid> {
+    let root = root.to_str().unwrap();
+    let table = NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let batch =
+        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![value])) as _)])?;
+    let batch_schema = batch.schema();
+    lance::publish_catalog_change(
+        &lance::prepare_catalog_write(root).await?,
+        &CatalogChange::CreateOwnedTable {
+            path: ["erica", "public", name].map(String::from).to_vec(),
+            if_not_exists: false,
+            identity: table,
+        },
+        Some(Box::new(RecordBatchIterator::new(
+            [Ok(batch)],
+            batch_schema,
+        ))),
+        Default::default(),
+    )
+    .await?;
+    Ok(table.id)
+}
+
+struct LocalScopes([(&'static str, PathBuf); 2]);
+
+#[tonic::async_trait]
+impl ScanStorageResolver for LocalScopes {
+    async fn resolve(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        let path = Path::new(uri.strip_prefix("file://").unwrap_or(uri));
+        self.0
+            .iter()
+            .any(|(name, root)| *name == scope && path.starts_with(root))
+            .then_some(ScanStorage::Local)
+    }
+
+    async fn resolve_append(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        self.resolve(scope, uri).await
+    }
+}
+
+async fn check_scoped_sessions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let (catalog_a, [database_a, public_a, orders_a, payroll_a, summary_a]) =
+        seed(&a, "a", "payroll", 41, ALICE_ID).await?;
+    let (catalog_b, _) = seed(&b, "b", "only_b", 73, BOB_ID).await?;
+    let (mut services, scheduler_port) = cluster(
+        root.path(),
+        ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([("a", a), ("b", b)])),
+    )
+    .await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let journal_a = root.path().join("journal-a");
+    let journal_b = root.path().join("journal-b");
+    let mut config = ScopedReadConfig::new(passwords(root.path())?, tls)
+        .with_local_write_journal("a", catalog_a.clone(), &journal_a)
+        .with_local_write_journal("b", catalog_b.clone(), &journal_b);
+    config.scheduler = format!("df://127.0.0.1:{scheduler_port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    config.execution_timeout = Duration::from_secs(15);
+    let revoked = Arc::new(AtomicBool::new(false));
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let bob_access = Arc::new(AtomicU8::new(0));
+    let policy_bob = bob_access.clone();
+    let payroll_grant = Arc::new(AtomicBool::new(false));
+    let check_payroll = payroll_grant.clone();
+    let summary_grant = Arc::new(AtomicBool::new(false));
+    let check_summary = summary_grant.clone();
+    let select_revoked = revoked.clone();
+    let check_revoked = revoked.clone();
+    let check_unavailable = unavailable.clone();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        ExecutionExtensions::new(),
+        move |caller: ExtensionCaller, requested: String| {
+            let catalog = match (caller.principal(), requested.as_str()) {
+                (Some("alice"), "a") if !select_revoked.load(Ordering::SeqCst) => {
+                    Some((catalog_a.clone(), ALICE_ID))
+                }
+                (Some("bob"), "a") => Some((catalog_a.clone(), BOB_ID)),
+                (Some("bob"), "b") => Some((catalog_b.clone(), BOB_ID)),
+                _ => None,
+            };
+            async move { Ok(catalog) }
+        },
+        move |caller: ExtensionCaller, bound: String| {
+            let decision = match (caller.principal(), bound.as_str()) {
+                (Some("alice"), "a") if check_unavailable.load(Ordering::SeqCst) => {
+                    Err(anyhow::anyhow!("private host error"))
+                }
+                (Some("alice"), "a") => Ok((!check_revoked.load(Ordering::SeqCst))
+                    .then_some(ScopedReadAccess::new(ALICE_ID))),
+                (Some("bob"), "b") => Ok(Some(ScopedReadAccess::new(BOB_ID))),
+                (Some("bob"), "a") => {
+                    let access = ScopedReadAccess::new(BOB_ID);
+                    let access = match policy_bob.load(Ordering::SeqCst) {
+                        0 => access.with_usage(database_a).with_usage(public_a),
+                        1 => access
+                            .with_usage(database_a)
+                            .with_usage(public_a)
+                            .with_select(orders_a),
+                        2 => access.with_select(orders_a),
+                        // Simulate the host remapping Bob's login after he logged in.
+                        _ => ScopedReadAccess::new(ALICE_ID),
+                    };
+                    let access = if check_payroll.load(Ordering::SeqCst) {
+                        access.with_select(payroll_a)
+                    } else {
+                        access
+                    };
+                    let access = if check_summary.load(Ordering::SeqCst) {
+                        access.with_select(summary_a)
+                    } else {
+                        access
+                    };
+                    Ok(Some(access))
+                }
+                _ => Ok(None),
+            };
+            async move { decision }
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    assert!(journal_a.join("operations.json").is_file());
+    assert!(journal_b.join("operations.json").is_file());
+    services.spawn(frontend.serve(std::future::pending()));
+
+    let mut flight = FlightServiceClient::new(endpoint.connect().await?);
+    for (password, headers, code) in [
+        (ALICE_PASSWORD, &[][..], Code::InvalidArgument),
+        (ALICE_PASSWORD, &["a", "b"][..], Code::InvalidArgument),
+        (ALICE_PASSWORD, &["b"][..], Code::PermissionDenied),
+        ("wrong-password", &["a"][..], Code::Unauthenticated),
+    ] {
+        let mut request = tonic::Request::new(futures::stream::empty::<HandshakeRequest>());
+        let basic = STANDARD.encode(format!("alice:{password}"));
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Basic {basic}").parse()?);
+        for header in headers {
+            request
+                .metadata_mut()
+                .append(WAREHOUSE_HEADER, header.parse()?);
+        }
+        expect_code(
+            flight.handshake(request).await.map_err(FlightError::from),
+            code,
+        )?;
+    }
+    let mut alice = Client::new(endpoint.connect().await?);
+    alice.set_header(WAREHOUSE_HEADER, "a");
+    alice.handshake("alice", ALICE_PASSWORD).await?;
+    let mut bob = Client::new(endpoint.connect().await?);
+    bob.set_header(WAREHOUSE_HEADER, "b");
+    bob.handshake("bob", BOB_PASSWORD).await?;
+
+    // A later request may carry any header, but the session cannot switch catalogs.
+    alice.set_header(WAREHOUSE_HEADER, "b");
+    let (a_ticket, b_ticket) = tokio::try_join!(
+        issue(&mut alice, "SELECT value FROM erica.public.orders"),
+        issue(&mut bob, "SELECT value FROM erica.public.orders"),
+    )?;
+    rejected(&mut bob, &a_ticket, Code::NotFound).await?;
+    rejected(&mut alice, &b_ticket, Code::NotFound).await?;
+    let (a_values, b_values) =
+        tokio::try_join!(values(&mut alice, &a_ticket), values(&mut bob, &b_ticket))?;
+    assert_eq!(a_values, [41]);
+    assert_eq!(b_values, [73]);
+
+    for (client, own, other) in [
+        (&mut alice, "payroll", "only_b"),
+        (&mut bob, "only_b", "payroll"),
+    ] {
+        expect_code(
+            client
+                .execute(format!("SELECT value FROM erica.public.{other}"), None)
+                .await,
+            Code::InvalidArgument,
+        )?;
+        assert_eq!(
+            values_for_sql(client, &format!("SELECT value FROM erica.public.{own}"))
+                .await?
+                .len(),
+            1
+        );
+        let schemas = client
+            .get_db_schemas(CommandGetDbSchemas {
+                catalog: Some("erica".into()),
+                ..Default::default()
+            })
+            .await?;
+        let all_schemas =
+            text_column(client, schemas.endpoint[0].ticket.clone().unwrap(), 1).await?;
+        assert!(
+            all_schemas.iter().any(|name| name == own),
+            "{all_schemas:?}"
+        );
+        assert!(
+            !all_schemas.iter().any(|name| name == other),
+            "{all_schemas:?}"
+        );
+        let tables = client
+            .get_tables(CommandGetTables {
+                catalog: Some("erica".into()),
+                table_types: vec!["TABLE".into()],
+                ..Default::default()
+            })
+            .await?;
+        let names = text_column(client, tables.endpoint[0].ticket.clone().unwrap(), 2).await?;
+        let mut expected = [own, "orders"];
+        expected.sort();
+        assert_eq!(names, expected);
+        let info = issue(client, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name").await?;
+        assert_eq!(text_column(client, info, 0).await?, expected);
+    }
+
+    // Same warehouse, same database/schema USAGE, but no table privilege.
+    let mut bob_a = Client::new(endpoint.connect().await?);
+    bob_a.set_header(WAREHOUSE_HEADER, "a");
+    bob_a.handshake("bob", BOB_PASSWORD).await?;
+    let payroll = "SELECT value FROM erica.public.payroll";
+    let orders = "SELECT value FROM erica.public.orders";
+    assert_eq!(values_for_sql(&mut alice, payroll).await?, [41]);
+    expect_code(
+        bob_a.execute(payroll.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    expect_code(
+        bob_a.prepare(payroll.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    assert!(public_tables(&mut bob_a).await?.is_empty());
+    assert!(sql_public_tables(&mut bob_a).await?.is_empty());
+    check_scoped_fts(&mut alice, &mut bob_a, &mut bob, &payroll_grant).await?;
+    check_scoped_vector(&mut alice, &mut bob_a, &mut bob, &payroll_grant).await?;
+    check_scoped_views(
+        &mut alice,
+        &mut bob_a,
+        &mut bob,
+        &payroll_grant,
+        &summary_grant,
+    )
+    .await?;
+
+    bob_access.store(1, Ordering::SeqCst);
+    assert_eq!(public_tables(&mut bob_a).await?, ["orders"]);
+    assert_eq!(sql_public_tables(&mut bob_a).await?, ["orders"]);
+    assert_eq!(values_for_sql(&mut bob_a, orders).await?, [41]);
+    expect_code(
+        bob_a.execute(payroll.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    let statement_ticket = issue(&mut bob_a, orders).await?;
+    let metadata = bob_a
+        .get_tables(CommandGetTables {
+            catalog: Some("erica".into()),
+            ..Default::default()
+        })
+        .await?
+        .endpoint[0]
+        .ticket
+        .clone()
+        .unwrap();
+    let mut bob_prepared = bob_a.prepare(orders.into(), None).await?;
+    bob_access.store(0, Ordering::SeqCst);
+    rejected(&mut bob_a, &statement_ticket, Code::PermissionDenied).await?;
+    rejected(&mut bob_a, &metadata, Code::PermissionDenied).await?;
+    expect_code(bob_prepared.execute().await, Code::PermissionDenied)?;
+    // A table SELECT grant alone is insufficient without ancestor USAGE.
+    bob_access.store(2, Ordering::SeqCst);
+    expect_code(
+        bob_a.execute(orders.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    assert!(public_tables(&mut bob_a).await?.is_empty());
+    bob_access.store(3, Ordering::SeqCst);
+    expect_code(
+        bob_a.execute(payroll.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    expect_code(bob_a.get_catalogs().await, Code::Unauthenticated)?;
+    assert_eq!(values_for_sql(&mut bob, orders).await?, [73]);
+
+    let mut prepared = alice
+        .prepare("SELECT value FROM erica.public.orders".into(), None)
+        .await?;
+    let result = prepared.execute().await?;
+    assert_eq!(
+        values(&mut alice, result.endpoint[0].ticket.as_ref().unwrap()).await?,
+        [41]
+    );
+    alice.set_header("erica-request-id", "24bfe5ae-40b3-4a44-a3ff-987a42640bd7");
+    expect_code(
+        alice
+            .execute_update("INSERT INTO erica.public.orders VALUES (99)".into(), None)
+            .await,
+        Code::PermissionDenied,
+    )?;
+    expect_code(
+        alice
+            .execute("SELECT * FROM system.write_operations".into(), None)
+            .await,
+        Code::InvalidArgument,
+    )?;
+    for directory in [journal_a, journal_b] {
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("operations.json"))?)?;
+        assert_eq!(ledger["operations"], serde_json::json!({}));
+    }
+    expect_code(
+        alice
+            .prepare("DROP TABLE erica.public.orders".into(), None)
+            .await,
+        Code::InvalidArgument,
+    )?;
+    assert_eq!(
+        values_for_sql(&mut alice, "SELECT value FROM erica.public.orders").await?,
+        [41]
+    );
+
+    let sql = "SELECT value FROM erica.public.orders";
+    let retryable_ticket = issue(&mut alice, sql).await?;
+    let revoked_ticket = issue(&mut alice, sql).await?;
+    unavailable.store(true, Ordering::SeqCst);
+    match alice.do_get(retryable_ticket.clone()).await {
+        Err(FlightError::Tonic(status)) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert!(!status.message().contains("private host error"));
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => anyhow::bail!("ticket was admitted while the access check was unavailable"),
+    }
+    unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(values(&mut alice, &retryable_ticket).await?, [41]);
+
+    revoked.store(true, Ordering::SeqCst);
+    // The first request to observe denial cannot use a previously issued ticket.
+    rejected(&mut alice, &revoked_ticket, Code::PermissionDenied).await?;
+    expect_code(alice.execute(sql.into(), None).await, Code::Unauthenticated)?;
+    expect_code(alice.get_catalogs().await, Code::Unauthenticated)?;
+    expect_code(prepared.execute().await, Code::Unauthenticated)?;
+    assert_eq!(values_for_sql(&mut bob, sql).await?, [73]);
+
+    // Regrant allows a fresh login, not reuse of the revoked token or ticket.
+    revoked.store(false, Ordering::SeqCst);
+    rejected(&mut alice, &revoked_ticket, Code::Unauthenticated).await?;
+    let mut new_alice = Client::new(endpoint.connect().await?);
+    new_alice.set_header(WAREHOUSE_HEADER, "a");
+    new_alice.handshake("alice", ALICE_PASSWORD).await?;
+    rejected(&mut new_alice, &revoked_ticket, Code::NotFound).await?;
+    assert_eq!(values_for_sql(&mut new_alice, sql).await?, [41]);
+    services.shutdown().await;
+    Ok(())
+}
+
+async fn check_scoped_fts(
+    alice: &mut Client,
+    bob_a: &mut Client,
+    bob_b: &mut Client,
+    payroll_grant: &AtomicBool,
+) -> Result<()> {
+    let payroll = "SELECT value FROM fts_search('erica.public.payroll','body','salary')";
+    assert_eq!(values_for_sql(alice, payroll).await?, [41]);
+    let nested = format!("WITH hits AS ({payroll}) SELECT value FROM hits");
+    assert_eq!(values_for_sql(alice, &nested).await?, [41]);
+    expect_code(
+        bob_a.execute(payroll.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    expect_code(
+        bob_b.execute(payroll.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    expect_code(
+        alice
+            .execute(
+                "SELECT * FROM fts_indexes('erica.public.payroll')".into(),
+                None,
+            )
+            .await,
+        Code::InvalidArgument,
+    )?;
+
+    let orders = "SELECT value FROM fts_search('erica.public.orders','body','salary')";
+    assert_eq!(values_for_sql(alice, orders).await?, [41]);
+    assert_eq!(values_for_sql(bob_b, orders).await?, [73]);
+
+    payroll_grant.store(true, Ordering::SeqCst);
+    assert_eq!(values_for_sql(bob_a, payroll).await?, [41]);
+    let ticket = issue(bob_a, payroll).await?;
+    let mut prepared = bob_a.prepare(payroll.into(), None).await?;
+    let info = prepared.execute().await?;
+    assert_eq!(
+        values(bob_a, info.endpoint[0].ticket.as_ref().unwrap()).await?,
+        [41]
+    );
+    payroll_grant.store(false, Ordering::SeqCst);
+    rejected(bob_a, &ticket, Code::PermissionDenied).await?;
+    expect_code(prepared.execute().await, Code::PermissionDenied)?;
+    assert_eq!(values_for_sql(alice, payroll).await?, [41]);
+    Ok(())
+}
+
+async fn check_scoped_vector(
+    alice: &mut Client,
+    bob_a: &mut Client,
+    bob_b: &mut Client,
+    payroll_grant: &AtomicBool,
+) -> Result<()> {
+    for search in ["vector_search", "vector_search_ann"] {
+        let options = if search == "vector_search_ann" {
+            ",'l2',1"
+        } else {
+            ""
+        };
+        let query = |table| {
+            format!(
+            "SELECT value FROM {search}('erica.public.{table}','embedding',[1,0]{options}) ORDER BY _distance LIMIT 1"
+        )
+        };
+        let payroll = query("payroll");
+        let orders = query("orders");
+        assert_eq!(values_for_sql(alice, &payroll).await?, [41]);
+        assert_eq!(values_for_sql(alice, &orders).await?, [41]);
+        assert_eq!(values_for_sql(bob_b, &orders).await?, [73]);
+        expect_code(
+            bob_a.execute(payroll.clone(), None).await,
+            Code::InvalidArgument,
+        )?;
+        expect_code(
+            bob_b.execute(payroll.clone(), None).await,
+            Code::InvalidArgument,
+        )?;
+
+        payroll_grant.store(true, Ordering::SeqCst);
+        let mut prepared = bob_a.prepare(payroll.clone(), None).await?;
+        let info = prepared.execute().await?;
+        assert_eq!(
+            values(bob_a, info.endpoint[0].ticket.as_ref().unwrap()).await?,
+            [41]
+        );
+        let ticket = issue(bob_a, &payroll).await?;
+        payroll_grant.store(false, Ordering::SeqCst);
+        rejected(bob_a, &ticket, Code::PermissionDenied).await?;
+        expect_code(prepared.execute().await, Code::PermissionDenied)?;
+        expect_code(bob_a.execute(payroll, None).await, Code::InvalidArgument)?;
+    }
+    expect_code(
+        alice
+            .execute(
+                "SELECT * FROM vector_indexes('erica.public.payroll')".into(),
+                None,
+            )
+            .await,
+        Code::InvalidArgument,
+    )?;
+    let mixed = "SELECT f.value FROM fts_search('erica.public.orders','body','salary') f \
+        JOIN vector_search('erica.public.orders','embedding',[1,0]) v ON f.value = v.value";
+    assert_eq!(values_for_sql(alice, mixed).await?, [41]);
+    assert_eq!(values_for_sql(bob_b, mixed).await?, [73]);
+    Ok(())
+}
+
+async fn check_scoped_views(
+    alice: &mut Client,
+    bob_a: &mut Client,
+    bob_b: &mut Client,
+    payroll_grant: &AtomicBool,
+    summary_grant: &AtomicBool,
+) -> Result<()> {
+    let payroll = "SELECT value FROM erica.public.payroll_summary";
+    let orders = "SELECT value FROM erica.public.orders_summary";
+    assert_eq!(values_for_sql(alice, payroll).await?, [41]);
+    assert_eq!(values_for_sql(alice, orders).await?, [41]);
+    assert_eq!(values_for_sql(bob_b, orders).await?, [73]);
+    expect_code(
+        alice
+            .execute(
+                "SELECT value FROM erica.public.mismatched_summary".into(),
+                None,
+            )
+            .await,
+        Code::InvalidArgument,
+    )?;
+    expect_code(
+        bob_b.execute(payroll.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    let types = alice.get_table_types().await?;
+    assert!(
+        text_column(alice, types.endpoint[0].ticket.clone().unwrap(), 0)
+            .await?
+            .contains(&"VIEW".into())
+    );
+    assert_eq!(
+        visible_views(alice).await?,
+        ["orders_summary", "payroll_summary"]
+    );
+    assert_eq!(
+        visible_views(bob_b).await?,
+        ["only_b_summary", "orders_summary"]
+    );
+
+    assert_eq!(values_for_sql(alice,
+        "SELECT COUNT(*) FROM information_schema.views WHERE table_name = 'payroll_summary' AND definition IS NULL"
+    ).await?, [1]);
+    expect_code(
+        alice
+            .execute_update("DROP VIEW erica.public.payroll_summary".into(), None)
+            .await,
+        Code::PermissionDenied,
+    )?;
+
+    // Either grant alone is insufficient.
+    for (has_view, has_table) in [(true, false), (false, true)] {
+        summary_grant.store(has_view, Ordering::SeqCst);
+        payroll_grant.store(has_table, Ordering::SeqCst);
+        expect_code(
+            bob_a.execute(payroll.into(), None).await,
+            Code::InvalidArgument,
+        )?;
+        assert!(visible_views(bob_a).await?.is_empty());
+    }
+    summary_grant.store(true, Ordering::SeqCst);
+    let mut prepared = bob_a.prepare(payroll.into(), None).await?;
+    let info = prepared.execute().await?;
+    assert_eq!(
+        values(bob_a, info.endpoint[0].ticket.as_ref().unwrap()).await?,
+        [41]
+    );
+    let ticket = issue(bob_a, payroll).await?;
+    let metadata = view_ticket(bob_a).await?;
+    assert_eq!(visible_views(bob_a).await?, ["payroll_summary"]);
+
+    payroll_grant.store(false, Ordering::SeqCst);
+    rejected(bob_a, &ticket, Code::PermissionDenied).await?;
+    rejected(bob_a, &metadata, Code::PermissionDenied).await?;
+    expect_code(prepared.execute().await, Code::PermissionDenied)?;
+    assert!(visible_views(bob_a).await?.is_empty());
+    summary_grant.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+async fn view_ticket(client: &mut Client) -> Result<Ticket> {
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: Some("erica".into()),
+            db_schema_filter_pattern: Some("public".into()),
+            table_types: vec!["VIEW".into()],
+            ..Default::default()
+        })
+        .await?;
+    Ok(info.endpoint[0].ticket.clone().unwrap())
+}
+
+async fn visible_views(client: &mut Client) -> Result<Vec<String>> {
+    let flight = view_ticket(client).await?;
+    let flight = text_column(client, flight, 2).await?;
+    let sql = issue(client, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'VIEW' ORDER BY table_name").await?;
+    assert_eq!(text_column(client, sql, 0).await?, flight);
+    Ok(flight)
+}
+
+fn expect_code<T>(result: Result<T, FlightError>, expected: Code) -> Result<()> {
+    match result {
+        Err(FlightError::Tonic(status)) if status.code() == expected => Ok(()),
+        Err(error) => Err(error).context(format!("expected Flight SQL {expected:?}")),
+        Ok(_) => anyhow::bail!("unexpected Flight SQL success; expected {expected:?}"),
+    }
+}
+
+async fn public_tables(client: &mut Client) -> Result<Vec<String>> {
+    let info = client
+        .get_tables(CommandGetTables {
+            catalog: Some("erica".into()),
+            db_schema_filter_pattern: Some("public".into()),
+            ..Default::default()
+        })
+        .await?;
+    text_column(client, info.endpoint[0].ticket.clone().unwrap(), 2).await
+}
+
+async fn sql_public_tables(client: &mut Client) -> Result<Vec<String>> {
+    let ticket = issue(client, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name").await?;
+    text_column(client, ticket, 0).await
+}
+
+const ALICE_ID: Uuid = Uuid::from_u128(1);
+const BOB_ID: Uuid = Uuid::from_u128(2);
+
+async fn seed(
+    root: &Path,
+    scope: &str,
+    exclusive: &str,
+    value: i64,
+    owner: Uuid,
+) -> Result<(Arc<LanceCatalog>, [Uuid; 5])> {
+    std::fs::create_dir(root)?;
+    let root = root.to_str().unwrap();
+    let catalog = Arc::new(LanceCatalog::open_scoped(root, scope, Default::default()).await?);
+    let owned = || NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let database = owned();
+    let public = owned();
+    let orders = owned();
+    for (path, identity) in [
+        (vec!["erica"], database),
+        (vec!["erica", "public"], public),
+        (vec!["erica", exclusive], owned()),
+    ] {
+        let intent = lance::prepare_catalog_write(root).await?;
+        lance::publish_catalog_change(
+            &intent,
+            &CatalogChange::CreateOwnedNamespace {
+                path: path.into_iter().map(String::from).collect(),
+                if_not_exists: false,
+                identity,
+            },
+            None,
+            Default::default(),
+        )
+        .await?;
+    }
+    let exclusive_table = owned();
+    for (name, identity) in [("orders", orders), (exclusive, exclusive_table)] {
+        let embedding = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), Some(0.0)])],
+            2,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, false),
+            Field::new("body", DataType::Utf8, false),
+            Field::new("embedding", embedding.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![value])),
+                Arc::new(StringArray::from(vec!["salary statement"])),
+                Arc::new(embedding),
+            ],
+        )?;
+        let intent = lance::prepare_catalog_write(root).await?;
+        lance::publish_catalog_change(
+            &intent,
+            &CatalogChange::CreateOwnedTable {
+                path: ["erica", "public", name].map(String::from).to_vec(),
+                if_not_exists: false,
+                identity,
+            },
+            Some(Box::new(RecordBatchIterator::new([Ok(batch)], schema))),
+            Default::default(),
+        )
+        .await?;
+    }
+    // Provision indexes outside the read-only frontend, on disposable local data.
+    let fixture = LanceCatalog::open(root).await?;
+    let ctx = SessionContext::new();
+    for name in ["orders", exclusive] {
+        let table = fixture.table(name).await?;
+        let index = lance::FtsTable::create_vector(
+            &table,
+            "embedding".into(),
+            "fixture_vector".into(),
+            1,
+            "l2".into(),
+        )?;
+        ctx.read_table(Arc::new(index))?.collect().await?;
+    }
+    let exclusive_view = owned();
+    for (name, base, dependency, identity) in [
+        ("orders_summary".to_owned(), "orders", "orders", owned()),
+        (
+            format!("{exclusive}_summary"),
+            exclusive,
+            exclusive,
+            exclusive_view,
+        ),
+        (
+            "mismatched_summary".to_owned(),
+            exclusive,
+            "orders",
+            owned(),
+        ),
+    ] {
+        let intent = lance::prepare_catalog_write(root).await?;
+        lance::publish_catalog_change(
+            &intent,
+            &CatalogChange::CreateView {
+                path: vec!["erica".into(), "public".into(), name],
+                definition: lance::ViewDefinition {
+                    query: format!("SELECT value FROM erica.public.{base}"),
+                    dependencies: [["erica", "public", dependency].map(String::from).to_vec()]
+                        .into(),
+                    root_resolution: true,
+                    identity: Some(identity),
+                },
+            },
+            None,
+            Default::default(),
+        )
+        .await?;
+    }
+    Ok((
+        catalog,
+        [
+            database.id,
+            public.id,
+            orders.id,
+            exclusive_table.id,
+            exclusive_view.id,
+        ],
+    ))
+}
+
+async fn cluster(
+    root: &Path,
+    worker_extensions: ExecutionExtensions,
+) -> Result<(tokio::task::JoinSet<Result<()>>, u16)> {
+    let [scheduler_port, port, grpc_port] = reserve_ports()?;
+    // A JoinSet aborts all services even if an assertion fails or we time out.
+    let mut services = tokio::task::JoinSet::new();
+    services.spawn(start_scheduler(
+        SchedulerConfig {
+            bind_port: scheduler_port,
+            ..Default::default()
+        },
+        ExecutionExtensions::new(),
+    ));
+    while tokio::net::TcpStream::connect(("127.0.0.1", scheduler_port))
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let shuffle = root.join("shuffle");
+    std::fs::create_dir(&shuffle)?;
+    services.spawn(start_executor(
+        ExecutorProcessConfig {
+            scheduler_host: "127.0.0.1".into(),
+            scheduler_port,
+            port,
+            grpc_port,
+            external_host: Some("127.0.0.1".into()),
+            concurrent_tasks: 2,
+            work_dir: Some(shuffle.to_str().unwrap().into()),
+            ..Default::default()
+        },
+        worker_extensions,
+    ));
+    Ok((services, scheduler_port))
+}
+
+const ALICE_PASSWORD: &str = "fixture-password-for-alice";
+const BOB_PASSWORD: &str = "fixture-password-for-bob";
+
+fn passwords(root: &Path) -> Result<PathBuf> {
+    let auth = root.join("passwords");
+    // NamedTempFile is private by default, as the password-file loader requires.
+    let file = tempfile::NamedTempFile::new_in(root)?;
+    std::fs::write(
+        file.path(),
+        format!(
+            "alice {}\nbob {}\n",
+            password_verifier(ALICE_PASSWORD.as_bytes())?,
+            password_verifier(BOB_PASSWORD.as_bytes())?,
+        ),
+    )?;
+    file.persist(&auth)?;
+    Ok(auth)
+}
+
+fn endpoint(frontend: &FrontendServer, ca: Vec<u8>) -> Result<Endpoint> {
+    Ok(
+        Endpoint::from_shared(format!("https://{}", frontend.local_addr()?))?.tls_config(
+            ClientTlsConfig::new()
+                .domain_name("localhost")
+                .ca_certificate(Certificate::from_pem(ca)),
+        )?,
+    )
+}
+
+fn reserve_ports() -> Result<[u16; 3]> {
+    let listeners = [
+        TcpListener::bind(("127.0.0.1", 0))?,
+        TcpListener::bind(("127.0.0.1", 0))?,
+        TcpListener::bind(("127.0.0.1", 0))?,
+    ];
+    let [scheduler, flight, grpc] = listeners;
+    Ok([
+        scheduler.local_addr()?.port(),
+        flight.local_addr()?.port(),
+        grpc.local_addr()?.port(),
+    ])
+}
+
+fn test_tls(root: &Path) -> Result<FrontendTls> {
+    let cert = root.join("localhost.pem");
+    let key = root.join("localhost-key.pem");
+    let output = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
+            "-keyout",
+        ])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output()
+        .context("invoke openssl for the TLS fixture")?;
+    ensure!(
+        output.status.success(),
+        "openssl failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(FrontendTls { cert, key })
+}
+
+async fn login(endpoint: &Endpoint, user: &str, password: &str) -> Result<Client> {
+    let mut client = Client::new(endpoint.connect().await?);
+    client.handshake(user, password).await?;
+    Ok(client)
+}
+
+async fn issue(client: &mut Client, sql: &str) -> Result<Ticket> {
+    let info = client.execute(sql.into(), None).await?;
+    let [endpoint] = info.endpoint.as_slice() else {
+        anyhow::bail!("expected one frontend result endpoint")
+    };
+    assert!(
+        endpoint.location.is_empty(),
+        "Flight SQL advertised a backend address"
+    );
+    endpoint
+        .ticket
+        .clone()
+        .context("missing Flight SQL query ticket")
+}
+
+async fn rejected(client: &mut Client, ticket: &Ticket, expected: Code) -> Result<()> {
+    match client.do_get(ticket.clone()).await {
+        Err(FlightError::Tonic(status)) if status.code() == expected => Ok(()),
+        Err(error) => Err(error).context(format!("expected Flight SQL {expected:?}")),
+        Ok(_) => anyhow::bail!("unexpectedly accepted a result ticket; expected {expected:?}"),
+    }
+}
+
+async fn values_for_sql(client: &mut Client, sql: &str) -> Result<Vec<i64>> {
+    let ticket = issue(client, sql).await?;
+    values(client, &ticket).await
+}
+
+async fn text_column(client: &mut Client, ticket: Ticket, column: usize) -> Result<Vec<String>> {
+    let batches: Vec<_> = client.do_get(ticket).await?.try_collect().await?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(column)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .flatten()
+                .map(str::to_owned)
+        })
+        .collect())
+}
+
+async fn values(client: &mut Client, ticket: &Ticket) -> Result<Vec<i64>> {
+    let batches: Vec<_> = client.do_get(ticket.clone()).await?.try_collect().await?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect())
+}

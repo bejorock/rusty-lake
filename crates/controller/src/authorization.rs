@@ -7,7 +7,9 @@ mod store;
 
 pub(crate) use command::{parse, Change, Grantee, Privilege, Resource, RoleChange};
 pub(crate) use policy::{drop_user, role_change, Access};
+mod scoped;
 pub use read_policy::{WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind};
+pub use scoped::ScopedReadAccess;
 pub(crate) use store::Principal;
 
 pub(crate) const ADMIN: &str = "lakehouse_admin";

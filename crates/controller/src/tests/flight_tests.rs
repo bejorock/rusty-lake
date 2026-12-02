@@ -11,22 +11,24 @@ pub(crate) async fn service() -> (tempfile::TempDir, SqlService) {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::configuration::App {
         scheduler: "unused".into(),
-        catalog: std::sync::Arc::new(
-            lance::LanceCatalog::open(dir.path().to_str().unwrap())
-                .await
-                .unwrap(),
-        ),
+        fixed: Some(crate::configuration::FixedWarehouse {
+            catalog: std::sync::Arc::new(
+                lance::LanceCatalog::open(dir.path().to_str().unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            journal: std::sync::Arc::new(
+                crate::control::Journal::open(
+                    &dir.path().join("journal"),
+                    dir.path().to_str().unwrap(),
+                )
+                .unwrap()
+                .into(),
+            ),
+        }),
         max_upload_bytes: 1024,
         execution_timeout: std::time::Duration::from_secs(5),
         extensions: crate::QueryExtensions::default(),
-        journal: std::sync::Arc::new(
-            crate::control::Journal::open(
-                &dir.path().join("journal"),
-                dir.path().to_str().unwrap(),
-            )
-            .unwrap()
-            .into(),
-        ),
     };
     (dir, SqlService::new(app))
 }
@@ -91,6 +93,7 @@ async fn other_sessions_cannot_read_or_consume_flight_handles() {
         request.extensions_mut().insert(Caller {
             principal: Some("alice".into()),
             session: Some([session; 32]),
+            ..Default::default()
         });
         request
     }

@@ -39,7 +39,7 @@ impl SqlService {
         let sources = async {
             self.app
                 .extensions
-                .check_catalog_names(&self.app.catalog)
+                .check_catalog_names(self.catalog(caller)?)
                 .await?;
             self.app
                 .extensions

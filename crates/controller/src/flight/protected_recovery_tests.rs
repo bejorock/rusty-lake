@@ -55,6 +55,7 @@ async fn login(auth: &Arc<Auth>, name: &str, id: uuid::Uuid) -> Caller {
     Caller {
         principal: Some(format!("account:{id}").into()),
         session: Some(Sha256::digest(token.as_bytes()).into()),
+        ..Default::default()
     }
 }
 
@@ -136,10 +137,12 @@ async fn protected_reads_wait_for_catalog_recovery() {
     let next = login(&auth, "next_owner", next_id).await;
     let service = SqlService::new(App {
         scheduler,
-        catalog: catalog.clone(),
+        fixed: Some(crate::configuration::FixedWarehouse {
+            catalog: catalog.clone(),
+            journal: journal.clone(),
+        }),
         max_upload_bytes: 1024,
         execution_timeout: Duration::from_secs(15),
-        journal: journal.clone(),
         extensions: crate::QueryExtensions::default(),
     })
     .with_auth(Some(auth))

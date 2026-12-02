@@ -8,7 +8,10 @@ use datafusion::{
     prelude::{SessionConfig, SessionContext},
 };
 use lance::{LanceCatalog, LanceProvider, ViewDefinition, ViewPath};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tonic::Status;
 
 fn bound_context(ctx: &SessionContext, path: &ViewPath, root_resolution: bool) -> SessionContext {
@@ -122,14 +125,29 @@ pub(crate) async fn register_referenced(
     root: &str,
     sql: &str,
 ) -> anyhow::Result<()> {
-    use std::collections::BTreeSet;
+    let statement = super::names::statement(ctx, sql)?;
+    let (missing, discover_all) = referenced_views(ctx, &statement)?;
+    if !discover_all && missing.is_empty() {
+        return Ok(());
+    }
+    let mut definitions = lance::view_definitions(root).await?;
+    if !discover_all {
+        definitions.retain(|path, _| missing.contains(path));
+    }
+    register(ctx, definitions, |path| missing.contains(path), true).await
+}
 
+/// Find view candidates not already in the base catalog. The flag indicates
+/// that an information schema query needs every admitted view for discovery.
+pub(crate) fn referenced_views(
+    ctx: &SessionContext,
+    statement: &datafusion::sql::parser::Statement,
+) -> anyhow::Result<(BTreeSet<ViewPath>, bool)> {
     let state = ctx.state();
     let config = state.config_options();
-    let statement = super::names::statement(ctx, sql)?;
     let mut missing = BTreeSet::new();
     let mut discover_all = false;
-    for reference in state.resolve_table_references(&statement)? {
+    for reference in state.resolve_table_references(statement)? {
         let name = reference.resolve(
             &config.catalog.default_catalog,
             &config.catalog.default_schema,
@@ -151,14 +169,7 @@ pub(crate) async fn register_referenced(
             }
         }
     }
-    if !discover_all && missing.is_empty() {
-        return Ok(());
-    }
-    let mut definitions = lance::view_definitions(root).await?;
-    if !discover_all {
-        definitions.retain(|path, _| missing.contains(path));
-    }
-    register(ctx, definitions, |path| missing.contains(path), true).await
+    Ok((missing, discover_all))
 }
 
 /// Compile selected definitions against one base-only catalog before registering
@@ -211,7 +222,7 @@ pub(crate) async fn register(
     Ok(())
 }
 
-async fn base_context(catalog: &Arc<LanceCatalog>) -> anyhow::Result<SessionContext> {
+pub(crate) async fn base_context(catalog: &Arc<LanceCatalog>) -> anyhow::Result<SessionContext> {
     let ctx = SessionContext::new_with_config(
         SessionConfig::new()
             .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA)

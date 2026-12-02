@@ -11,7 +11,8 @@ use datafusion::{
         parser::{DFParser, Statement},
         planner::object_name_to_table_reference,
         sqlparser::ast::{
-            Ident, ObjectName, Query, SetExpr, Statement as Ast, TableObject, Visit, Visitor,
+            Expr, Ident, ObjectName, Query, SetExpr, Statement as Ast, TableFactor, TableObject,
+            UnaryOperator, Value, Visit, Visitor,
         },
     },
 };
@@ -75,6 +76,108 @@ pub(crate) fn mutation_statement(sql: &str) -> Result<Statement, Status> {
     }
     crate::catalog::names::adapt(&mut statement).map_err(invalid)?;
     Ok(statement)
+}
+
+/// Classify scoped inserts before setting up any catalog. The SELECT branch
+/// still requires native read admission on the resolved source plan.
+pub(crate) fn scoped_insert_statement(
+    sql: &str,
+) -> Result<(Statement, lance::ObjectPath, ScopedInsertSource), Status> {
+    let statement = mutation_statement(sql)?;
+    let Statement::Statement(ast) = &statement else {
+        return Err(unsupported());
+    };
+    let Ast::Insert(insert) = ast.as_ref() else {
+        return Err(unsupported());
+    };
+    let (Some(query), TableObject::TableName(name)) = (&insert.source, &insert.table) else {
+        return Err(unsupported());
+    };
+    let path = lance::object_path(name).map_err(invalid)?;
+    let source = if literal_insert_source(query) {
+        ScopedInsertSource::Values
+    } else if select_body(&query.body) && !query.visit(&mut RejectTableFunctions).is_break() {
+        ScopedInsertSource::Select
+    } else {
+        return Err(unsupported());
+    };
+    Ok((statement, path, source))
+}
+
+pub(crate) enum ScopedInsertSource {
+    Values,
+    Select,
+}
+
+fn select_body(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(_) => true,
+        SetExpr::Query(query) => select_body(&query.body),
+        SetExpr::SetOperation { left, right, .. } => select_body(left) && select_body(right),
+        _ => false,
+    }
+}
+
+struct RejectTableFunctions;
+
+impl Visitor for RejectTableFunctions {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+        match table {
+            TableFactor::Table { args: Some(_), .. }
+            | TableFactor::Function { .. }
+            | TableFactor::TableFunction { .. } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        // CTEs and subqueries may use literal row expressions but must not
+        // contain a non-SELECT statement body, even if unused by the planner.
+        if select_body(&query.body) || literal_insert_source(query) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+}
+
+/// VALUES must have no query modifiers, function calls, or parameters.
+fn literal_insert_source(query: &Query) -> bool {
+    fn literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::Value(value) => !matches!(value.value, Value::Placeholder(_)),
+            Expr::TypedString(_) => true,
+            Expr::Nested(expr)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Plus | UnaryOperator::Minus,
+                expr,
+            } => literal(expr),
+            _ => false,
+        }
+    }
+    let Query {
+        with: None,
+        body,
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks,
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators,
+    } = query
+    else {
+        return false;
+    };
+    let SetExpr::Values(values) = body.as_ref() else {
+        return false;
+    };
+    locks.is_empty()
+        && pipe_operators.is_empty()
+        && values.rows.iter().all(|row| row.iter().all(literal))
 }
 
 /// Plain VALUES has no query source. VALUES containing a subquery does.

@@ -40,7 +40,7 @@ The setup guide explicitly assigns ports rather than using Ballista's raw defaul
 | Worker capacity | `--concurrent-tasks`, optional `--memory-pool-size` | Start with one task slot per worker; tune with measurements. This pool is not a cap on total process memory. |
 | Worker scratch | `--work-dir` | If supplied, create a distinct, writable directory for each worker before starting. Do not use the warehouse prefix as scratch. |
 
-Use a private network and reachable advertised addresses for a multi-host deployment. Do not advertise loopback to a process on another host. Internal endpoints and shuffle are not protected by Flight SQL user login. Use worker and scheduler logs and, if enabled, the **private** scheduler API (`/api/executors`, `/api/jobs`) for diagnosis. Treat job records as diagnostic state, not the durable write ledger.
+Use a private network and reachable advertised addresses for a multi-host deployment. Do not advertise loopback to a process on another host. Internal scheduler and executor endpoints are not protected by Flight SQL user login; this includes intermediate shuffle data and final output on workers. Restrict endpoint and scratch access to trusted cluster services and operators. Separate job directories are not tenant access controls. Use worker and scheduler logs and, if enabled, the **private** scheduler API (`/api/executors`, `/api/jobs`) for diagnosis. Treat job records as diagnostic state, not the durable write ledger.
 
 ## Storage and PostgreSQL
 

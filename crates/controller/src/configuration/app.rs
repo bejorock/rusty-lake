@@ -10,13 +10,29 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct App {
     pub(crate) scheduler: String,
-    pub(crate) catalog: Arc<LanceCatalog>,
+    pub(crate) fixed: Option<FixedWarehouse>,
     pub(crate) max_upload_bytes: u64,
     pub(crate) execution_timeout: std::time::Duration,
-    pub(crate) journal: Arc<crate::control::Control>,
     pub(crate) extensions: crate::QueryExtensions,
 }
+
+#[derive(Clone)]
+pub(crate) struct FixedWarehouse {
+    pub(crate) catalog: Arc<LanceCatalog>,
+    pub(crate) journal: Arc<crate::control::Control>,
+}
+
 impl App {
+    pub(crate) fn fixed(&self) -> Result<&FixedWarehouse, tonic::Status> {
+        self.fixed.as_ref().ok_or_else(|| {
+            tonic::Status::permission_denied("Operation unavailable in a scoped warehouse session")
+        })
+    }
+
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.fixed.is_none()
+    }
+
     pub(crate) async fn remote_session(&self) -> anyhow::Result<SessionContext> {
         let config = SessionConfig::new_with_ballista()
             .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA)
@@ -33,21 +49,22 @@ impl App {
     }
 
     pub(crate) async fn session(&self) -> anyhow::Result<SessionContext> {
+        let fixed = self.fixed()?;
         let ctx = self.remote_session().await?;
-        self.catalog.register(&ctx).await?;
+        fixed.catalog.register(&ctx).await?;
         // Storage details have no standard Flight SQL metadata fields. Expose
         // them as a normal SQL-readable system table, not a custom RPC.
         use datafusion::{catalog::MemorySchemaProvider, datasource::ViewTable};
         let mut fts_tables = Vec::new();
         let mut storage_rows = std::collections::BTreeMap::<String, Vec<String>>::new();
-        let operations = self.journal.operations().await?;
-        for namespace in self.catalog.namespace_paths().await? {
+        let operations = fixed.journal.operations().await?;
+        for namespace in fixed.catalog.namespace_paths().await? {
             let (database, schema) = lance::sql_namespace(&namespace);
             let rows = storage_rows.entry(database.into()).or_default();
-            for name in self.catalog.table_names_at(&namespace).await? {
+            for name in fixed.catalog.table_names_at(&namespace).await? {
                 let mut path = namespace.clone();
                 path.push(name.clone());
-                let table = self.catalog.table_at(&path).await?;
+                let table = fixed.catalog.table_at(&path).await?;
                 // Catalogs can be shared with another Lance implementation.
                 // Do not interpolate externally registered names into SQL.
                 let schema = schema.replace('\'', "''");
@@ -131,8 +148,15 @@ pub(crate) async fn read_query(
     ctx: &SessionContext,
     sql: &str,
 ) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    use datafusion::execution::context::SQLOptions;
     let statement = crate::catalog::names::statement(ctx, sql)?;
+    read_statement(ctx, statement).await
+}
+
+pub(crate) async fn read_statement(
+    ctx: &SessionContext,
+    statement: datafusion::sql::parser::Statement,
+) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    use datafusion::execution::context::SQLOptions;
     let plan = ctx.state().statement_to_plan(statement).await?;
     SQLOptions::new()
         .with_allow_ddl(false)

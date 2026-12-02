@@ -1,6 +1,6 @@
 //! Schema-only DDL: parse/validate, then translate to one V2 manifest transaction.
 use datafusion::{
-    arrow::record_batch::RecordBatchIterator,
+    arrow::record_batch::{RecordBatchIterator, RecordBatchReader},
     logical_expr::{DdlStatement, LogicalPlan},
     prelude::SessionContext,
     sql::{
@@ -86,6 +86,32 @@ pub fn is_catalog_ddl(sql: &str) -> bool {
             datafusion::sql::sqlparser::ast::ObjectType::Schema |
             datafusion::sql::sqlparser::ast::ObjectType::Database |
             datafusion::sql::sqlparser::ast::ObjectType::View, .. }))
+}
+
+pub(crate) fn is_create_table(sql: &str) -> bool {
+    DFParser::parse_sql(sql).is_ok_and(|statements| {
+        matches!(statements.front(), Some(Statement::Statement(ast)) if matches!(ast.as_ref(), Ast::CreateTable(_)))
+    })
+}
+
+/// Plan only schema-only creation without ever registering or resolving tables.
+pub(crate) async fn scoped_create_table(
+    catalog: &Arc<LanceCatalog>,
+    sql: &str,
+) -> Result<(lance::CatalogChange, Box<dyn RecordBatchReader + Send>), Status> {
+    if !is_create_table(sql) {
+        return Err(unsupported());
+    }
+    let ctx = SessionContext::new_with_config(
+        datafusion::prelude::SessionConfig::new()
+            .with_default_catalog_and_schema(lance::ROOT_CATALOG, lance::ROOT_SCHEMA)
+            .with_create_default_catalog_and_schema(false),
+    );
+    let (change, reader) = catalog_change_in(catalog, sql, Some(&ctx)).await?;
+    match (change, reader) {
+        (change @ lance::CatalogChange::CreateTable { .. }, Some(reader)) => Ok((change, reader)),
+        _ => Err(unsupported()),
+    }
 }
 
 pub async fn ddl_plan(catalog: &Arc<LanceCatalog>, sql: &str) -> Result<DdlPlan, Status> {

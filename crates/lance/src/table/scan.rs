@@ -12,7 +12,7 @@ use datafusion::{
 };
 use lance_sdk::dataset::builder::DatasetBuilder;
 
-use crate::{external, invalid, storage_options, Snapshot};
+use crate::{external, invalid, storage::ScanStorageHook, storage_options, Snapshot};
 
 /// One global partition per Lance fragment (Ballista 54's task model).
 /// Carries identifiers/schema only; datasets and credentials are opened lazily.
@@ -20,12 +20,21 @@ use crate::{external, invalid, storage_options, Snapshot};
 pub struct LanceScan {
     pub(crate) snapshot: Snapshot,
     pub(crate) projection: Option<Vec<usize>>,
+    pub(crate) scan_scope: Option<String>,
     properties: Arc<PlanProperties>,
+    storage: Option<ScanStorageHook>,
 }
 
 impl LanceScan {
-    pub(crate) fn new(snapshot: Snapshot, projection: Option<Vec<usize>>) -> Result<Self> {
+    pub(crate) fn new(
+        snapshot: Snapshot,
+        projection: Option<Vec<usize>>,
+        scan_scope: Option<String>,
+    ) -> Result<Self> {
         snapshot.validate()?;
+        if let Some(scope) = &scan_scope {
+            crate::storage::validate_scan_scope(scope)?;
+        }
         let schema = match &projection {
             Some(indices) => snapshot.schema.project(indices)?,
             None => snapshot.schema.clone(),
@@ -39,8 +48,15 @@ impl LanceScan {
         Ok(Self {
             snapshot,
             projection,
+            scan_scope,
             properties,
+            storage: None,
         })
+    }
+
+    pub(crate) fn with_storage(mut self, storage: Option<ScanStorageHook>) -> Self {
+        self.storage = storage;
+        self
     }
 }
 
@@ -91,14 +107,23 @@ impl ExecutionPlan for LanceScan {
         let output_schema = schema.clone();
         let projection = self.projection.clone();
         let task_id = context.task_id();
+        let storage = self.storage.clone();
+        let scope = self.scan_scope.clone();
         let stream = async_stream::try_stream! {
+            // Check even empty snapshots: an empty fragment list is not authorization.
+            let builder = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version);
+            let builder = match (&scope, &storage) {
+                (Some(scope), Some(storage)) => storage.configure(builder, scope, &snapshot.uri).await?,
+                (None, None) => builder.with_storage_options(storage_options()),
+                _ => Err(invalid("Lance scan storage denied"))?,
+            };
             if let Some(&fragment_id) = snapshot.fragments.get(partition) {
                 let started = std::time::Instant::now();
                 let mut rows_read = 0usize;
-                let ds = DatasetBuilder::from_uri(&snapshot.uri)
-                    .with_version(snapshot.version)
-                    .with_storage_options(storage_options())
-                    .load().await.map_err(external)?;
+                let ds = builder.load().await.map_err(external)?;
+                if storage.is_some() && !ds.manifest().base_paths.is_empty() {
+                    Err(invalid("Lance scan storage denied: external base paths are unsupported"))?;
+                }
                 if arrow_schema::Schema::from(ds.schema()) != snapshot.schema {
                     Err(invalid("Lance snapshot schema does not match serialized schema"))?;
                 }

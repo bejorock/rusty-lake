@@ -9,8 +9,11 @@ use datafusion::{
 };
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 
-use super::{decode, encode, validate_vector_tag, vector_payload, vector_tag, FTS_MAGIC, MAGIC};
-use crate::{external, invalid, LanceTable, Snapshot};
+use super::{
+    decode, encode, encode_vector, vector_payload, FTS_MAGIC, GUARDED_APPEND_MAGIC, MAGIC,
+    SCOPED_FTS_MAGIC, SCOPED_MAGIC,
+};
+use crate::{invalid, LanceTable, Snapshot};
 
 #[derive(Debug, Default)]
 pub(super) struct LogicalCodec {
@@ -58,17 +61,22 @@ impl LogicalExtensionCodec for LogicalCodec {
         ctx: &TaskContext,
     ) -> Result<Arc<dyn TableProvider>> {
         if let Some(payload) = vector_payload(buf) {
-            let table: crate::vector::VectorTable =
-                serde_json::from_slice(payload).map_err(external)?;
+            let (mut table, scope): (crate::VectorTable, _) = payload.decode()?;
+            table.scan_scope = scope;
             table.validate()?;
-            validate_vector_tag(buf, &table)?;
+            payload.validate_mode(&table)?;
             if table.schema() != schema {
                 return Err(invalid("Vector provider schema mismatch"));
             }
             return Ok(Arc::new(crate::LanceProvider::vector(table)));
         }
-        if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
-            let table: crate::fts::FtsTable = serde_json::from_slice(payload).map_err(external)?;
+        if buf.starts_with(FTS_MAGIC) || buf.starts_with(SCOPED_FTS_MAGIC) {
+            let table: crate::FtsTable = if buf.starts_with(SCOPED_FTS_MAGIC) {
+                let (table, scope): (crate::FtsTable, String) = decode(SCOPED_FTS_MAGIC, buf)?;
+                table.with_scan_scope(Some(scope))?
+            } else {
+                decode(FTS_MAGIC, buf)?
+            };
             table.validate()?;
             if table.schema() != schema {
                 return Err(invalid("FTS provider schema mismatch"));
@@ -79,18 +87,34 @@ impl LogicalExtensionCodec for LogicalCodec {
                 Ok(Arc::new(table))
             };
         }
-        if !buf.starts_with(MAGIC) {
-            return self
-                .fallback
-                .try_decode_table_provider(buf, table_ref, schema, ctx);
-        }
-        let snapshot: Snapshot = decode(buf)?;
+        let guarded = buf.starts_with(GUARDED_APPEND_MAGIC);
+        let (snapshot, scan_scope): (Snapshot, Option<String>) =
+            if guarded || buf.starts_with(SCOPED_MAGIC) {
+                let tag = if guarded {
+                    GUARDED_APPEND_MAGIC
+                } else {
+                    SCOPED_MAGIC
+                };
+                let (snapshot, scope): (Snapshot, String) = decode(tag, buf)?;
+                crate::storage::validate_scan_scope(&scope)?;
+                (snapshot, Some(scope))
+            } else if buf.starts_with(MAGIC) {
+                (decode(MAGIC, buf)?, None)
+            } else {
+                return self
+                    .fallback
+                    .try_decode_table_provider(buf, table_ref, schema, ctx);
+            };
         snapshot.validate()?;
+        if snapshot.append_creation.is_some() != guarded {
+            return Err(invalid("Invalid guarded append provider"));
+        }
         if snapshot.schema != *schema {
             return Err(invalid("Lance provider schema mismatch"));
         }
         Ok(Arc::new(crate::LanceProvider::table(LanceTable {
             snapshot,
+            scan_scope,
         })))
     }
     fn try_encode_table_provider(
@@ -101,26 +125,22 @@ impl LogicalExtensionCodec for LogicalCodec {
     ) -> Result<()> {
         if let Some(provider) = node.downcast_ref::<crate::LanceProvider>() {
             if let Some(table) = provider.as_vector() {
-                buf.extend_from_slice(vector_tag(table));
-                return serde_json::to_writer(buf, table).map_err(external);
+                return encode_vector(table, table, buf);
             }
             if let Some(table) = provider.as_fts() {
-                buf.extend_from_slice(FTS_MAGIC);
-                return serde_json::to_writer(buf, table).map_err(external);
+                return encode_fts(table, buf);
             }
             let table = provider
                 .as_table()
                 .ok_or_else(|| invalid("Unknown Lance provider mode"))?;
-            return encode(&table.snapshot, buf);
+            return encode_table(table, buf);
         }
-        if let Some(table) = node.downcast_ref::<crate::vector::VectorTable>() {
-            buf.extend_from_slice(vector_tag(table));
-            serde_json::to_writer(buf, table).map_err(external)
+        if let Some(table) = node.downcast_ref::<crate::VectorTable>() {
+            encode_vector(table, table, buf)
         } else if let Some(table) = node.downcast_ref::<crate::fts::FtsTable>() {
-            buf.extend_from_slice(FTS_MAGIC);
-            serde_json::to_writer(buf, table).map_err(external)
+            encode_fts(table, buf)
         } else if let Some(table) = node.downcast_ref::<LanceTable>() {
-            encode(&table.snapshot, buf)
+            encode_table(table, buf)
         } else {
             self.fallback
                 .try_encode_table_provider(table_ref, node, buf)
@@ -139,5 +159,21 @@ impl LogicalExtensionCodec for LogicalCodec {
         node: Arc<dyn datafusion::datasource::file_format::FileFormatFactory>,
     ) -> Result<()> {
         self.fallback.try_encode_file_format(buf, node)
+    }
+}
+
+fn encode_fts(table: &crate::FtsTable, buf: &mut Vec<u8>) -> Result<()> {
+    match &table.scan_scope {
+        Some(scope) => encode(SCOPED_FTS_MAGIC, &(table, scope), buf),
+        None => encode(FTS_MAGIC, table, buf),
+    }
+}
+
+fn encode_table(table: &LanceTable, buf: &mut Vec<u8>) -> Result<()> {
+    match (&table.scan_scope, &table.snapshot.append_creation) {
+        (Some(scope), Some(_)) => encode(GUARDED_APPEND_MAGIC, &(&table.snapshot, scope), buf),
+        (Some(scope), None) => encode(SCOPED_MAGIC, &(&table.snapshot, scope), buf),
+        (None, None) => encode(MAGIC, &table.snapshot, buf),
+        (None, Some(_)) => Err(invalid("Guarded append requires scoped storage")),
     }
 }

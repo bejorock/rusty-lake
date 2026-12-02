@@ -63,6 +63,7 @@ pub struct ExecutionExtensions {
     windows: Vec<Arc<WindowUDF>>,
     codecs: BTreeMap<String, Arc<dyn ConnectorCodec>>,
     stores: BTreeMap<String, (ObjectStoreUrl, StoreFactory)>,
+    scan_storage: Option<Arc<dyn crate::ScanStorageResolver>>,
 }
 
 impl fmt::Debug for ExecutionExtensions {
@@ -74,6 +75,7 @@ impl fmt::Debug for ExecutionExtensions {
             .field("window_count", &self.windows.len())
             .field("codec_count", &self.codecs.len())
             .field("store_count", &self.stores.len())
+            .field("has_scan_storage_resolver", &self.scan_storage.is_some())
             .finish()
     }
 }
@@ -191,6 +193,14 @@ impl ExecutionExtensions {
         Ok(self)
     }
 
+    /// Use a process-local resolver for Lance scans, search reads, and appends.
+    /// Configure every eligible executor and keep Ballista private. Other native
+    /// Lance operations and unscoped Lance plans are denied on these workers.
+    pub fn with_scan_storage_resolver(mut self, resolver: impl crate::ScanStorageResolver) -> Self {
+        self.scan_storage = Some(Arc::new(resolver));
+        self
+    }
+
     pub fn logical_codec(&self) -> Arc<dyn LogicalExtensionCodec> {
         if self.codecs.is_empty() {
             lance::logical_codec()
@@ -203,17 +213,23 @@ impl ExecutionExtensions {
     }
 
     pub fn physical_codec(&self) -> Arc<dyn PhysicalExtensionCodec> {
-        self.physical_codec_with_embedding(None)
+        self.wrap_physical(lance::physical_codec())
     }
 
-    pub(crate) fn physical_codec_with_embedding(
+    pub(crate) fn executor_physical_codec(
         &self,
         runtime: Option<crate::EmbeddingRuntime>,
     ) -> Arc<dyn PhysicalExtensionCodec> {
-        let base = match runtime {
-            Some(runtime) => lance::physical_codec_with_embedding(runtime),
-            None => lance::physical_codec(),
-        };
+        self.wrap_physical(lance::physical_codec_for_executor(
+            runtime,
+            self.scan_storage.clone(),
+        ))
+    }
+
+    fn wrap_physical(
+        &self,
+        base: Arc<dyn PhysicalExtensionCodec>,
+    ) -> Arc<dyn PhysicalExtensionCodec> {
         if self.codecs.is_empty() {
             base
         } else {

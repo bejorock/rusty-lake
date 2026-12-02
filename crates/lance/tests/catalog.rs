@@ -22,6 +22,69 @@ fn ipc(ids: Vec<i64>) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn explicit_catalogs_register_only_their_own_tables() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut contexts = Vec::new();
+    for (root, scope, exclusive, value) in [
+        (a.path(), "warehouse-a", "only_a", 11),
+        (b.path(), "warehouse-b", "only_b", 22),
+    ] {
+        let catalog = Arc::new(
+            LanceCatalog::open_scoped(root.to_str().unwrap(), scope, Default::default())
+                .await
+                .unwrap(),
+        );
+        catalog.create_database("erica", false).await.unwrap();
+        let database = catalog.for_database("erica").await.unwrap();
+        database
+            .create_table("orders", ipc(vec![value]))
+            .await
+            .unwrap();
+        database
+            .create_table(exclusive, ipc(vec![value]))
+            .await
+            .unwrap();
+        assert_eq!(
+            database.table_names().await.unwrap(),
+            vec![exclusive, "orders"]
+        );
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().with_default_catalog_and_schema("erica", "public"),
+        );
+        catalog.register(&ctx).await.unwrap();
+        assert!(ctx.sql("SELECT id FROM orders").await.is_ok());
+        contexts.push(ctx);
+    }
+    assert!(contexts[0]
+        .sql("SELECT id FROM erica.public.only_b")
+        .await
+        .is_err());
+    assert!(contexts[1]
+        .sql("SELECT id FROM erica.public.only_a")
+        .await
+        .is_err());
+    // The scope must be retained by database handles and the registered provider.
+    // A local session without a resolver may plan the query but must not read it.
+    let query = contexts[0].sql("SELECT id FROM orders").await.unwrap();
+    let err = query.collect().await.unwrap_err();
+    assert!(
+        err.to_string().contains("Lance scan storage denied"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_catalog_rejects_missing_credentials_before_opening_s3() {
+    let error = LanceCatalog::open_scoped("s3://fixture/warehouse", "test", Default::default())
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("requires explicit region, endpoint and static keys"));
+}
+
+#[tokio::test]
 async fn namespace_catalog_lifecycle_and_name_resolution() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
