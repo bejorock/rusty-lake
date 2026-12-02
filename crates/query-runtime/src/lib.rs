@@ -8,6 +8,7 @@ pub use ballista_executor::{
 };
 pub use ballista_scheduler::config::{Config as SchedulerArgs, SchedulerConfig};
 pub use extensions::{ConnectorCodec, ExecutionExtensions};
+pub use lance::{ScanStorage, ScanStorageResolver};
 pub use rusty_lake_embedding::{
     provider::{EmbeddingProfile, EmbeddingProvider},
     EmbeddingRuntime,
@@ -85,7 +86,7 @@ async fn run_executor(
         "Use ExecutionExtensions instead of replacing the shared executor hooks"
     );
     config.override_logical_codec = Some(extensions.logical_codec());
-    config.override_physical_codec = Some(extensions.physical_codec_with_embedding(embedding));
+    config.override_physical_codec = Some(extensions.executor_physical_codec(embedding));
     if extensions.scalar_functions().next().is_some()
         || extensions.aggregate_functions().next().is_some()
         || extensions.window_functions().next().is_some()

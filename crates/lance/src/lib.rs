@@ -29,15 +29,18 @@ pub use catalog::{
     catalog_ownership, display_schema, ledger_key, namespace_ownership, namespace_path,
     object_path, parse_path, planning_namespace, quoted_path, resolved_path, sql_namespace,
     table_reference, validate_path, validate_schema, view_definitions, CatalogOwnership,
-    LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind, ViewDefinition,
-    ViewPath, WriteOptions, DATABASE, DEFAULT_SCHEMA, ROOT_CATALOG, ROOT_SCHEMA,
+    LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind,
+    ScopedCatalogSnapshot, ViewDefinition, ViewPath, WriteOptions, DATABASE, DEFAULT_SCHEMA,
+    ROOT_CATALOG, ROOT_SCHEMA,
 };
 pub use catalog_write::{
     prepare_catalog_write, publish_catalog_change, validate_catalog_change, CatalogChange,
 };
-pub use codec::{logical_codec, physical_codec, physical_codec_with_embedding};
+pub use codec::{
+    logical_codec, physical_codec, physical_codec_for_executor, physical_codec_with_embedding,
+};
 pub use compat::{scheduler_session_state, SerializableMemoryProjection};
-pub use fts::{register_fts, FtsTable};
+pub use fts::{register_fts, register_fts_search, FtsTable};
 pub use outcome::WriteFailure;
 pub use provider::LanceTable;
 pub use recovery::{
@@ -45,7 +48,7 @@ pub use recovery::{
     WriteResolution,
 };
 pub use scan::LanceScan;
-pub use storage::storage_options;
+pub use storage::{storage_options, ScanStorage, ScanStorageResolver};
 pub use unified_provider::LanceProvider;
 pub use vector::{register_vector, VectorTable};
 
@@ -69,6 +72,8 @@ pub(crate) struct Snapshot {
     pub mutation_id: String,
     #[serde(default)]
     pub fixed_mutation_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_creation: Option<String>,
 }
 
 impl Snapshot {
@@ -76,6 +81,11 @@ impl Snapshot {
         validate_uri(&self.uri)?;
         if self.version == 0 {
             return Err(invalid("Lance snapshot version must be positive"));
+        }
+        if let Some(creation) = &self.append_creation {
+            if !self.fixed_mutation_id || uuid::Uuid::parse_str(creation).is_err() {
+                return Err(invalid("Invalid scoped append creation identity"));
+            }
         }
         let unique: std::collections::HashSet<_> = self.fragments.iter().collect();
         if unique.len() != self.fragments.len() {

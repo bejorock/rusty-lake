@@ -67,6 +67,7 @@ impl TableFunctionImpl for VectorFunction {
         };
         let mut provider = VectorTable {
             snapshot: table.snapshot.clone(),
+            scan_scope: table.scan_scope.clone(),
             column: text(&args[1])?,
             query,
             embedding,

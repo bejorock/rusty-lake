@@ -188,7 +188,9 @@ impl SqlService {
         query: ActionCreatePreparedStatementRequest,
         caller: Caller,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
-        let plan = if let Some(command) = user_admin::parse(&query.query)? {
+        let plan = if self.app.is_scoped() {
+            self.plan(&query.query, &caller).await?
+        } else if let Some(command) = user_admin::parse(&query.query)? {
             self.plan_user_admin(command, &caller).await?
         } else if self.namespace_preview && self.is_preview_update(&query.query)? {
             ResultPlan::Update(query.query.clone())

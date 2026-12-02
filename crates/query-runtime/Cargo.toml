@@ -16,3 +16,12 @@ datafusion.workspace = true
 datafusion-proto.workspace = true
 lance.workspace = true
 rusty-lake-embedding.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+ballista.workspace = true
+lance-index.workspace = true
+lance-sdk.workspace = true
+object_store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

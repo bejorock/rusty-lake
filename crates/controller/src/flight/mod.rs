@@ -13,6 +13,7 @@ mod namespace_preview;
 #[cfg(test)]
 mod protected_recovery_tests;
 mod relation_access;
+mod scoped_write;
 mod session;
 mod status;
 mod user_admin;
@@ -43,6 +44,9 @@ type Output = Response<<SqlService as FlightService>::DoGetStream>;
 #[derive(Clone)]
 pub(crate) struct SqlService {
     pub(super) app: App,
+    pub(crate) scoped_insert_values: bool,
+    pub(crate) scoped_insert_select: bool,
+    pub(crate) scoped_create_table: bool,
     auth: Option<Arc<Auth>>,
     namespace_preview: bool,
     pub(super) tickets: Arc<Mutex<HashMap<String, Handle>>>,
@@ -55,6 +59,9 @@ impl SqlService {
     pub(crate) fn new(app: App) -> Self {
         Self {
             app,
+            scoped_insert_values: false,
+            scoped_insert_select: false,
+            scoped_create_table: false,
             auth: None,
             namespace_preview: false,
             tickets: Default::default(),
@@ -72,6 +79,21 @@ impl SqlService {
     pub(crate) fn with_namespace_preview(mut self, enabled: bool) -> Self {
         self.namespace_preview = enabled;
         self
+    }
+
+    fn catalog<'a>(&'a self, caller: &'a Caller) -> Result<&'a Arc<lance::LanceCatalog>, Status> {
+        if self.app.is_scoped() {
+            Ok(&Self::warehouse_reader(caller)?.catalog)
+        } else {
+            Ok(&self.app.fixed()?.catalog)
+        }
+    }
+
+    fn warehouse_reader(caller: &Caller) -> Result<&crate::warehouse::WarehouseReader, Status> {
+        caller
+            .warehouse
+            .as_ref()
+            .ok_or_else(|| Status::unauthenticated("Missing authenticated warehouse binding"))
     }
 }
 
@@ -158,7 +180,9 @@ impl FlightSqlService for SqlService {
             return Err(Status::unimplemented("Transactions are not supported"));
         }
         let caller = Caller::of(&request);
-        let plan = if let Some(command) = user_admin::parse(&query.query)? {
+        let plan = if self.app.is_scoped() {
+            self.plan(&query.query, &caller).await?
+        } else if let Some(command) = user_admin::parse(&query.query)? {
             self.plan_user_admin(command, &caller).await?
         } else {
             self.plan(&query.query, &caller).await?
@@ -292,17 +316,19 @@ impl FlightSqlService for SqlService {
         query: CommandGetSqlInfo,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        let caller = Caller::of(&request);
         self.info(
-            self.sql_info(query).await?,
-            Caller::of(&request).session,
+            self.sql_info(query, &caller).await?,
+            caller.session,
             request.into_inner(),
         )
     }
     async fn do_get_sql_info(
         &self,
         query: CommandGetSqlInfo,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Output, Status> {
-        self.output(self.sql_info(query).await?).await
+        self.output(self.sql_info(query, &Caller::of(&request)).await?)
+            .await
     }
 }

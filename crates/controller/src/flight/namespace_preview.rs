@@ -51,7 +51,7 @@ impl SqlService {
     }
 
     pub(super) fn namespace_pg(&self) -> Result<&Postgres, Status> {
-        match self.app.journal.as_ref() {
+        match self.app.fixed()?.journal.as_ref() {
             Control::Postgres(pg) if self.namespace_preview => Ok(pg),
             _ => Err(authorization::unavailable()),
         }
@@ -65,7 +65,7 @@ impl SqlService {
     }
 
     pub(super) async fn ownership_snapshot(&self) -> Result<(lance::WriteIntent, Access), Status> {
-        let intent = lance::prepare_catalog_write(self.app.catalog.root())
+        let intent = lance::prepare_catalog_write(self.app.fixed()?.catalog.root())
             .await
             .map_err(internal)?;
         let access = Access::read(&intent).await?;
@@ -147,6 +147,7 @@ impl SqlService {
                             .await?;
                         if let Some(rows) = service
                             .app
+                            .fixed()?
                             .journal
                             .request_result(id, &sql, None, owner.as_deref())
                             .await?
@@ -163,6 +164,7 @@ impl SqlService {
                         // no broader catalog/function registry in this session.
                         let table = service
                             .app
+                            .fixed()?
                             .catalog
                             .table_at(&path)
                             .await
@@ -225,7 +227,7 @@ impl SqlService {
                             let scope = Self::scope(&intent, &access, &principal);
                             let ctx = service.scoped_session(&scope, false, false).await?;
                             let (change, reader) = management::catalog_change_in(
-                                &service.app.catalog,
+                                &service.app.fixed()?.catalog,
                                 &sql,
                                 Some(&ctx),
                             )
@@ -245,8 +247,9 @@ impl SqlService {
     }
 
     async fn check_pending_namespace_writes(&self) -> Result<(), Status> {
-        self.app.journal.reconcile(None).await?;
-        self.app.journal.admit_namespace_change().await
+        let journal = &self.app.fixed()?.journal;
+        journal.reconcile(None).await?;
+        journal.admit_namespace_change().await
     }
 
     pub(super) async fn preview_drop_user(

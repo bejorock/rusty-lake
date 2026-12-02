@@ -28,6 +28,16 @@ impl LanceCatalog {
         paths: impl IntoIterator<Item = super::ObjectPath>,
         tables: Option<&BTreeSet<super::ObjectPath>>,
     ) -> Result<()> {
+        self.register_tables(ctx, paths, tables, None).await
+    }
+
+    pub(super) async fn register_tables(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        paths: impl IntoIterator<Item = super::ObjectPath>,
+        tables: Option<&BTreeSet<super::ObjectPath>>,
+        locations: Option<Arc<BTreeMap<super::ObjectPath, String>>>,
+    ) -> Result<()> {
         let mut catalogs = BTreeMap::<String, Arc<MemoryCatalogProvider>>::new();
         for path in paths {
             let names = if let Some(tables) = tables {
@@ -47,6 +57,7 @@ impl LanceCatalog {
                 catalog: self.clone(),
                 names,
                 namespace: path,
+                locations: locations.clone(),
                 tables: Mutex::new(HashMap::new()),
                 views: RwLock::new(BTreeMap::new()),
             });
@@ -63,6 +74,7 @@ impl LanceCatalog {
 struct CatalogSchema {
     catalog: Arc<LanceCatalog>,
     namespace: super::ObjectPath,
+    locations: Option<Arc<BTreeMap<super::ObjectPath, String>>>,
     names: Vec<String>,
     tables: Mutex<HashMap<String, Arc<dyn TableProvider>>>,
     views: RwLock<BTreeMap<String, Arc<dyn TableProvider>>>,
@@ -107,11 +119,17 @@ impl SchemaProvider for CatalogSchema {
         if let Some(table) = tables.get(name) {
             return Ok(Some(table.clone()));
         }
-        let table: Arc<dyn TableProvider> = Arc::new(crate::LanceProvider::table(
-            self.catalog
-                .table_at(&[self.namespace.clone(), vec![name.to_owned()]].concat())
-                .await?,
-        ));
+        let mut path = self.namespace.clone();
+        path.push(name.to_owned());
+        let table = if let Some(locations) = &self.locations {
+            let location = locations
+                .get(&path)
+                .ok_or_else(|| crate::invalid("Missing table location in scoped snapshot"))?;
+            self.catalog.table_from_relative_location(location).await?
+        } else {
+            self.catalog.table_at(&path).await?
+        };
+        let table: Arc<dyn TableProvider> = Arc::new(crate::LanceProvider::table(table));
         tables.insert(name.to_owned(), table.clone());
         Ok(Some(table))
     }

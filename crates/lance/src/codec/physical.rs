@@ -6,21 +6,26 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    decode, encode, validate_vector_tag, vector_payload, vector_tag, FTS_MAGIC, MAGIC,
-    MUTATION_MAGIC,
+    decode, encode, encode_vector, vector_payload, FTS_MAGIC, GUARDED_APPEND_MAGIC, MAGIC,
+    MUTATION_MAGIC, SCOPED_APPEND_MAGIC, SCOPED_FTS_MAGIC, SCOPED_MAGIC,
 };
-use crate::{external, invalid, LanceScan, Snapshot};
+use crate::{external, invalid, storage::ScanStorageHook, LanceScan, Snapshot};
 
 #[derive(Debug, Default)]
 pub(super) struct PhysicalCodec {
     fallback: BallistaPhysicalExtensionCodec,
     embedding: Option<rusty_lake_embedding::EmbeddingRuntime>,
+    scan_storage: Option<ScanStorageHook>,
 }
 
 impl PhysicalCodec {
-    pub(super) fn with_embedding(embedding: rusty_lake_embedding::EmbeddingRuntime) -> Self {
+    pub(super) fn new(
+        embedding: Option<rusty_lake_embedding::EmbeddingRuntime>,
+        scan_storage: Option<ScanStorageHook>,
+    ) -> Self {
         Self {
-            embedding: Some(embedding),
+            embedding,
+            scan_storage,
             ..Self::default()
         }
     }
@@ -58,26 +63,59 @@ impl PhysicalExtensionCodec for PhysicalCodec {
             if !inputs.is_empty() {
                 return Err(invalid("Vector scan cannot have inputs"));
             }
-            let (table, projection): (crate::vector::VectorTable, Option<Vec<usize>>) =
-                serde_json::from_slice(payload).map_err(external)?;
-            validate_vector_tag(buf, &table)?;
+            let ((mut table, projection), scope): ((crate::VectorTable, Option<Vec<usize>>), _) =
+                payload.decode()?;
+            table.scan_scope = scope;
+            payload.validate_mode(&table)?;
             return Ok(Arc::new(
                 crate::vector::VectorExec::new(table, projection)?
-                    .with_embedding(self.embedding.clone()),
+                    .with_embedding(self.embedding.clone())
+                    .with_storage(self.scan_storage.clone()),
             ));
         }
-        if let Some(payload) = buf.strip_prefix(FTS_MAGIC) {
+        if buf.starts_with(FTS_MAGIC) || buf.starts_with(SCOPED_FTS_MAGIC) {
             if !inputs.is_empty() {
                 return Err(invalid("FTS scan cannot have inputs"));
             }
-            let (table, projection): (crate::fts::FtsTable, Option<Vec<usize>>) =
-                serde_json::from_slice(payload).map_err(external)?;
-            return Ok(Arc::new(crate::fts::FtsExec::new(table, projection)?));
+            let (table, projection) = if buf.starts_with(SCOPED_FTS_MAGIC) {
+                let (table, projection, scope): (crate::FtsTable, Option<Vec<usize>>, String) =
+                    decode(SCOPED_FTS_MAGIC, buf)?;
+                (table.with_scan_scope(Some(scope))?, projection)
+            } else {
+                decode(FTS_MAGIC, buf)?
+            };
+            return Ok(Arc::new(
+                crate::fts::FtsExec::new(table, projection)?
+                    .with_storage(self.scan_storage.clone()),
+            ));
+        }
+        let guarded = buf.starts_with(GUARDED_APPEND_MAGIC);
+        if guarded || buf.starts_with(SCOPED_APPEND_MAGIC) {
+            use crate::mutation::{LanceMutation, MutationKind};
+            let tag = if guarded {
+                GUARDED_APPEND_MAGIC
+            } else {
+                SCOPED_APPEND_MAGIC
+            };
+            let (snapshot, scope): (Snapshot, String) = decode(tag, buf)?;
+            if snapshot.append_creation.is_some() != guarded {
+                return Err(invalid("Invalid guarded append payload"));
+            }
+            let [input] = inputs else {
+                return Err(invalid("Invalid scoped append codec inputs"));
+            };
+            return Ok(Arc::new(
+                LanceMutation::new(snapshot, MutationKind::Insert, Some(input.clone()))?
+                    .with_append_storage(Some(scope), self.scan_storage.clone())?,
+            ));
         }
         if let Some(payload) = buf.strip_prefix(MUTATION_MAGIC) {
             use crate::mutation::{LanceMutation, MutationKind};
             use datafusion_proto::bytes::Serializeable;
             let payload: MutationPayload = serde_json::from_slice(payload).map_err(external)?;
+            if payload.snapshot.append_creation.is_some() {
+                return Err(invalid("Guarded append requires scoped storage"));
+            }
             let kind = match payload.predicate {
                 Some(bytes) => MutationKind::Delete(
                     datafusion::logical_expr::Expr::from_bytes_with_ctx(&bytes, ctx)?,
@@ -87,33 +125,49 @@ impl PhysicalExtensionCodec for PhysicalCodec {
             if inputs.len() != usize::from(matches!(kind, MutationKind::Insert)) {
                 return Err(invalid("Invalid mutation codec inputs"));
             }
-            return Ok(Arc::new(LanceMutation::new(
-                payload.snapshot,
-                kind,
-                inputs.first().cloned(),
-            )?));
+            // Deny at execution so Ballista reports the error as a task failure.
+            return Ok(Arc::new(
+                LanceMutation::new(payload.snapshot, kind, inputs.first().cloned())?
+                    .with_append_storage(None, self.scan_storage.clone())?,
+            ));
         }
-        if !buf.starts_with(MAGIC) {
+        let (payload, scope): (ScanPayload, Option<String>) = if buf.starts_with(SCOPED_MAGIC) {
+            let (payload, scope): (ScanPayload, String) = decode(SCOPED_MAGIC, buf)?;
+            (payload, Some(scope))
+        } else if buf.starts_with(MAGIC) {
+            (decode(MAGIC, buf)?, None)
+        } else {
             return self.fallback.try_decode(buf, inputs, ctx);
-        }
+        };
         if !inputs.is_empty() {
             return Err(invalid("LanceScan cannot have inputs"));
         }
-        let payload: ScanPayload = decode(buf)?;
-        Ok(Arc::new(LanceScan::new(
-            payload.snapshot,
-            payload.projection,
-        )?))
+        Ok(Arc::new(
+            LanceScan::new(payload.snapshot, payload.projection, scope)?
+                .with_storage(self.scan_storage.clone()),
+        ))
     }
     fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
         if let Some(vector) = node.downcast_ref::<crate::vector::VectorExec>() {
-            buf.extend_from_slice(vector_tag(&vector.table));
-            serde_json::to_writer(buf, &(&vector.table, &vector.projection)).map_err(external)
+            encode_vector(&vector.table, &(&vector.table, &vector.projection), buf)
         } else if let Some(fts) = node.downcast_ref::<crate::fts::FtsExec>() {
-            buf.extend_from_slice(FTS_MAGIC);
-            serde_json::to_writer(buf, &(&fts.table, &fts.projection)).map_err(external)
+            match &fts.table.scan_scope {
+                Some(scope) => encode(SCOPED_FTS_MAGIC, &(&fts.table, &fts.projection, scope), buf),
+                None => encode(FTS_MAGIC, &(&fts.table, &fts.projection), buf),
+            }
         } else if let Some(mutation) = node.downcast_ref::<crate::mutation::LanceMutation>() {
             use datafusion_proto::bytes::Serializeable;
+            if let Some(scope) = &mutation.append_scope {
+                let tag = if mutation.snapshot.append_creation.is_some() {
+                    GUARDED_APPEND_MAGIC
+                } else {
+                    SCOPED_APPEND_MAGIC
+                };
+                return encode(tag, &(&mutation.snapshot, scope), buf);
+            }
+            if mutation.snapshot.append_creation.is_some() {
+                return Err(invalid("Guarded append requires scoped storage"));
+            }
             let predicate = match &mutation.kind {
                 crate::mutation::MutationKind::Insert => None,
                 crate::mutation::MutationKind::Delete(expr) => Some(expr.to_bytes()?.to_vec()),
@@ -128,13 +182,14 @@ impl PhysicalExtensionCodec for PhysicalCodec {
             )
             .map_err(external)
         } else if let Some(scan) = node.downcast_ref::<LanceScan>() {
-            encode(
-                &ScanPayload {
-                    snapshot: scan.snapshot.clone(),
-                    projection: scan.projection.clone(),
-                },
-                buf,
-            )
+            let payload = ScanPayload {
+                snapshot: scan.snapshot.clone(),
+                projection: scan.projection.clone(),
+            };
+            match &scan.scan_scope {
+                Some(scope) => encode(SCOPED_MAGIC, &(payload, scope), buf),
+                None => encode(MAGIC, &payload, buf),
+            }
         } else {
             self.fallback.try_encode(node, buf)
         }

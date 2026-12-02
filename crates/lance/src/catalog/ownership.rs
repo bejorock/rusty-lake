@@ -142,6 +142,10 @@ pub async fn catalog_ownership(intent: &WriteIntent) -> Result<CatalogOwnership>
     {
         return Err(invalid("Catalog generation changed"));
     }
+    read_identities(&ds, &read_batch(&ds).await?)
+}
+
+pub(super) async fn read_batch(ds: &lance_sdk::Dataset) -> Result<RecordBatch> {
     let schema = Arc::new(datafusion::arrow::datatypes::Schema::from(ds.schema()));
     use futures::TryStreamExt;
     let batches: Vec<RecordBatch> = ds
@@ -152,10 +156,20 @@ pub async fn catalog_ownership(intent: &WriteIntent) -> Result<CatalogOwnership>
         .try_collect()
         .await
         .map_err(external)?;
-    let batch = concat_batches(&schema, &batches).map_err(external)?;
-    let ids = strings(&batch, "object_id")?;
-    let kinds = strings(&batch, "object_type")?;
-    let metadata = strings(&batch, "metadata")?;
+    concat_batches(&schema, &batches).map_err(external)
+}
+
+pub(super) fn read_identities(
+    ds: &lance_sdk::Dataset,
+    batch: &RecordBatch,
+) -> Result<CatalogOwnership> {
+    identities(batch, &read_view_rows(ds, batch)?)
+}
+
+pub(super) fn read_view_rows(ds: &lance_sdk::Dataset, batch: &RecordBatch) -> Result<ViewRows> {
+    let ids = strings(batch, "object_id")?;
+    let kinds = strings(batch, "object_type")?;
+    let metadata = strings(batch, "metadata")?;
     let mut view_rows = BTreeMap::new();
     for row in 0..batch.num_rows() {
         if kinds.value(row) == "namespace" {
@@ -172,10 +186,10 @@ pub async fn catalog_ownership(intent: &WriteIntent) -> Result<CatalogOwnership>
             views::decode_views(ds.metadata().get(views::PROPERTY).map(String::as_str))?,
         ),
     );
-    identities(&batch, &view_rows)
+    Ok(view_rows)
 }
 
-fn strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
+pub(super) fn strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
     batch
         .column_by_name(name)
         .and_then(|array| array.as_any().downcast_ref::<StringArray>())

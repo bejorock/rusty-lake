@@ -46,6 +46,9 @@ pub struct FtsTable {
     pub(crate) operation: Operation,
     #[serde(default)]
     pub(crate) creation_transaction: Option<String>,
+    // Scoped wire variants carry this separately; keep stock payloads unchanged.
+    #[serde(skip)]
+    pub(crate) scan_scope: Option<String>,
 }
 impl FtsTable {
     pub(super) fn new(snapshot: Snapshot, operation: Operation) -> Result<Self> {
@@ -137,8 +140,37 @@ impl FtsTable {
             snapshot,
             operation,
             creation_transaction: None,
+            scan_scope: None,
         })
     }
+
+    pub(crate) fn with_scan_scope(mut self, scope: Option<String>) -> Result<Self> {
+        if let Some(scope) = &scope {
+            if !self.is_search() {
+                return Err(invalid(
+                    "Scoped Lance storage does not support index administration",
+                ));
+            }
+            crate::storage::validate_scan_scope(scope)?;
+        }
+        self.scan_scope = scope;
+        Ok(self)
+    }
+
+    fn require_unscoped(table: &LanceTable) -> Result<()> {
+        if table.scan_scope.is_some() {
+            return Err(invalid(
+                "Scoped Lance storage does not support index administration",
+            ));
+        }
+        Ok(())
+    }
+
+    fn for_admin(table: &LanceTable, operation: Operation) -> Result<Self> {
+        Self::require_unscoped(table)?;
+        Self::new(table.snapshot.clone(), operation)
+    }
+
     fn text_column(snapshot: &Snapshot, name: &str) -> Result<()> {
         let field = snapshot.schema.field_with_name(name)?;
         if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
@@ -155,7 +187,7 @@ impl FtsTable {
         Ok(())
     }
     pub fn create(table: &LanceTable, column: String, name: String) -> Result<Self> {
-        Self::new(table.snapshot.clone(), Operation::Create { column, name })
+        Self::for_admin(table, Operation::Create { column, name })
     }
     pub fn create_vector(
         table: &LanceTable,
@@ -164,8 +196,8 @@ impl FtsTable {
         partitions: usize,
         metric: String,
     ) -> Result<Self> {
-        Self::new(
-            table.snapshot.clone(),
+        Self::for_admin(
+            table,
             Operation::CreateVector {
                 column,
                 name,
@@ -175,17 +207,18 @@ impl FtsTable {
         )
     }
     pub fn drop_vector_index(table: &LanceTable, name: String) -> Result<Self> {
-        Self::new(table.snapshot.clone(), Operation::DropVector { name })
+        Self::for_admin(table, Operation::DropVector { name })
     }
     pub fn optimize_vector_index(table: &LanceTable, name: String) -> Result<Self> {
-        Self::new(table.snapshot.clone(), Operation::OptimizeVector { name })
+        Self::for_admin(table, Operation::OptimizeVector { name })
     }
     pub fn drop_index(table: &LanceTable, name: String) -> Result<Self> {
-        Self::new(table.snapshot.clone(), Operation::Drop { name })
+        Self::for_admin(table, Operation::Drop { name })
     }
     /// Read-only preflight before the frontend records a durable intent.
     /// Execution repeats the check on the pinned dataset.
     pub async fn check_compaction(table: &LanceTable) -> Result<()> {
+        Self::require_unscoped(table)?;
         let ds = DatasetBuilder::from_uri(&table.snapshot.uri)
             .with_version(table.snapshot.version)
             .with_storage_options(storage_options())
@@ -207,11 +240,11 @@ impl FtsTable {
         Ok(())
     }
     pub fn compact(table: &LanceTable, target_rows: u64) -> Result<Self> {
-        Self::new(table.snapshot.clone(), Operation::Compact { target_rows })
+        Self::for_admin(table, Operation::Compact { target_rows })
     }
     pub fn rewrite(table: &LanceTable, column: String, target_rows: u64) -> Result<Self> {
-        Self::new(
-            table.snapshot.clone(),
+        Self::for_admin(
+            table,
             Operation::SortedRewrite {
                 column,
                 target_rows,
@@ -229,7 +262,7 @@ impl FtsTable {
         }
     }
     pub fn optimize(table: &LanceTable, name: String) -> Result<Self> {
-        Self::new(table.snapshot.clone(), Operation::Optimize { name })
+        Self::for_admin(table, Operation::Optimize { name })
     }
     pub(crate) fn is_search(&self) -> bool {
         matches!(self.operation, Operation::Search { .. })

@@ -1,0 +1,304 @@
+//! Read ownership, view definitions and table locations from one directory manifest.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use datafusion::{
+    arrow::{
+        datatypes::SchemaRef,
+        record_batch::{RecordBatchIterator, RecordBatchReader},
+    },
+    common::Result,
+    prelude::SessionContext,
+};
+use lance_sdk::dataset::builder::DatasetBuilder;
+
+use super::{
+    change::{change_rows, CatalogChange},
+    options::ScopedStorage,
+    ownership,
+    views::{ViewDefinition, ViewPath},
+    CatalogOwnership, LanceCatalog, ObjectPath,
+};
+use crate::{
+    external, invalid,
+    recovery::{resolve_scoped_append, resolve_scoped_creation},
+    LanceTable, WriteIntent, WriteKind, WriteOptions,
+};
+
+#[cfg(test)]
+#[path = "scoped_snapshot_tests.rs"]
+mod tests;
+
+/// A scoped catalog manifest pinned for read authorization and table lookup.
+pub struct ScopedCatalogSnapshot {
+    catalog: Arc<LanceCatalog>,
+    generation: String,
+    version: u64,
+    ownership: Arc<CatalogOwnership>,
+    views: BTreeMap<ViewPath, ViewDefinition>,
+    locations: Arc<BTreeMap<ObjectPath, String>>,
+}
+
+impl LanceCatalog {
+    /// Read the current manifest using this catalog's explicit storage settings.
+    pub async fn scoped_snapshot(self: &Arc<Self>) -> Result<ScopedCatalogSnapshot> {
+        let storage = self
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        let uri = format!("{}/__manifest", self.root().trim_end_matches('/'));
+        ScopedStorage::check_location(self.root(), &uri).await?;
+        let ds = DatasetBuilder::from_uri(&uri)
+            .with_storage_options(storage.options())
+            .load()
+            .await
+            .map_err(external)?;
+        if !ds.manifest().base_paths.is_empty() {
+            return Err(invalid("Scoped catalog manifest has external base paths"));
+        }
+        for key in [
+            "lance.namespace.manifest.reader_feature_flags",
+            "lance.namespace.manifest.writer_feature_flags",
+        ] {
+            if let Some(raw) = ds.metadata().get(key) {
+                if raw.parse::<u64>().map_err(external)? != 0 {
+                    return Err(invalid("Unsupported scoped catalog feature flags"));
+                }
+            }
+        }
+        let creation = ds
+            .read_transaction_by_version(1)
+            .await
+            .map_err(external)?
+            .ok_or_else(|| invalid("Missing catalog creation transaction"))?;
+        let batch = ownership::read_batch(&ds).await?;
+        let view_rows = ownership::read_view_rows(&ds, &batch)?;
+        let ownership = ownership::identities(&batch, &view_rows)?;
+        let mut views = BTreeMap::new();
+        for (namespace, (_, definitions)) in view_rows {
+            for (name, definition) in definitions {
+                let mut path = namespace.clone();
+                path.push(name);
+                super::validate_path(&path)?;
+                views.insert(path, definition);
+            }
+        }
+        let ids = ownership::strings(&batch, "object_id")?;
+        let kinds = ownership::strings(&batch, "object_type")?;
+        let locations = ownership::strings(&batch, "location")?;
+        let locations = (0..batch.num_rows())
+            .filter(|row| kinds.value(*row) == "table")
+            .filter_map(|row| {
+                super::views::text(locations, row).map(|location| {
+                    (
+                        super::views::namespace_path(ids.value(row)),
+                        location.to_owned(),
+                    )
+                })
+            })
+            .collect();
+        Ok(ScopedCatalogSnapshot {
+            catalog: self.clone(),
+            generation: creation.uuid,
+            version: ds.version_id(),
+            ownership: Arc::new(ownership),
+            views,
+            locations: Arc::new(locations),
+        })
+    }
+}
+
+impl ScopedCatalogSnapshot {
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    pub fn ownership(&self) -> Arc<CatalogOwnership> {
+        self.ownership.clone()
+    }
+
+    /// View definitions from the same version as the ownership records.
+    pub fn views(&self) -> &BTreeMap<ViewPath, ViewDefinition> {
+        &self.views
+    }
+
+    fn manifest_uri(&self) -> String {
+        format!("{}/__manifest", self.catalog.root().trim_end_matches('/'))
+    }
+
+    /// Prepare a journal intent for creating an owned table.
+    pub async fn prepare_create_table(&self, change: &CatalogChange) -> Result<WriteIntent> {
+        let CatalogChange::CreateOwnedTable { .. } = change else {
+            return Err(invalid("Expected an owned table creation"));
+        };
+        let storage = self
+            .catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        let intent = WriteIntent {
+            kind: WriteKind::Catalog,
+            uri: self.manifest_uri(),
+            read_version: self.version,
+            mutation_id: uuid::Uuid::new_v4().to_string(),
+            creation_transaction: self.generation.clone(),
+        };
+        ScopedStorage::check_location(self.catalog.root(), &intent.uri).await?;
+        change_rows(&intent, change, storage.options(), true).await?;
+        Ok(intent)
+    }
+
+    /// Publish only an empty owned table, using this snapshot's credentials
+    /// for staging and its pinned manifest version for the commit slot.
+    pub async fn publish_create_table(
+        &self,
+        intent: &WriteIntent,
+        change: &CatalogChange,
+        schema: SchemaRef,
+    ) -> Result<u64> {
+        self.publish_create_from_reader(
+            intent,
+            change,
+            Box::new(RecordBatchIterator::new(std::iter::empty(), schema)),
+            WriteOptions::default(),
+        )
+        .await
+    }
+
+    /// Stage Arrow data and publish an owned table using this snapshot. The
+    /// reader should be fully spooled before the host admits the journal intent.
+    pub async fn publish_create_from_reader(
+        &self,
+        intent: &WriteIntent,
+        change: &CatalogChange,
+        reader: Box<dyn RecordBatchReader + Send>,
+        options: WriteOptions,
+    ) -> Result<u64> {
+        if !matches!(change, CatalogChange::CreateOwnedTable { .. })
+            || !self.is_catalog_intent(intent)
+            || self.version != intent.read_version
+        {
+            return Err(invalid(
+                "Expected a table creation for this catalog snapshot",
+            ));
+        }
+        super::write::publish_scoped_creation(&self.catalog, intent, change, reader, options).await
+    }
+
+    /// Read-only recovery of an exact tagged catalog overwrite. Never opens
+    /// an untrusted journal URI or writes a fence to an unresolved slot.
+    pub async fn committed_table_creation(
+        &self,
+        table: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if !self.is_catalog_intent(intent) {
+            return Ok(None);
+        }
+        let storage = self
+            .catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        let ds = self
+            .catalog
+            .load_scoped_dataset(&self.manifest_uri(), storage)
+            .await?;
+        resolve_scoped_creation(&ds, intent, table).await
+    }
+
+    fn is_catalog_intent(&self, intent: &WriteIntent) -> bool {
+        intent.kind == WriteKind::Catalog
+            && !intent.mutation_id.is_empty()
+            && intent.uri == self.manifest_uri()
+            && intent.creation_transaction == self.generation
+    }
+
+    /// Prepare an append against this snapshot's registered table location using
+    /// explicit credentials. The provider and intent share the same commit ID
+    /// and table creation identity; neither contains storage secrets.
+    pub async fn prepare_append(&self, table: &[String]) -> Result<(LanceTable, WriteIntent)> {
+        let dataset = self.load_registered_table(table).await?;
+        let scope = self
+            .catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?
+            .scope
+            .clone();
+        let mut provider =
+            LanceTable::from_open_dataset(&dataset)?.with_scan_storage_scope(scope)?;
+        let creation_transaction = crate::recovery::creation_transaction(&dataset).await?;
+        provider.snapshot.fixed_mutation_id = true;
+        provider.snapshot.append_creation = Some(creation_transaction.clone());
+        let intent = WriteIntent {
+            kind: WriteKind::Dml,
+            uri: provider.snapshot.uri.clone(),
+            read_version: provider.snapshot.version,
+            mutation_id: provider.snapshot.mutation_id.clone(),
+            creation_transaction,
+        };
+        Ok((provider, intent))
+    }
+
+    async fn load_registered_table(&self, table: &[String]) -> Result<lance_sdk::Dataset> {
+        let relative = self
+            .locations
+            .get(table)
+            .ok_or_else(|| invalid("Table not registered in scoped catalog"))?;
+        let location = self.catalog.resolve_relative_location(relative)?;
+        let storage = self
+            .catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        self.catalog.load_scoped_dataset(&location, storage).await
+    }
+
+    /// Read commit evidence for a fixed-slot append to a registered table.
+    /// The recorded intent must point to this snapshot's location for `table`.
+    /// Neither an unproven outcome nor a fence allows replay as committed.
+    pub async fn committed_append(
+        &self,
+        table: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if intent.kind != WriteKind::Dml || intent.mutation_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(relative) = self.locations.get(table) else {
+            return Ok(None);
+        };
+        let location = self.catalog.resolve_relative_location(relative)?;
+        // Local table snapshots can use either path spelling. This compares
+        // strings only; do not try opening or resolving the journal's URI.
+        if strip_file_scheme(&location) != strip_file_scheme(&intent.uri) {
+            return Ok(None);
+        }
+        let dataset = self.load_registered_table(table).await?;
+        resolve_scoped_append(&dataset, intent).await
+    }
+
+    /// Register only admitted names; lazy opens use this snapshot's locations,
+    /// never a fresh path lookup that could point at a replacement table.
+    pub async fn register(
+        &self,
+        ctx: &SessionContext,
+        namespaces: impl IntoIterator<Item = ObjectPath>,
+        tables: &BTreeSet<ObjectPath>,
+    ) -> Result<()> {
+        self.catalog
+            .register_tables(ctx, namespaces, Some(tables), Some(self.locations.clone()))
+            .await
+    }
+}
+
+fn strip_file_scheme(uri: &str) -> &str {
+    uri.strip_prefix("file://")
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or(uri)
+}

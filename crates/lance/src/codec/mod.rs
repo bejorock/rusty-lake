@@ -16,9 +16,15 @@ use crate::{external, invalid};
 const VECTOR_MAGIC: &[u8] = b"erica-lance-vector-exact-v1\0";
 const VECTOR_RELATION_MAGIC: &[u8] = b"erica-lance-vector-relation-v1\0";
 const VECTOR_ANN_MAGIC: &[u8] = b"erica-lance-vector-bounded-ann-v1\0";
+const SCOPED_VECTOR_MAGIC: &[u8] = b"erica-lance-scoped-vector-v1\0";
 const FTS_MAGIC: &[u8] = b"erica-lance-fts-v1\0";
+const SCOPED_FTS_MAGIC: &[u8] = b"erica-lance-scoped-fts-v1\0";
 const MAGIC: &[u8] = b"erica-lance-v1\0";
+const SCOPED_MAGIC: &[u8] = b"erica-lance-scoped-v1\0";
 const MUTATION_MAGIC: &[u8] = b"erica-lance-mutation-v1\0";
+const SCOPED_APPEND_MAGIC: &[u8] = b"erica-lance-scoped-append-v1\0";
+// Old schedulers/workers must reject rather than ignore a required creation check.
+const GUARDED_APPEND_MAGIC: &[u8] = b"erica-lance-guarded-append-v1\0";
 
 pub fn logical_codec() -> Arc<dyn LogicalExtensionCodec> {
     Arc::new(logical::LogicalCodec::default())
@@ -30,7 +36,18 @@ pub fn physical_codec() -> Arc<dyn PhysicalExtensionCodec> {
 pub fn physical_codec_with_embedding(
     runtime: rusty_lake_embedding::EmbeddingRuntime,
 ) -> Arc<dyn PhysicalExtensionCodec> {
-    Arc::new(physical::PhysicalCodec::with_embedding(runtime))
+    physical_codec_for_executor(Some(runtime), None)
+}
+
+/// Build the worker codec with process-local services that are not on the wire.
+pub fn physical_codec_for_executor(
+    embedding: Option<rusty_lake_embedding::EmbeddingRuntime>,
+    scan_storage: Option<Arc<dyn crate::ScanStorageResolver>>,
+) -> Arc<dyn PhysicalExtensionCodec> {
+    Arc::new(physical::PhysicalCodec::new(
+        embedding,
+        scan_storage.map(crate::storage::ScanStorageHook),
+    ))
 }
 
 fn vector_tag(table: &crate::VectorTable) -> &'static [u8] {
@@ -43,28 +60,66 @@ fn vector_tag(table: &crate::VectorTable) -> &'static [u8] {
     }
 }
 
-fn vector_payload(buf: &[u8]) -> Option<&[u8]> {
-    buf.strip_prefix(VECTOR_ANN_MAGIC)
-        .or_else(|| buf.strip_prefix(VECTOR_RELATION_MAGIC))
-        .or_else(|| buf.strip_prefix(VECTOR_MAGIC))
-}
-
-fn validate_vector_tag(buf: &[u8], table: &crate::VectorTable) -> Result<()> {
-    if buf.starts_with(VECTOR_RELATION_MAGIC) != table.is_scored_relation()
-        || buf.starts_with(VECTOR_ANN_MAGIC) != table.is_sql_bounded_ann()
-    {
-        return Err(invalid("Vector provider mode does not match wire tag"));
+// A scoped frame wraps the existing mode tag; stock frames remain byte-for-byte unchanged.
+fn encode_vector<T: Serialize>(
+    table: &crate::VectorTable,
+    value: &T,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    let tag = vector_tag(table);
+    if let Some(scope) = &table.scan_scope {
+        buf.extend_from_slice(SCOPED_VECTOR_MAGIC);
+        encode(tag, &(value, scope), buf)
+    } else {
+        encode(tag, value, buf)
     }
-    Ok(())
 }
 
-fn encode<T: Serialize>(value: &T, buf: &mut Vec<u8>) -> Result<()> {
-    buf.extend_from_slice(MAGIC);
+struct VectorPayload<'a> {
+    tag: &'static [u8],
+    bytes: &'a [u8],
+    scoped: bool,
+}
+
+fn vector_payload(buf: &[u8]) -> Option<VectorPayload<'_>> {
+    let inner = buf.strip_prefix(SCOPED_VECTOR_MAGIC);
+    let frame = inner.unwrap_or(buf);
+    let tag = [VECTOR_ANN_MAGIC, VECTOR_RELATION_MAGIC, VECTOR_MAGIC]
+        .into_iter()
+        .find(|tag| frame.starts_with(tag))?;
+    Some(VectorPayload {
+        tag,
+        bytes: &frame[tag.len()..],
+        scoped: inner.is_some(),
+    })
+}
+
+impl VectorPayload<'_> {
+    fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<(T, Option<String>)> {
+        if self.scoped {
+            let (value, scope): (T, String) =
+                serde_json::from_slice(self.bytes).map_err(external)?;
+            Ok((value, Some(scope)))
+        } else {
+            Ok((serde_json::from_slice(self.bytes).map_err(external)?, None))
+        }
+    }
+
+    fn validate_mode(&self, table: &crate::VectorTable) -> Result<()> {
+        if self.tag != vector_tag(table) {
+            return Err(invalid("Vector provider mode does not match wire tag"));
+        }
+        Ok(())
+    }
+}
+
+fn encode<T: Serialize>(tag: &[u8], value: &T, buf: &mut Vec<u8>) -> Result<()> {
+    buf.extend_from_slice(tag);
     serde_json::to_writer(buf, value).map_err(external)
 }
-fn decode<T: serde::de::DeserializeOwned>(buf: &[u8]) -> Result<T> {
+fn decode<T: serde::de::DeserializeOwned>(tag: &[u8], buf: &[u8]) -> Result<T> {
     let payload = buf
-        .strip_prefix(MAGIC)
+        .strip_prefix(tag)
         .ok_or_else(|| invalid("Unsupported Lance codec version"))?;
     serde_json::from_slice(payload).map_err(external)
 }

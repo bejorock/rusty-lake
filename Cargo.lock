@@ -5658,13 +5658,20 @@ name = "query-runtime"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "ballista",
  "ballista-core",
  "ballista-executor",
  "ballista-scheduler",
  "datafusion",
  "datafusion-proto",
  "lance 0.1.1",
+ "lance 14.0.3",
+ "lance-index",
+ "object_store 0.14.2",
  "rusty-lake-embedding",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -1,8 +1,7 @@
 //! Reusable rusty-lake Flight SQL frontend over Ballista and a Lance catalog.
 //!
-//! Embed [`FrontendServer`] to serve one fixed warehouse without using the OSS
-//! command-line entry point. Tenant routing and per-job storage credentials are
-//! not part of this API.
+//! Embed [`FrontendServer`] to serve a fixed warehouse or opt into authenticated,
+//! catalog-bound read sessions without using the OSS command-line entry point.
 
 mod auth;
 mod authorization;
@@ -17,11 +16,15 @@ mod server;
 #[cfg(test)]
 mod tests;
 pub mod users;
+mod warehouse;
 
 pub use auth::IdentityProvider;
-pub use authorization::{WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind};
+pub use authorization::{
+    ScopedReadAccess, WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind,
+};
 pub use configuration::environment::load as load_environment;
 pub use extensions::{
     CatalogSnapshot, ExtensionCaller, QueryExtensions, SourceSnapshot, TableFunctionSnapshot,
 };
-pub use server::{FrontendAuth, FrontendConfig, FrontendServer, FrontendTls};
+pub use server::{FrontendAuth, FrontendConfig, FrontendServer, FrontendTls, ScopedReadConfig};
+pub use warehouse::WAREHOUSE_HEADER;

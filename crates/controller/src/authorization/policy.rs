@@ -1,5 +1,7 @@
 //! Evaluate namespace access against a pinned catalog and a current account
 //! revision. Role membership grants only the powers stored for each resource.
+use std::sync::Arc;
+
 use lance::{
     CatalogChange, CatalogOwnership, NamespaceIdentity, NamespaceOwner, RelationKind, WriteIntent,
 };
@@ -9,7 +11,7 @@ use super::{store, Grantee, Privilege, Resource, RoleChange};
 use crate::{auth::AccountStamp, control::Postgres, WarehouseReadRelation};
 
 pub(crate) struct Access {
-    ownership: CatalogOwnership,
+    ownership: Arc<CatalogOwnership>,
 }
 
 fn denied() -> Status {
@@ -21,7 +23,11 @@ impl Access {
         let ownership = lance::catalog_ownership(intent)
             .await
             .map_err(|_| Status::failed_precondition("Cannot read catalog ownership"))?;
-        Ok(Self { ownership })
+        Ok(Self::for_snapshot(Arc::new(ownership)))
+    }
+
+    pub(crate) fn for_snapshot(ownership: Arc<CatalogOwnership>) -> Self {
+        Self { ownership }
     }
 
     pub(crate) async fn principal(

@@ -5,6 +5,7 @@ use arrow_flight::sql::{server::PeekableFlightDataStream, *};
 use tonic::{Request, Status};
 
 use super::{
+    scoped_write::scoped_write_state,
     status::{client_request_id, internal, operation_error},
     SqlService,
 };
@@ -34,6 +35,17 @@ impl SqlService {
         caller: crate::auth::Caller,
         stream: impl futures::Stream<Item = Result<arrow_flight::FlightData, Status>> + Send + 'static,
     ) -> Result<i64, Status> {
+        let scoped = self.app.is_scoped();
+        if scoped {
+            if self.app.max_upload_bytes == 0 {
+                return Err(Status::unimplemented(
+                    "Scoped Arrow ingestion is not enabled",
+                ));
+            }
+            scoped_write_state(&caller)?;
+        } else {
+            self.app.fixed()?;
+        }
         if command.transaction_id.is_some() || command.temporary {
             return Err(Status::unimplemented(
                 "Transactions and temporary tables are not supported",
@@ -75,6 +87,21 @@ impl SqlService {
                 .await?
                 .into_parts();
         let identity = format!("Arrow ingest {command_identity} sha256:{digest}");
+        if scoped {
+            return self
+                .execute_scoped_table_creation(
+                    caller,
+                    request_id,
+                    identity,
+                    lance::CatalogChange::CreateTable {
+                        path,
+                        if_not_exists: false,
+                    },
+                    Box::new(reader),
+                    options,
+                )
+                .await;
+        }
         let catalog_guard = self.namespace_gate.clone().write_owned().await;
         let destination_guard = self.writes.acquire(key.clone()).await?;
         let service = self.clone();
@@ -82,7 +109,7 @@ impl SqlService {
         // if the client disconnects before receiving the result.
         tokio::spawn(async move {
             let (_destination, _catalog) = (destination_guard, catalog_guard);
-            let app = &service.app;
+            let warehouse = service.app.fixed()?;
             // An upload may outlive a login or a grant. Neither authorizes
             // publication until checked under the catalog gate.
             let principal = if service.namespace_preview {
@@ -96,7 +123,7 @@ impl SqlService {
                 None => caller.principal.as_deref().map(str::to_owned),
             };
             if let Some(id) = request_id.as_deref() {
-                if let Some(rows) = app
+                if let Some(rows) = warehouse
                     .journal
                     .request_result(id, &identity, Some(&key), owner.as_deref())
                     .await?
@@ -106,8 +133,8 @@ impl SqlService {
             }
             // Check the current catalog and ledger, not their state at the
             // beginning of the upload. Publication changes the shared manifest.
-            app.journal.admit(&key).await?;
-            app.journal.admit_namespace_change().await?;
+            warehouse.journal.admit(&key).await?;
+            warehouse.journal.admit_namespace_change().await?;
             let change = lance::CatalogChange::CreateTable {
                 path,
                 if_not_exists: false,
@@ -116,7 +143,7 @@ impl SqlService {
                 let (intent, access) = service.ownership_snapshot().await?;
                 (intent, access.bind_catalog(principal, change)?)
             } else {
-                let intent = lance::prepare_catalog_write(app.catalog.root())
+                let intent = lance::prepare_catalog_write(warehouse.catalog.root())
                     .await
                     .map_err(internal)?;
                 (intent, change)
@@ -124,7 +151,7 @@ impl SqlService {
             lance::validate_catalog_change(&intent, &change)
                 .await
                 .map_err(internal)?;
-            let op = app
+            let op = warehouse
                 .journal
                 .begin_request(key, &identity, intent.clone(), request_id, owner)
                 .await?;
@@ -133,7 +160,8 @@ impl SqlService {
                     .await
                     .map_err(|e| operation_error(&op.id, e))?;
             let rows = i64::try_from(rows).map_err(|e| operation_error(&op.id, e))?;
-            app.journal
+            warehouse
+                .journal
                 .committed(&op.id, rows)
                 .await
                 .map_err(|e| operation_error(&op.id, e))?;
@@ -189,7 +217,14 @@ mod tests {
                 1
             );
         }
-        let ops = service.app.journal.operations().await.unwrap();
+        let ops = service
+            .app
+            .fixed()
+            .unwrap()
+            .journal
+            .operations()
+            .await
+            .unwrap();
         assert_eq!(ops.len(), 1);
         assert!(ops[0].owner.is_none());
         let error = service
@@ -199,6 +234,7 @@ mod tests {
                 crate::auth::Caller {
                     principal: Some("named_user".into()),
                     session: Some([1; 32]),
+                    ..Default::default()
                 },
                 payload(),
             )
@@ -209,7 +245,18 @@ mod tests {
             error.message(),
             "Request ID is not available to this caller"
         );
-        assert_eq!(service.app.journal.operations().await.unwrap().len(), 1);
+        assert_eq!(
+            service
+                .app
+                .fixed()
+                .unwrap()
+                .journal
+                .operations()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -267,7 +314,7 @@ mod tests {
                 .try_write()
                 .expect("stalled upload must not block catalog writes");
             crate::catalog::management::update(
-                &service.app.catalog,
+                &service.app.fixed().unwrap().catalog,
                 "CREATE TABLE upload (id BIGINT)",
             )
             .await
@@ -282,10 +329,10 @@ mod tests {
             result.is_err(),
             "finished upload must not overwrite the intervening create"
         );
-        assert!(service.app.journal.operations().await.unwrap().is_empty());
+        let fixed = service.app.fixed().unwrap();
+        assert!(fixed.journal.operations().await.unwrap().is_empty());
         assert_eq!(
-            service
-                .app
+            fixed
                 .catalog
                 .table_at(&["upload".into()])
                 .await

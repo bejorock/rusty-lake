@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tonic::Status;
 
@@ -29,7 +29,14 @@ pub(crate) struct Operation {
 struct Ledger {
     format: u32,
     root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scoped: Option<ScopedIdentity>,
     operations: BTreeMap<String, Operation>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ScopedIdentity {
+    warehouse_id: String,
+    catalog_generation: String,
 }
 struct State {
     ledger: Ledger,
@@ -38,13 +45,47 @@ struct State {
 pub(crate) struct Journal {
     directory: PathBuf,
     state: Mutex<State>,
+    scoped: Option<ScopedRecovery>,
     _lock: File,
 }
+
+struct ScopedRecovery {
+    identity: ScopedIdentity,
+    catalog: Arc<lance::LanceCatalog>,
+}
+
 fn error(e: impl std::fmt::Display) -> Status {
     Status::internal(format!("Write journal: {e}"))
 }
 impl Journal {
     pub(crate) fn open(directory: &Path, root: &str) -> anyhow::Result<Self> {
+        Self::open_with_identity(directory, root, None)
+    }
+
+    pub(crate) fn open_scoped(
+        directory: &Path,
+        catalog: Arc<lance::LanceCatalog>,
+        warehouse_id: String,
+        catalog_generation: String,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_identity(
+            directory,
+            catalog.root(),
+            Some(ScopedRecovery {
+                catalog: catalog.clone(),
+                identity: ScopedIdentity {
+                    warehouse_id,
+                    catalog_generation,
+                },
+            }),
+        )
+    }
+
+    fn open_with_identity(
+        directory: &Path,
+        root: &str,
+        scoped: Option<ScopedRecovery>,
+    ) -> anyhow::Result<Self> {
         // Sync every newly created parent, including nested --state-dir paths.
         let mut created = Vec::new();
         let mut ancestor = directory;
@@ -81,20 +122,34 @@ impl Journal {
             .open(directory.join("owner.lock"))?;
         lock.try_lock()
             .map_err(|_| anyhow::anyhow!("Journal is already owned by another frontend"))?;
+        let identity = scoped.as_ref().map(|scope| scope.identity.clone());
+        // Keep stock format 1 unchanged; older stock binaries reject format 2.
+        let format = if scoped.is_some() { 2 } else { 1 };
         let path = directory.join("operations.json");
-        let ledger: Ledger = if path.exists() {
-            serde_json::from_slice(&fs::read(path)?)?
-        } else {
-            Ledger {
-                format: 1,
-                root: root.to_owned(),
-                ..Default::default()
+        let (ledger, fresh): (Ledger, bool) = match fs::read(path) {
+            Ok(bytes) => {
+                let ledger: Ledger = serde_json::from_slice(&bytes)?;
+                anyhow::ensure!(
+                    ledger.format == format && ledger.root == root,
+                    "Journal format/catalog root mismatch"
+                );
+                anyhow::ensure!(
+                    ledger.scoped == identity,
+                    "Journal warehouse binding mismatch"
+                );
+                (ledger, false)
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+                Ledger {
+                    format,
+                    root: root.to_owned(),
+                    scoped: identity,
+                    ..Default::default()
+                },
+                true,
+            ),
+            Err(err) => return Err(err.into()),
         };
-        anyhow::ensure!(
-            ledger.format == 1 && ledger.root == root,
-            "Journal format/catalog root mismatch"
-        );
         for (id, op) in &ledger.operations {
             anyhow::ensure!(
                 id == &op.id && uuid::Uuid::parse_str(id).is_ok(),
@@ -131,22 +186,28 @@ impl Journal {
                 "Invalid mutation identity"
             );
         }
+        let mut state = State {
+            ledger,
+            poisoned: false,
+        };
+        // Persist a scoped binding even before admitting the first operation.
+        if fresh && scoped.is_some() {
+            Self::persist(&directory, &mut state)?;
+        }
         Ok(Self {
             directory,
-            state: Mutex::new(State {
-                ledger,
-                poisoned: false,
-            }),
+            state: Mutex::new(state),
+            scoped,
             _lock: lock,
         })
     }
-    fn persist(&self, state: &mut State) -> Result<(), Status> {
+    fn persist(directory: &Path, state: &mut State) -> Result<(), Status> {
         let result = (|| -> anyhow::Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
             file.write_all(&serde_json::to_vec(&state.ledger)?)?;
             file.as_file().sync_all()?;
-            file.persist(self.directory.join("operations.json"))?;
-            File::open(&self.directory)?.sync_all()?;
+            file.persist(directory.join("operations.json"))?;
+            File::open(directory)?.sync_all()?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -215,7 +276,7 @@ impl Journal {
             rows: None,
         };
         state.ledger.operations.insert(op.id.clone(), op.clone());
-        self.persist(&mut state)?;
+        Self::persist(&self.directory, &mut state)?;
         Ok(op)
     }
     pub(crate) fn committed(&self, id: &str, rows: i64) -> Result<(), Status> {
@@ -230,14 +291,21 @@ impl Journal {
             .ok_or_else(|| error("Missing operation"))?;
         op.state = "committed".into();
         op.rows = Some(rows);
-        self.persist(&mut state)
+        Self::persist(&self.directory, &mut state)
     }
     pub(crate) async fn reconcile(&self, key: Option<&Key>) -> Result<(), Status> {
-        for op in self
+        let pending: Vec<_> = self
             .operations()?
             .into_iter()
             .filter(|op| op.state == "pending" && key.is_none_or(|key| key == &op.key))
-        {
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if let Some(scope) = &self.scoped {
+            return self.reconcile_scoped(scope, pending).await;
+        }
+        for op in pending {
             // Failure to read evidence is not evidence of non-publication.
             if let Ok(resolution) = lance::resolve_write(&op.intent).await {
                 self.record_resolution(&op.id, resolution)?;
@@ -245,6 +313,33 @@ impl Journal {
         }
         Ok(())
     }
+    async fn reconcile_scoped(
+        &self,
+        scope: &ScopedRecovery,
+        pending: Vec<Operation>,
+    ) -> Result<(), Status> {
+        // Errors and catalog replacements are not evidence of non-publication.
+        let Ok(snapshot) = scope.catalog.scoped_snapshot().await else {
+            return Ok(());
+        };
+        if snapshot.generation() != scope.identity.catalog_generation {
+            return Ok(());
+        }
+        for op in pending {
+            let [catalog, schema, table] = &op.key;
+            let path = lance::resolved_path(catalog, schema, table);
+            let outcome = if op.intent.kind == lance::WriteKind::Catalog {
+                snapshot.committed_table_creation(&path, &op.intent).await
+            } else {
+                snapshot.committed_append(&path, &op.intent).await
+            };
+            if let Ok(Some(rows)) = outcome {
+                self.record_resolution(&op.id, lance::WriteResolution::Committed(rows))?;
+            }
+        }
+        Ok(())
+    }
+
     fn record_resolution(
         &self,
         id: &str,
@@ -267,7 +362,7 @@ impl Journal {
                     .ok_or_else(|| error("Missing operation"))?;
                 op.state = "fenced".into();
                 op.rows = None;
-                self.persist(&mut state)
+                Self::persist(&self.directory, &mut state)
             }
             lance::WriteResolution::Unresolved => Ok(()),
         }
@@ -281,15 +376,20 @@ impl Journal {
             .find(|op| op.id == id)
             .ok_or_else(|| Status::not_found("Unknown write operation"))?;
         if op.state == "pending" {
-            if op.intent.mutation_id.is_empty() {
-                return Err(Status::failed_precondition(
-                    "Legacy operation without commit identity cannot be fenced",
-                ));
+            if self.scoped.is_some() {
+                // Read commit evidence only; never place the ambient stock fence.
+                self.reconcile(Some(&op.key)).await?;
+            } else {
+                if op.intent.mutation_id.is_empty() {
+                    return Err(Status::failed_precondition(
+                        "Legacy operation without commit identity cannot be fenced",
+                    ));
+                }
+                let resolution = lance::fence_write(&op.intent).await.map_err(|e| {
+                    Status::unknown(format!("Recovery unresolved; barrier retained: {e}"))
+                })?;
+                self.record_resolution(id, resolution)?;
             }
-            let resolution = lance::fence_write(&op.intent).await.map_err(|e| {
-                Status::unknown(format!("Recovery unresolved; barrier retained: {e}"))
-            })?;
-            self.record_resolution(id, resolution)?;
         }
         let op = self
             .operations()?

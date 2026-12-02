@@ -1,0 +1,51 @@
+use uuid::Uuid;
+
+use super::{Principal, Privilege};
+
+/// Current effective grants for one verified principal in one warehouse.
+/// Resource IDs are native catalog identities, not SQL names. Direct and role
+/// grants use the same methods; the host resolves role membership and grants.
+pub struct ScopedReadAccess(pub(crate) Principal);
+
+impl ScopedReadAccess {
+    /// Start with ownership only, without any grants or role memberships.
+    pub fn new(principal_id: Uuid) -> Self {
+        Self(Principal {
+            id: principal_id,
+            admin: false,
+            roles: Default::default(),
+            grants: Default::default(),
+        })
+    }
+
+    /// Include ownership held by the given role.
+    pub fn with_role(mut self, role_id: Uuid) -> Self {
+        self.0.roles.insert(role_id);
+        self
+    }
+
+    /// Grant USAGE on the given namespace; parents need their own USAGE or owner.
+    pub fn with_usage(mut self, namespace_id: Uuid) -> Self {
+        self.0.grants.insert((namespace_id, Privilege::Usage));
+        self
+    }
+
+    /// Grant CREATE in the given namespace. USAGE still applies to it and its parents.
+    pub fn with_create(mut self, namespace_id: Uuid) -> Self {
+        self.0.grants.insert((namespace_id, Privilege::Create));
+        self
+    }
+
+    /// Grant SELECT on the given native table. Ancestor USAGE still applies.
+    pub fn with_select(mut self, table_id: Uuid) -> Self {
+        self.0.grants.insert((table_id, Privilege::Select));
+        self
+    }
+
+    /// Grant INSERT on the given native table when literal inserts are enabled.
+    /// Ancestor USAGE still applies. This does not grant SELECT.
+    pub fn with_insert(mut self, table_id: Uuid) -> Self {
+        self.0.grants.insert((table_id, Privilege::Insert));
+        self
+    }
+}

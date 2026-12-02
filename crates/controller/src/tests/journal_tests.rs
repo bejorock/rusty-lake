@@ -132,6 +132,157 @@ async fn restart_reconciles_committed_insert_delete_without_resubmitting() {
 }
 
 #[tokio::test]
+async fn scoped_restart_recognizes_only_the_bound_tables_real_append() -> anyhow::Result<()> {
+    let (dir, publisher) = fixture().await;
+    let (_other_dir, other) = fixture().await;
+    let root = publisher.root();
+    let path = dir.path().join("scoped-state");
+    let beta_path = dir.path().join("beta-state");
+    let catalog =
+        Arc::new(lance::LanceCatalog::open_scoped(root, "acme", Default::default()).await?);
+    let beta =
+        Arc::new(lance::LanceCatalog::open_scoped(other.root(), "beta", Default::default()).await?);
+    let generation = catalog.scoped_snapshot().await?.generation().to_owned();
+    let beta_generation = beta.scoped_snapshot().await?.generation().to_owned();
+    let open = || Journal::open_scoped(&path, catalog.clone(), "acme".into(), generation.clone());
+    let open_beta = || {
+        Journal::open_scoped(
+            &beta_path,
+            beta.clone(),
+            "beta".into(),
+            beta_generation.clone(),
+        )
+    };
+    let key = ["erica".into(), "public".into(), "docs".into()];
+    let other_key = ["erica".into(), "public".into(), "other".into()];
+    let sql = "INSERT INTO docs VALUES (1),(2)";
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let owner = uuid::Uuid::new_v4().to_string();
+    let (plan, intent) = prepared(&publisher, sql).await;
+    let journal = open()?;
+    let accepted = journal.begin_request(
+        key.clone(),
+        sql,
+        intent.clone(),
+        Some(request_id.clone()),
+        Some(owner.clone()),
+    )?;
+    let wrong_table = journal.begin(other_key.clone(), sql, intent.clone())?;
+    let other_journal = open_beta()?;
+    let wrong_warehouse = other_journal.begin(key.clone(), sql, intent)?;
+    assert!(journal.admit(&key).await.is_err(), "no commit yet");
+    session(&publisher)
+        .await
+        .execute_logical_plan(codec_roundtrip(plan))
+        .await?
+        .collect()
+        .await?;
+    let version = publisher.table("docs").await?.version();
+    drop(journal);
+    drop(other_journal);
+
+    let journal = open()?;
+    let beta_journal = open_beta()?;
+    journal.reconcile(None).await?;
+    beta_journal.reconcile(None).await?;
+    assert_eq!(
+        journal
+            .operations()?
+            .iter()
+            .find(|op| op.id == accepted.id)
+            .unwrap()
+            .rows,
+        Some(2)
+    );
+    let control = crate::control::Control::from(journal);
+    assert_eq!(
+        control
+            .request_result(&request_id, sql, Some(&key), Some(&owner))
+            .await?,
+        Some(2)
+    );
+    assert!(control.admit(&key).await.is_ok());
+    assert!(control.admit(&other_key).await.is_err());
+    assert!(control.recover(&wrong_table.id).await.is_err());
+    assert!(beta_journal.recover(&wrong_warehouse.id).await.is_err());
+    assert_eq!(
+        publisher.table("docs").await?.version(),
+        version,
+        "recovery must not write"
+    );
+    assert_eq!(beta.table("docs").await?.version(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_restart_recovers_only_exact_table_creation() -> anyhow::Result<()> {
+    use datafusion::arrow::{
+        array::Int64Array,
+        record_batch::{RecordBatch, RecordBatchIterator},
+    };
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner};
+
+    let (dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let open = || {
+        Journal::open_scoped(
+            &dir.path().join("scoped-state"),
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let path = lance::resolved_path("erica", "public", "new_table");
+    let key = lance::ledger_key(&path);
+    let sql = "Arrow ingest new_table";
+    let change = CatalogChange::CreateOwnedTable {
+        path,
+        if_not_exists: false,
+        identity: NamespaceIdentity::new(NamespaceOwner::User(uuid::Uuid::new_v4())),
+    };
+    let intent = snapshot.prepare_create_table(&change).await?;
+    let journal = open()?;
+    let op = journal.begin(key, sql, intent.clone())?;
+    assert!(journal.recover(&op.id).await.is_err());
+    let batch =
+        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![7, 8])) as _)])?;
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new([Ok(batch)], schema);
+    assert_eq!(
+        snapshot
+            .publish_create_from_reader(&intent, &change, Box::new(reader), Default::default())
+            .await?,
+        2
+    );
+    drop(journal); // Intentionally omit the normal ledger completion.
+
+    let journal = open()?;
+    let got = journal.recover(&op.id).await?;
+    assert_eq!(got.rows, Some(2));
+    let published = catalog.scoped_snapshot().await?;
+    let wrong = lance::resolved_path("erica", "public", "other");
+    assert_eq!(
+        published.committed_table_creation(&wrong, &intent).await?,
+        None
+    );
+    let mut foreign = intent;
+    foreign.uri.push_str("-foreign");
+    let actual = lance::resolved_path("erica", "public", "new_table");
+    assert_eq!(
+        published
+            .committed_table_creation(&actual, &foreign)
+            .await?,
+        None
+    );
+    assert_eq!(published.version(), snapshot.version() + 1);
+    assert!(journal.admit_namespace_change().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unresolved_operations_survive_restart_and_isolate_the_destination() {
     let (dir, catalog) = fixture().await;
     let path = dir.path().join("state");

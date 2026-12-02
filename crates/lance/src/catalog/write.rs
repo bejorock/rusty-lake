@@ -2,8 +2,8 @@
 //! publish ONE tagged, fixed-slot overwrite of the official V2 manifest dataset.
 //! Drops unregister only: physical reclamation is deliberately separate so a
 //! stale process can never delete a replacement table or a reader's snapshot.
-use super::change::change_rows;
 pub use super::change::CatalogChange;
+use super::{change::change_rows, options::ScopedStorage, LanceCatalog};
 use crate::{
     external, invalid, storage_options, WriteIntent, WriteKind, WriteOptions, WriteResolution,
 };
@@ -47,7 +47,9 @@ pub async fn prepare_catalog_write(root: &str) -> Result<WriteIntent> {
 }
 
 pub async fn validate_catalog_change(intent: &WriteIntent, change: &CatalogChange) -> Result<()> {
-    change_rows(intent, change).await.map(|_| ())
+    change_rows(intent, change, storage_options(), false)
+        .await
+        .map(|_| ())
 }
 
 pub async fn publish_catalog_change(
@@ -66,7 +68,56 @@ async fn publish_with_handler(
     options: WriteOptions,
     inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
 ) -> Result<u64> {
-    match crate::resolve_write(intent).await? {
+    publish(intent, change, reader, options, inner, None).await
+}
+
+pub(super) async fn publish_scoped_creation(
+    catalog: &LanceCatalog,
+    intent: &WriteIntent,
+    change: &CatalogChange,
+    reader: Box<dyn RecordBatchReader + Send>,
+    options: WriteOptions,
+) -> Result<u64> {
+    publish(intent, change, Some(reader), options, None, Some(catalog)).await
+}
+
+async fn publish(
+    intent: &WriteIntent,
+    change: &CatalogChange,
+    reader: Option<Box<dyn RecordBatchReader + Send>>,
+    options: WriteOptions,
+    inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
+    catalog: Option<&LanceCatalog>,
+) -> Result<u64> {
+    let scoped_path = match (catalog, change) {
+        (Some(_), CatalogChange::CreateOwnedTable { path, .. }) => Some(path.as_slice()),
+        (Some(_), _) => return Err(invalid("Expected scoped owned table creation")),
+        (None, _) => None,
+    };
+    let storage = || -> Result<_> {
+        match catalog {
+            Some(catalog) => Ok(catalog
+                .storage
+                .as_ref()
+                .ok_or_else(|| invalid("Expected scoped catalog"))?
+                .options()),
+            None => Ok(storage_options()),
+        }
+    };
+    let resolve = || async {
+        let Some((catalog, path)) = catalog.zip(scoped_path) else {
+            return crate::resolve_write(intent).await;
+        };
+        let storage = catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        let ds = catalog.load_scoped_dataset(&intent.uri, storage).await?;
+        Ok(crate::recovery::resolve_scoped_creation(&ds, intent, path)
+            .await?
+            .map_or(WriteResolution::Unresolved, WriteResolution::Committed))
+    };
+    match resolve().await? {
         WriteResolution::Committed(rows) => return Ok(rows),
         WriteResolution::Fenced => return Err(invalid("Catalog operation was fenced")),
         WriteResolution::Unresolved => (),
@@ -75,10 +126,15 @@ async fn publish_with_handler(
         return Err(invalid("Expected catalog write intent"));
     }
     let latest = DatasetBuilder::from_uri(&intent.uri)
-        .with_storage_options(storage_options())
+        .with_storage_options(storage()?)
         .load()
         .await
         .map_err(external)?;
+    if catalog.is_some()
+        && (latest.version_id() != intent.read_version || !latest.manifest().base_paths.is_empty())
+    {
+        return Err(invalid("Scoped catalog manifest changed"));
+    }
     if latest
         .read_transaction_by_version(1)
         .await
@@ -88,7 +144,7 @@ async fn publish_with_handler(
         return Err(invalid("Catalog generation changed"));
     }
     let (batch, mut additions, keep, stage, updates, root_update) =
-        change_rows(intent, change).await?;
+        change_rows(intent, change, storage()?, catalog.is_some()).await?;
     let mut count = 0;
     if stage {
         let root = intent
@@ -105,10 +161,16 @@ async fn publish_with_handler(
             format!("{generation}_table")
         };
         let uri = format!("{root}/{relative}");
+        if let Some(catalog) = catalog {
+            if catalog.resolve_relative_location(&relative)? != uri {
+                return Err(invalid("Invalid relative staging location"));
+            }
+            ScopedStorage::reserve_stage(catalog.root(), &uri).await?;
+        }
         let ds = Dataset::write(
             reader.ok_or_else(|| invalid("Create requires Arrow data/schema"))?,
             &uri,
-            Some(options.params()?),
+            Some(options.params_with_storage(storage()?)?),
         )
         .await
         .map_err(external)?;
@@ -184,12 +246,18 @@ async fn publish_with_handler(
     let ds = Arc::new(
         DatasetBuilder::from_uri(&intent.uri)
             .with_version(intent.read_version)
-            .with_storage_options(storage_options())
+            .with_storage_options(storage()?)
             .with_commit_handler(handler.clone())
             .load()
             .await
             .map_err(external)?,
     );
+    if catalog.is_some()
+        && (!ds.manifest().base_paths.is_empty()
+            || crate::recovery::creation_transaction(&ds).await? != intent.creation_transaction)
+    {
+        return Err(invalid("Scoped catalog manifest changed"));
+    }
     let mut tx = if let Some(value) = root_update {
         use lance_table::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
         Transaction::new(
@@ -218,22 +286,26 @@ async fn publish_with_handler(
             .await
             .map_err(external)?
     };
-    tx.transaction_properties = Some(Arc::new(
-        [
-            (
-                "erica.catalog_operation_id".into(),
-                intent.mutation_id.clone(),
-            ),
-            ("erica.rows".into(), count.to_string()),
-        ]
-        .into(),
-    ));
+    let mut properties = std::collections::HashMap::from([
+        (
+            "erica.catalog_operation_id".into(),
+            intent.mutation_id.clone(),
+        ),
+        ("erica.rows".into(), count.to_string()),
+    ]);
+    if let Some(path) = scoped_path {
+        properties.insert(
+            "erica.scoped_creation".into(),
+            serde_json::to_string(path).map_err(external)?,
+        );
+    }
+    tx.transaction_properties = Some(Arc::new(properties));
     let attempt = CommitBuilder::new(ds)
         .with_commit_handler(handler)
         .with_max_retries(0)
         .execute(tx)
         .await;
-    match crate::resolve_write(intent).await? {
+    match resolve().await? {
         WriteResolution::Committed(rows) => Ok(rows),
         _ => Err(attempt
             .err()

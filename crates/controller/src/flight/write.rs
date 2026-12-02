@@ -2,6 +2,7 @@
 //! updates. Every effect acquires its destination lane and records a durable
 //! pending operation before any remote execution.
 use arrow_flight::sql::{server::PeekableFlightDataStream, *};
+use datafusion::{logical_expr::LogicalPlan, prelude::SessionContext};
 use futures::StreamExt;
 use tonic::{Request, Status};
 
@@ -10,6 +11,13 @@ use super::{
     status::{client_request_id, internal, mutation_rows, operation_error, write_status},
     user_admin, SqlService,
 };
+
+pub(super) struct JournaledMutation {
+    pub(super) ctx: SessionContext,
+    pub(super) plan: LogicalPlan,
+    pub(super) intent: lance::WriteIntent,
+    pub(super) key: [String; 3],
+}
 
 fn reject_admin_request_id(request_id: Option<&str>) -> Result<(), Status> {
     if request_id.is_some() {
@@ -26,13 +34,28 @@ impl SqlService {
         sql: &str,
         caller: &crate::auth::Caller,
     ) -> Result<ResultPlan, Status> {
+        if self.app.is_scoped() {
+            let (ctx, snapshot, scope) = self.warehouse_session(caller, true).await?;
+            let statement = crate::catalog::names::statement(&ctx, sql)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            self.register_warehouse_views(&ctx, &snapshot, &scope, Some(&statement))
+                .await?;
+            self.register_warehouse_search(&ctx, &scope, &statement)
+                .await?;
+            return Ok(ResultPlan::Query(Box::new(
+                crate::configuration::read_statement(&ctx, statement)
+                    .await
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?,
+            ))
+            .protect(self.read_admission(Some(scope), false, Default::default())));
+        }
         let _catalog = self.namespace_gate.read().await;
         let (ctx, scope) = if self.namespace_preview {
             let scope = self.read_scope(caller).await?;
             (self.scoped_session(&scope, true, true).await?, Some(scope))
         } else {
             let ctx = self.app.session().await.map_err(internal)?;
-            crate::catalog::views::register_referenced(&ctx, self.app.catalog.root(), sql)
+            crate::catalog::views::register_referenced(&ctx, self.app.fixed()?.catalog.root(), sql)
                 .await
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             (ctx, None)
@@ -57,9 +80,10 @@ impl SqlService {
 
     pub(super) async fn update_plan(&self, sql: &str) -> Result<(), Status> {
         self.require_warehouse_data()?;
+        let catalog = &self.app.fixed()?.catalog;
         let _catalog = self.namespace_gate.read().await;
         if crate::catalog::management::is_catalog_ddl(sql) {
-            return crate::catalog::management::ddl_plan(&self.app.catalog, sql)
+            return crate::catalog::management::ddl_plan(catalog, sql)
                 .await
                 .map(|_| ());
         }
@@ -67,7 +91,7 @@ impl SqlService {
         if crate::catalog::indexes::is_index_statement(sql) {
             return crate::catalog::indexes::plan(&ctx, sql).await.map(|_| ());
         }
-        crate::catalog::views::register_referenced(&ctx, self.app.catalog.root(), sql)
+        crate::catalog::views::register_referenced(&ctx, catalog.root(), sql)
             .await
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         crate::catalog::management::mutation_plan(&ctx, sql)
@@ -82,10 +106,20 @@ impl SqlService {
         command: CommandStatementUpdate,
         mut request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        let scoped = self.app.is_scoped();
+        if !scoped
+            || !(self.scoped_insert_values || self.scoped_insert_select || self.scoped_create_table)
+        {
+            self.app.fixed()?;
+        }
         if command.transaction_id.is_some() {
             return Err(Status::unimplemented("Transactions are not supported"));
         }
-        let admin = user_admin::parse(&command.query)?;
+        let admin = if scoped {
+            None
+        } else {
+            user_admin::parse(&command.query)?
+        };
         let drain = async {
             while let Some(message) = request.get_mut().next().await {
                 let message = message?;
@@ -97,7 +131,7 @@ impl SqlService {
             }
             Ok(())
         };
-        if admin.is_some() || self.namespace_preview {
+        if scoped || admin.is_some() || self.namespace_preview {
             tokio::time::timeout(self.app.execution_timeout, drain)
                 .await
                 .map_err(|_| Status::deadline_exceeded("Statement update input timed out"))??;
@@ -106,6 +140,16 @@ impl SqlService {
         }
         let caller = crate::auth::Caller::of(&request);
         let request_id = client_request_id(request.metadata())?;
+        if scoped {
+            if crate::catalog::management::is_create_table(&command.query) {
+                return self
+                    .execute_scoped_create_table(&command.query, request_id, caller)
+                    .await;
+            }
+            return self
+                .execute_scoped_insert(&command.query, request_id, caller)
+                .await;
+        }
         if let Some(command) = admin {
             reject_admin_request_id(request_id.as_deref())?;
             return self.execute_plain_user_admin(command, &caller).await;
@@ -121,6 +165,7 @@ impl SqlService {
         command: CommandPreparedStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        self.app.fixed()?;
         let request_id = client_request_id(request.metadata())?;
         let caller = crate::auth::Caller::of(&request);
         let sql = match self.prepared(&command.prepared_statement_handle, caller.session)? {
@@ -166,15 +211,14 @@ impl SqlService {
         request_id: Option<String>,
         caller: crate::auth::Caller,
     ) -> Result<i64, Status> {
+        let journal = &self.app.fixed()?.journal;
         if self.namespace_preview {
             return self.preview_update(sql, request_id, caller).await;
         }
         let owner = caller.principal.as_deref().map(str::to_owned);
         let key = crate::control::writes::target(sql)?;
         if let Some(id) = request_id.as_deref() {
-            if let Some(rows) = self
-                .app
-                .journal
+            if let Some(rows) = journal
                 .request_result(id, sql, key.as_ref(), owner.as_deref())
                 .await?
             {
@@ -191,11 +235,11 @@ impl SqlService {
         let guard = match key.as_ref() {
             Some(key) => {
                 let guard = self.writes.acquire(key.clone()).await?;
-                self.app.journal.admit(key).await?;
+                journal.admit(key).await?;
                 Some(guard)
             }
             None => {
-                self.app.journal.admit_namespace_change().await?;
+                journal.admit_namespace_change().await?;
                 None
             }
         };
@@ -208,6 +252,7 @@ impl SqlService {
             if let Some(id) = request_id.as_deref() {
                 if let Some(rows) = service
                     .app
+                    .fixed()?
                     .journal
                     .request_result(id, &sql, key.as_ref(), owner.as_deref())
                     .await?
@@ -227,11 +272,12 @@ impl SqlService {
         request_id: Option<String>,
         owner: Option<String>,
     ) -> Result<i64, Status> {
+        let fixed = self.app.fixed()?;
         if crate::catalog::management::is_catalog_ddl(sql) {
-            self.app.journal.admit_namespace_change().await?;
+            fixed.journal.admit_namespace_change().await?;
             let (change, reader) =
-                crate::catalog::management::catalog_change(&self.app.catalog, sql).await?;
-            let intent = lance::prepare_catalog_write(self.app.catalog.root())
+                crate::catalog::management::catalog_change(&fixed.catalog, sql).await?;
+            let intent = lance::prepare_catalog_write(fixed.catalog.root())
                 .await
                 .map_err(internal)?;
             return self
@@ -242,7 +288,7 @@ impl SqlService {
         let plan = if crate::catalog::indexes::is_index_statement(sql) {
             crate::catalog::indexes::plan(&ctx, sql).await?
         } else {
-            crate::catalog::views::register_referenced(&ctx, self.app.catalog.root(), sql)
+            crate::catalog::views::register_referenced(&ctx, fixed.catalog.root(), sql)
                 .await
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             crate::catalog::management::mutation_plan(&ctx, sql).await?
@@ -259,18 +305,47 @@ impl SqlService {
         request_id: Option<String>,
         owner: Option<String>,
     ) -> Result<i64, Status> {
+        let journal = &self.app.fixed()?.journal;
         let (plan, intent) = lance::prepare_write(plan).await.map_err(internal)?;
         let intent = intent.ok_or_else(|| Status::internal("Cannot track write target"))?;
         let key = crate::control::writes::target(sql)?
             .ok_or_else(|| Status::internal("Missing destination"))?;
         if self.namespace_preview {
-            self.app.journal.admit(&key).await?;
+            journal.admit(&key).await?;
         }
-        let operation = self
-            .app
-            .journal
+        self.execute_journaled_mutation(
+            journal,
+            JournaledMutation {
+                ctx,
+                plan,
+                intent,
+                key,
+            },
+            sql,
+            request_id,
+            owner,
+        )
+        .await
+    }
+
+    pub(super) async fn execute_journaled_mutation(
+        &self,
+        journal: &crate::control::Control,
+        mutation: JournaledMutation,
+        sql: &str,
+        request_id: Option<String>,
+        owner: Option<String>,
+    ) -> Result<i64, Status> {
+        let JournaledMutation {
+            ctx,
+            plan,
+            intent,
+            key,
+        } = mutation;
+        let operation = journal
             .begin_request(key, sql, intent, request_id, owner)
             .await?;
+        let scoped = self.app.is_scoped();
         // The durable pending record exists before any remote execution.
         let result = tokio::time::timeout(self.app.execution_timeout, async {
             let batches = ctx
@@ -281,11 +356,21 @@ impl SqlService {
                 .await
                 .map_err(write_status)?;
             mutation_rows(batches)
-        }).await.unwrap_or_else(|_| Err(Status::deadline_exceeded("Scheduler/execution deadline exceeded; reconcile or fence the recorded write, never blindly resubmit")));
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let action = if scoped {
+                "outcome remains unknown; never retry with a different request ID"
+            } else {
+                "reconcile or fence the recorded write, never blindly resubmit"
+            };
+            Err(Status::deadline_exceeded(format!(
+                "Scheduler/execution deadline exceeded; {action}"
+            )))
+        });
         match result {
             Ok(rows) => {
-                self.app
-                    .journal
+                journal
                     .committed(&operation.id, rows)
                     .await
                     .map_err(|e| operation_error(&operation.id, e))?;
@@ -294,14 +379,11 @@ impl SqlService {
             Err(error) => {
                 // A matching durable transaction can resolve a lost reply.
                 // A conflict/absence cannot prove all old attempts stopped.
-                self.app
-                    .journal
+                journal
                     .reconcile(Some(&operation.key))
                     .await
                     .map_err(|e| operation_error(&operation.id, e))?;
-                if let Some(resolved) = self
-                    .app
-                    .journal
+                if let Some(resolved) = journal
                     .operations()
                     .await?
                     .into_iter()
@@ -309,9 +391,14 @@ impl SqlService {
                 {
                     return Ok(resolved.rows.expect("committed result"));
                 }
+                // Scoped reconciliation only reads commit evidence. Without it,
+                // keep the barrier instead of taking the stock fencing path.
+                if scoped {
+                    return Err(operation_error(&operation.id, error));
+                }
                 // Scheduler job graphs are volatile. Recover the WRITE outcome
                 // through its immutable Lance slot, not by resubmitting the job.
-                if let Ok(resolved) = self.app.journal.recover(&operation.id).await {
+                if let Ok(resolved) = journal.recover(&operation.id).await {
                     if resolved.state == "committed" {
                         return Ok(resolved.rows.expect("committed"));
                     }
@@ -337,6 +424,7 @@ impl SqlService {
         request_id: Option<String>,
         owner: Option<String>,
     ) -> Result<i64, Status> {
+        let journal = &self.app.fixed()?.journal;
         if let lance::CatalogChange::CreateNamespace { path, .. }
         | lance::CatalogChange::CreateOwnedNamespace { path, .. } = &change
         {
@@ -358,9 +446,7 @@ impl SqlService {
             crate::control::writes::target(sql)?
                 .unwrap_or_else(|| ["erica".into(), "system".into(), "namespace_ddl".into()])
         };
-        let op = self
-            .app
-            .journal
+        let op = journal
             .begin_request(key, sql, intent.clone(), request_id, owner)
             .await?;
         let rows =
@@ -368,8 +454,7 @@ impl SqlService {
                 .await
                 .map_err(|e| operation_error(&op.id, e))?;
         let rows = i64::try_from(rows).map_err(|e| operation_error(&op.id, e))?;
-        self.app
-            .journal
+        journal
             .committed(&op.id, rows)
             .await
             .map_err(|e| operation_error(&op.id, e))?;

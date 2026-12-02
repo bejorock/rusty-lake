@@ -28,6 +28,8 @@ use tonic::{
 };
 use zeroize::Zeroizing;
 
+use crate::warehouse::{ScopedWarehouses, WarehouseBinding, WarehouseReader};
+
 pub(crate) use accounts::AccountStamp;
 use accounts::Accounts;
 pub(crate) use administration::UserChange;
@@ -46,6 +48,7 @@ pub(crate) struct SessionLimits {
 pub(crate) struct Caller {
     pub(crate) principal: Option<Arc<str>>,
     pub(crate) session: Option<[u8; 32]>,
+    pub(crate) warehouse: Option<WarehouseReader>,
 }
 
 impl Caller {
@@ -62,6 +65,7 @@ impl Caller {
 struct Session {
     principal: Arc<str>,
     account: Option<AccountStamp>,
+    warehouse: Option<WarehouseBinding>,
     expires: Instant,
 }
 
@@ -74,6 +78,7 @@ pub(crate) struct Auth {
     users: Users,
     dummy: password::Verifier,
     identity: Option<Arc<dyn IdentityProvider>>,
+    warehouses: Option<ScopedWarehouses>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     password_checks: Arc<tokio::sync::Semaphore>,
     limits: SessionLimits,
@@ -81,11 +86,27 @@ pub(crate) struct Auth {
 
 impl Auth {
     pub(crate) fn load(path: &Path, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
+        Self::load_file(path, limits, None)
+    }
+
+    pub(crate) fn load_scoped(
+        path: &Path,
+        limits: SessionLimits,
+        warehouses: ScopedWarehouses,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::load_file(path, limits, Some(warehouses))
+    }
+
+    fn load_file(
+        path: &Path,
+        limits: SessionLimits,
+        warehouses: Option<ScopedWarehouses>,
+    ) -> anyhow::Result<Arc<Self>> {
         let users = password::load(path)?
             .into_iter()
             .map(|(name, secret)| (name, Arc::new(secret)))
             .collect();
-        Self::new(Users::File(users), limits)
+        Self::configured(Users::File(users), limits, None, warehouses)
     }
 
     pub(crate) async fn managed(
@@ -104,22 +125,25 @@ impl Auth {
             Users::Managed(Accounts::open(database).await?),
             limits,
             Some(identity),
+            None,
         )
     }
 
     fn new(users: Users, limits: SessionLimits) -> anyhow::Result<Arc<Self>> {
-        Self::configured(users, limits, None)
+        Self::configured(users, limits, None, None)
     }
 
     fn configured(
         users: Users,
         limits: SessionLimits,
         identity: Option<Arc<dyn IdentityProvider>>,
+        warehouses: Option<ScopedWarehouses>,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             users,
             dummy: password::Verifier::derive(b"not a user credential")?,
             identity,
+            warehouses,
             sessions: Default::default(),
             password_checks: Arc::new(tokio::sync::Semaphore::new(limits.max_password_checks)),
             limits,
@@ -179,7 +203,7 @@ impl Auth {
             };
             let account = users.enabled_stamp(id).await?.ok_or_else(invalid)?;
             return self
-                .finish_login(account_principal(account), Some(account))
+                .finish_login(account_principal(account), Some(account), None)
                 .await;
         }
         let (account, verifier) = match &self.users {
@@ -190,13 +214,13 @@ impl Auth {
             },
         };
         let auth = self.clone();
-        let valid = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            verifier
+        let (valid, permit) = tokio::task::spawn_blocking(move || {
+            let valid = verifier
                 .as_deref()
                 .unwrap_or(&auth.dummy)
                 .verify(&credentials[name_end + 1..])
-                && verifier.is_some()
+                && verifier.is_some();
+            (valid, permit)
         })
         .await
         .map_err(|_| Status::internal("Login verification failed"))?;
@@ -204,13 +228,20 @@ impl Auth {
             return Err(invalid());
         }
         let principal = account.map_or_else(|| username.into(), account_principal);
-        self.finish_login(principal, account).await
+        // Keep the login concurrency permit during optional catalog selection.
+        let warehouse = match &self.warehouses {
+            Some(warehouses) => Some(warehouses.select(metadata, principal.clone()).await?),
+            None => None,
+        };
+        drop(permit);
+        self.finish_login(principal, account, warehouse).await
     }
 
     async fn finish_login(
         &self,
         principal: Arc<str>,
         account: Option<AccountStamp>,
+        warehouse: Option<WarehouseBinding>,
     ) -> Result<MetadataValue<Ascii>, Status> {
         self.reclaim_revoked_at_capacity().await?;
         if !self.is_current(account).await? {
@@ -241,6 +272,7 @@ impl Auth {
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Session {
                 principal,
                 account,
+                warehouse,
                 expires: now + self.limits.ttl,
             }),
             std::collections::hash_map::Entry::Occupied(_) => {
@@ -319,16 +351,31 @@ impl Auth {
             return Err(invalid());
         }
         let id: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.recheck_session(id).await
+    }
+
+    pub(crate) async fn recheck_session(&self, id: [u8; 32]) -> Result<Caller, Status> {
         let before = self.live_session(&id)?;
         if !self.is_current(before.account).await? {
             self.close(&id)?;
             return Err(expired());
         }
-        // Explicit logout or expiration may have happened during the database check.
+        let warehouse = if let Some(warehouses) = &self.warehouses {
+            let binding = before.warehouse.as_ref().ok_or_else(expired)?;
+            let Some(reader) = warehouses.recheck(before.principal, binding).await? else {
+                self.close(&id)?;
+                return Err(Status::permission_denied("Warehouse access denied"));
+            };
+            Some(reader)
+        } else {
+            None
+        };
+        // Logout, revocation, or expiration may have happened during an async check.
         let session = self.live_session(&id)?;
         Ok(Caller {
             principal: Some(session.principal),
             session: Some(id),
+            warehouse,
         })
     }
 

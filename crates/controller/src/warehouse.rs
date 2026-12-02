@@ -1,0 +1,131 @@
+//! Bind a warehouse at login and recheck access without changing the binding.
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use lance::LanceCatalog;
+use tonic::{metadata::MetadataMap, Status};
+use uuid::Uuid;
+
+use crate::{ExtensionCaller, ScopedReadAccess};
+
+pub(crate) mod journals;
+use journals::{LocalWriteJournals, WarehouseWrite};
+
+#[cfg(test)]
+mod tests;
+
+/// Flight SQL handshake metadata key for selecting a warehouse in scoped read mode.
+pub const WAREHOUSE_HEADER: &str = "x-rusty-lake-warehouse";
+
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn valid_warehouse_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+type Callback<T> = dyn Fn(ExtensionCaller, String) -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+pub(crate) struct WarehouseBinding {
+    id: Arc<str>,
+    catalog: Arc<LanceCatalog>,
+    principal_id: Uuid,
+    write_state: Option<Arc<WarehouseWrite>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WarehouseReader {
+    pub(crate) catalog: Arc<LanceCatalog>,
+    pub(crate) access: Arc<ScopedReadAccess>,
+    pub(crate) write_state: Option<Arc<WarehouseWrite>>,
+}
+
+type Selection = Option<(Arc<LanceCatalog>, Uuid)>;
+
+pub(crate) struct ScopedWarehouses {
+    select: Box<Callback<Selection>>,
+    recheck: Box<Callback<Option<ScopedReadAccess>>>,
+    journals: LocalWriteJournals,
+}
+
+impl ScopedWarehouses {
+    pub(crate) fn new<F, Fut, C, Check>(select: F, recheck: C, journals: LocalWriteJournals) -> Self
+    where
+        F: Fn(ExtensionCaller, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Selection>> + Send + 'static,
+        C: Fn(ExtensionCaller, String) -> Check + Send + Sync + 'static,
+        Check: Future<Output = anyhow::Result<Option<ScopedReadAccess>>> + Send + 'static,
+    {
+        Self {
+            select: Box::new(move |caller, requested| Box::pin(select(caller, requested))),
+            recheck: Box::new(move |caller, bound| Box::pin(recheck(caller, bound))),
+            journals,
+        }
+    }
+
+    pub(crate) async fn select(
+        &self,
+        metadata: &MetadataMap,
+        principal: Arc<str>,
+    ) -> Result<WarehouseBinding, Status> {
+        let invalid = || Status::invalid_argument("Supply one valid warehouse ID at login");
+        let headers = metadata.get_all(WAREHOUSE_HEADER);
+        let mut values = headers.iter();
+        let requested = values
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(invalid)?;
+        if values.next().is_some() || !valid_warehouse_id(requested) {
+            return Err(invalid());
+        }
+        let unavailable = || Status::unavailable("Warehouse catalog unavailable");
+        let (catalog, principal_id) = tokio::time::timeout(
+            AUTHORIZATION_TIMEOUT,
+            (self.select)(ExtensionCaller(Some(principal)), requested.to_owned()),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| Status::permission_denied("Warehouse access denied"))?;
+        if !catalog.has_explicit_storage_scope() {
+            return Err(unavailable());
+        }
+        let write_state = self
+            .journals
+            .select(requested, &catalog)
+            .map_err(|_| unavailable())?;
+        Ok(WarehouseBinding {
+            id: requested.into(),
+            catalog,
+            principal_id,
+            write_state,
+        })
+    }
+
+    pub(crate) async fn recheck(
+        &self,
+        principal: Arc<str>,
+        binding: &WarehouseBinding,
+    ) -> Result<Option<WarehouseReader>, Status> {
+        let unavailable = || Status::unavailable("Warehouse authorization unavailable");
+        let access = tokio::time::timeout(
+            AUTHORIZATION_TIMEOUT,
+            (self.recheck)(ExtensionCaller(Some(principal)), binding.id.to_string()),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+        Ok(access
+            .filter(|access| access.0.id == binding.principal_id)
+            .map(|access| WarehouseReader {
+                catalog: binding.catalog.clone(),
+                access: Arc::new(access),
+                write_state: binding.write_state.clone(),
+            }))
+    }
+}

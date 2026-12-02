@@ -1,7 +1,11 @@
 //! Single-coordinator mutations executed as DataFusion physical plans on workers.
 //! A fixed next-version slot prevents task retries from appending twice or
 //! rebasing onto a concurrent commit. Conflicts fail rather than overwrite.
-use crate::{external, invalid, storage_options, Snapshot};
+use crate::{
+    external, invalid,
+    storage::{validate_scan_scope, ScanStorageHook},
+    storage_options, Snapshot,
+};
 use async_trait::async_trait;
 use datafusion::{
     arrow::{
@@ -100,6 +104,8 @@ pub(crate) struct LanceMutation {
     pub snapshot: Snapshot,
     pub kind: MutationKind,
     pub input: Option<Arc<dyn ExecutionPlan>>,
+    pub(crate) append_scope: Option<String>,
+    storage: Option<ScanStorageHook>,
     properties: Arc<PlanProperties>,
 }
 impl LanceMutation {
@@ -126,6 +132,8 @@ impl LanceMutation {
             snapshot,
             kind,
             input,
+            append_scope: None,
+            storage: None,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(1),
@@ -133,6 +141,22 @@ impl LanceMutation {
                 Boundedness::Bounded,
             )),
         })
+    }
+
+    pub(crate) fn with_append_storage(
+        mut self,
+        scope: Option<String>,
+        storage: Option<ScanStorageHook>,
+    ) -> Result<Self> {
+        if let Some(scope) = &scope {
+            validate_scan_scope(scope)?;
+            if !matches!(self.kind, MutationKind::Insert) {
+                return Err(invalid("Scoped Lance storage supports append only"));
+            }
+        }
+        self.append_scope = scope;
+        self.storage = storage;
+        Ok(self)
     }
 }
 impl DisplayAs for LanceMutation {
@@ -167,11 +191,14 @@ impl ExecutionPlan for LanceMutation {
         if children.len() != self.input.iter().count() {
             return Err(invalid("Invalid mutation child count"));
         }
-        Ok(Arc::new(Self::new(
-            self.snapshot.clone(),
-            self.kind.clone(),
-            children.into_iter().next(),
-        )?))
+        Ok(Arc::new(
+            Self::new(
+                self.snapshot.clone(),
+                self.kind.clone(),
+                children.into_iter().next(),
+            )?
+            .with_append_storage(self.append_scope.clone(), self.storage.clone())?,
+        ))
     }
     fn execute(
         &self,
@@ -186,21 +213,70 @@ impl ExecutionPlan for LanceMutation {
         let input = self.input.clone();
         let schema = self.schema();
         let output_schema = schema.clone();
+        let scope = self.append_scope.clone();
+        let storage = self.storage.clone();
         let stream = async_stream::try_stream! {
+            // Resolve once, before reading even the retry outcome. Both datasets must
+            // use the same authorized store and never fall back to the environment.
+            let binding = match (&scope, &storage) {
+                (Some(scope), Some(storage)) => Some(storage.resolve_append(scope, &snapshot.uri).await
+                    .ok_or_else(|| invalid("Lance append storage denied"))?),
+                (None, None) => None,
+                _ => Err(invalid("Lance append storage denied"))?,
+            };
+            let dataset_builder = || -> Result<DatasetBuilder> {
+                let builder = DatasetBuilder::from_uri(&snapshot.uri);
+                if let Some(binding) = &binding {
+                    binding.configure(builder, &snapshot.uri)
+                        .ok_or_else(|| invalid("Lance append storage denied"))
+                } else {
+                    Ok(builder.with_storage_options(storage_options()))
+                }
+            };
+            let require_primary_storage = |dataset: &lance_sdk::Dataset| -> Result<()> {
+                if binding.is_some() && !dataset.manifest().base_paths.is_empty() {
+                    return Err(invalid("Lance append storage denied: external base paths are unsupported"));
+                }
+                Ok(())
+            };
             let inner: Arc<dyn CommitHandler> = if snapshot.uri.starts_with("s3://") { Arc::new(ConditionalPutCommitHandler) } else { Arc::new(RenameCommitHandler) };
             #[cfg(feature = "recovery-test-hooks")]
             let inner = crate::recovery_test_hooks::wrap(inner, &snapshot.uri);
             let handler = Arc::new(FixedVersionCommit { expected: snapshot.version + 1, inner });
-            let latest = DatasetBuilder::from_uri(&snapshot.uri).with_storage_options(storage_options()).load().await.map_err(external)?;
+            let latest = dataset_builder()?.load().await.map_err(external)?;
+            require_primary_storage(&latest)?;
+            let require_creation = |actual: &str| {
+                if snapshot.append_creation.as_deref().is_some_and(|expected| expected != actual) {
+                    return Err(crate::outcome::conflict("Scoped append target was replaced"));
+                }
+                Ok(())
+            };
+            if snapshot.append_creation.is_some() {
+                require_creation(&crate::recovery::creation_transaction(&latest).await?)?;
+            }
             let mut replay = None;
-            if latest.version_id() > snapshot.version {
+            if let Some(creation) = snapshot.append_creation.as_ref().filter(|_| latest.version_id() > snapshot.version) {
+                let intent = crate::WriteIntent {
+                    kind: crate::WriteKind::Dml,
+                    uri: snapshot.uri.clone(),
+                    read_version: snapshot.version,
+                    mutation_id: snapshot.mutation_id.clone(),
+                    creation_transaction: creation.clone(),
+                };
+                replay = Some(crate::recovery::resolve_scoped_append(&latest, &intent).await?
+                    .ok_or_else(|| crate::outcome::conflict("Concurrent table change: replan the mutation"))?);
+            } else if latest.version_id() > snapshot.version {
                 let transaction = latest.read_transaction_by_version(snapshot.version + 1).await.map_err(external)?;
                 if let Some(tx) = transaction.filter(|tx| tx.transaction_properties.as_ref().and_then(|p| p.get("erica.mutation_id")) == Some(&snapshot.mutation_id)) {
                     replay = Some(tx.transaction_properties.as_ref().and_then(|p| p.get("erica.rows")).ok_or_else(|| invalid("Missing mutation row count"))?.parse::<u64>().map_err(external)?);
                 } else { Err(crate::outcome::conflict("Concurrent table change: replan the mutation"))?; }
             }
             let rows = if let Some(rows) = replay { rows } else {
-                let dataset = Arc::new(DatasetBuilder::from_uri(&snapshot.uri).with_storage_options(storage_options()).with_version(snapshot.version).with_commit_handler(handler.clone()).load().await.map_err(external)?);
+                let dataset = Arc::new(dataset_builder()?.with_version(snapshot.version).with_commit_handler(handler.clone()).load().await.map_err(external)?);
+                require_primary_storage(&dataset)?;
+                if snapshot.append_creation.is_some() {
+                    require_creation(&crate::recovery::creation_transaction(&dataset).await?)?;
+                }
                 if arrow_schema::Schema::from(dataset.schema()) != snapshot.schema { Err(invalid("Mutation schema changed"))?; }
                 let (mut transaction, rows) = match kind {
                     MutationKind::Insert => {
@@ -238,7 +314,11 @@ impl ExecutionPlan for LanceMutation {
                 ].into()));
                 // Even a no-op commit records its identity so replay cannot
                 // apply a predicate to a different snapshot later.
-                CommitBuilder::new(dataset).with_commit_handler(handler).with_max_retries(0).execute(transaction).await.map_err(crate::outcome::write_error)?;
+                let mut commit = CommitBuilder::new(dataset).with_commit_handler(handler).with_max_retries(0);
+                if binding.is_some() {
+                    commit = commit.with_skip_auto_cleanup(true);
+                }
+                commit.execute(transaction).await.map_err(crate::outcome::write_error)?;
                 rows
             };
             eprintln!("LANCE_MUTATION {}", serde_json::json!({"pid":std::process::id(),"task":context.task_id(),"uri":snapshot.uri,"read_version":snapshot.version,"mutation_id":snapshot.mutation_id,"rows":rows,"replayed":replay.is_some()}));

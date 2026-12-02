@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug)]
 struct FtsFunction {
     defaults: (String, String),
-    tables: HashMap<String, Snapshot>,
+    tables: HashMap<String, Arc<LanceTable>>,
     list: bool,
 }
 impl TableFunctionImpl for FtsFunction {
@@ -39,11 +39,10 @@ impl TableFunctionImpl for FtsFunction {
             })
             .collect::<Result<Vec<_>>>()?;
         let key = crate::catalog::search_path(&values[0], &self.defaults)?;
-        let snapshot = self
+        let source = self
             .tables
             .get(&crate::quoted_path(&key))
-            .ok_or_else(|| invalid("FTS table does not exist"))?
-            .clone();
+            .ok_or_else(|| invalid("FTS table does not exist"))?;
         let operation = if self.list {
             Operation::List
         } else {
@@ -53,7 +52,8 @@ impl TableFunctionImpl for FtsFunction {
                 fuzziness,
             }
         };
-        let table = FtsTable::new(snapshot, operation)?;
+        let table = FtsTable::new(source.snapshot.clone(), operation)?
+            .with_scan_scope(source.scan_scope.clone())?;
         if table.is_search() {
             Ok(Arc::new(crate::LanceProvider::fts(table)?))
         } else {
@@ -64,7 +64,7 @@ impl TableFunctionImpl for FtsFunction {
 #[derive(Debug)]
 struct VectorIndexes {
     defaults: (String, String),
-    tables: HashMap<String, Snapshot>,
+    tables: HashMap<String, Arc<LanceTable>>,
 }
 impl TableFunctionImpl for VectorIndexes {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
@@ -83,26 +83,28 @@ impl TableFunctionImpl for VectorIndexes {
         )?))
     }
 }
+fn search_function(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) -> FtsFunction {
+    FtsFunction {
+        defaults: crate::catalog::search_defaults(ctx),
+        tables: tables
+            .into_iter()
+            .map(|(name, table)| (crate::catalog::search_registration_key(&name), table))
+            .collect(),
+        list: false,
+    }
+}
+
+/// Register only `fts_search` over already admitted table snapshots.
+pub fn register_fts_search(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
+    ctx.register_udtf("fts_search", Arc::new(search_function(ctx, tables)));
+}
+
 /// Register query-only functions over this session's pinned catalog snapshots.
 pub fn register_fts(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
-    let defaults = crate::catalog::search_defaults(ctx);
-    let tables: HashMap<_, _> = tables
-        .into_iter()
-        .map(|(name, table)| {
-            (
-                crate::catalog::search_registration_key(&name),
-                table.snapshot.clone(),
-            )
-        })
-        .collect();
-    ctx.register_udtf(
-        "fts_search",
-        Arc::new(FtsFunction {
-            defaults: defaults.clone(),
-            tables: tables.clone(),
-            list: false,
-        }),
-    );
+    let search = search_function(ctx, tables);
+    let defaults = search.defaults.clone();
+    let tables = search.tables.clone();
+    ctx.register_udtf("fts_search", Arc::new(search));
     ctx.register_udtf(
         "fts_indexes",
         Arc::new(FtsFunction {
