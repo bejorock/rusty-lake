@@ -11,8 +11,8 @@ use datafusion::{
 use query_runtime::ExecutionExtensions;
 
 /// Identity verified by the server. No bearer, password, or user-supplied
-/// tenant selector is exposed to the extension. Managed IDs are stable
-/// `account:<uuid>` strings; password-file identities are usernames.
+/// tenant selector is exposed to the extension. Managed and delegated IDs are
+/// stable `account:<uuid>` strings; password-file identities are usernames.
 #[derive(Clone, Debug)]
 pub struct ExtensionCaller(pub(crate) Option<Arc<str>>);
 

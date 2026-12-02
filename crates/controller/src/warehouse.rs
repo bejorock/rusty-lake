@@ -72,6 +72,7 @@ impl ScopedWarehouses {
         &self,
         metadata: &MetadataMap,
         principal: Arc<str>,
+        verified_id: Option<Uuid>,
     ) -> Result<WarehouseBinding, Status> {
         let invalid = || Status::invalid_argument("Supply one valid warehouse ID at login");
         let headers = metadata.get_all(WAREHOUSE_HEADER);
@@ -91,6 +92,7 @@ impl ScopedWarehouses {
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?
+        .filter(|(_, principal_id)| verified_id.is_none_or(|id| *principal_id == id))
         .ok_or_else(|| Status::permission_denied("Warehouse access denied"))?;
         if !catalog.has_explicit_storage_scope() {
             return Err(unavailable());

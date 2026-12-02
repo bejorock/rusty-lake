@@ -98,14 +98,19 @@ pub struct FrontendTls {
     pub key: PathBuf,
 }
 
-/// TLS/password-file configuration for catalog-bound, read-only-by-default sessions.
+enum ScopedLogin {
+    PasswordFile(PathBuf),
+    IdentityProvider(Arc<dyn IdentityProvider>),
+}
+
+/// TLS configuration for catalog-bound, read-only-by-default sessions.
 pub struct ScopedReadConfig {
     local_journals: Vec<JournalConfig>,
     insert_values: bool,
     insert_select: bool,
     create_table: bool,
     create_ingest_max_bytes: Option<u64>,
-    pub passwords: PathBuf,
+    login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
     pub flight_bind: SocketAddr,
@@ -116,8 +121,19 @@ pub struct ScopedReadConfig {
 }
 
 impl ScopedReadConfig {
-    /// Use the same listener and authentication limits as the fixed frontend.
+    /// Verify Basic credentials against a local password file.
     pub fn new(passwords: PathBuf, tls: FrontendTls) -> Self {
+        Self::with_login(tls, ScopedLogin::PasswordFile(passwords))
+    }
+
+    /// Verify Basic credentials through a host-owned provider, without a local
+    /// password file or managed accounts. The provider returns a stable account
+    /// UUID. A rejection or outage never falls back to another verifier.
+    pub fn new_with_identity_provider(tls: FrontendTls, identity: impl IdentityProvider) -> Self {
+        Self::with_login(tls, ScopedLogin::IdentityProvider(Arc::new(identity)))
+    }
+
+    fn with_login(tls: FrontendTls, login: ScopedLogin) -> Self {
         let defaults = FrontendConfig::new("");
         Self {
             local_journals: Vec::new(),
@@ -125,7 +141,7 @@ impl ScopedReadConfig {
             insert_select: false,
             create_table: false,
             create_ingest_max_bytes: None,
-            passwords,
+            login,
             tls,
             scheduler: defaults.scheduler,
             flight_bind: defaults.flight_bind,
@@ -225,9 +241,11 @@ impl FrontendServer {
     }
 
     /// Start a read-only-by-default frontend with no ambient warehouse. After successful
-    /// password verification, `select` authorizes the requested [`crate::WAREHOUSE_HEADER`]
+    /// credential verification, `select` authorizes the requested [`crate::WAREHOUSE_HEADER`]
     /// for the caller and returns a catalog opened with [`LanceCatalog::open_scoped`].
     /// Return the catalog and stable principal ID, or `Ok(None)` to deny login.
+    /// With an identity provider, both callbacks receive `account:<uuid>` and
+    /// the selection must return that same UUID.
     /// Before each authenticated RPC, `recheck` receives the same caller and
     /// warehouse ID, regardless of request headers. Return current grants
     /// for the bound principal. No access or a changed principal ID revokes the
@@ -269,11 +287,13 @@ impl FrontendServer {
             );
         }
         let journals = LocalWriteJournals::open(config.local_journals).await?;
-        let auth = Some(Auth::load_scoped(
-            &config.passwords,
-            limits,
-            ScopedWarehouses::new(select, recheck, journals),
-        )?);
+        let warehouses = ScopedWarehouses::new(select, recheck, journals);
+        let auth = Some(match config.login {
+            ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,
+            ScopedLogin::IdentityProvider(provider) => {
+                Auth::scoped_with_identity(limits, provider, warehouses)?
+            }
+        });
         let app = App {
             fixed: None,
             scheduler: config.scheduler,

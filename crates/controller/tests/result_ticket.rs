@@ -23,7 +23,7 @@ use arrow_flight::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use controller::{
     users::password_verifier, ExtensionCaller, FrontendAuth, FrontendConfig, FrontendServer,
-    FrontendTls, ScopedReadAccess, ScopedReadConfig, WAREHOUSE_HEADER,
+    FrontendTls, IdentityProvider, ScopedReadAccess, ScopedReadConfig, WAREHOUSE_HEADER,
 };
 use datafusion::{
     arrow::{
@@ -108,6 +108,98 @@ async fn check_result_ownership() -> Result<()> {
 #[ignore = "requires openssl to generate a disposable TLS identity"]
 async fn scoped_flight_sessions_use_only_the_bound_catalog() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(45), check_scoped_sessions()).await?
+}
+
+struct TestIdentity;
+
+#[tonic::async_trait]
+impl IdentityProvider for TestIdentity {
+    async fn authenticate(&self, login: &str, token: &str) -> Result<Option<Uuid>> {
+        match (login, token) {
+            ("alias", "accepted") => Ok(Some(ALICE_ID)),
+            ("alias", "outage") => anyhow::bail!("private provider detail"),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_delegated_login_binds_the_verified_identity() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_delegated_login()).await?
+}
+
+async fn check_scoped_delegated_login() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("a");
+    let (catalog, _) = seed(&path, "a", "only_a", 41, ALICE_ID).await?;
+    let execution = ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([
+        ("a", path),
+        ("unused", root.path().join("unused")),
+    ]));
+    let (mut services, scheduler_port) = cluster(root.path(), execution.clone()).await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let mut config = ScopedReadConfig::new_with_identity_provider(tls, TestIdentity);
+    config.scheduler = format!("df://127.0.0.1:{scheduler_port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let verified_principal = format!("account:{ALICE_ID}");
+    let selected_principal = verified_principal.clone();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let membership = allowed.clone();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        execution,
+        move |caller, requested| {
+            assert_eq!(caller.principal(), Some(selected_principal.as_str()));
+            let result = match requested.as_str() {
+                "a" => Some((catalog.clone(), ALICE_ID)),
+                "mismatched" => Some((catalog.clone(), BOB_ID)),
+                _ => None,
+            };
+            async move { Ok(result) }
+        },
+        move |caller, bound| {
+            assert_eq!(caller.principal(), Some(verified_principal.as_str()));
+            assert_eq!(bound, "a");
+            let allow = membership.load(Ordering::SeqCst);
+            async move { Ok(allow.then(|| ScopedReadAccess::new(ALICE_ID))) }
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let mut flight = FlightServiceClient::new(endpoint.connect().await?);
+    for (token, warehouse, code) in [
+        ("rejected", "a", Code::Unauthenticated),
+        ("outage", "a", Code::Unavailable),
+        ("accepted", "missing", Code::PermissionDenied),
+        ("accepted", "mismatched", Code::PermissionDenied),
+    ] {
+        let mut request = tonic::Request::new(stream::empty::<HandshakeRequest>());
+        let basic = STANDARD.encode(format!("alias:{token}"));
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Basic {basic}").parse()?);
+        request
+            .metadata_mut()
+            .insert(WAREHOUSE_HEADER, warehouse.parse()?);
+        let status = flight.handshake(request).await.unwrap_err();
+        assert_eq!(status.code(), code);
+        assert!(!status.message().contains("private provider detail"));
+    }
+    let mut client = Client::new(endpoint.connect().await?);
+    client.set_header(WAREHOUSE_HEADER, "a");
+    client.handshake("alias", "accepted").await?;
+    let sql = "SELECT value FROM erica.public.orders";
+    assert_eq!(values_for_sql(&mut client, sql).await?, [41]);
+    let ticket = issue(&mut client, sql).await?;
+    allowed.store(false, Ordering::SeqCst);
+    rejected(&mut client, &ticket, Code::PermissionDenied).await?;
+    allowed.store(true, Ordering::SeqCst);
+    expect_code(client.get_catalogs().await, Code::Unauthenticated)?;
+    services.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

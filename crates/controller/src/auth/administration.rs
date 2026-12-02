@@ -50,7 +50,7 @@ impl Auth {
 
     async fn admin_accounts(&self, caller: &Caller) -> Result<&Accounts, Status> {
         let denied = || Status::permission_denied("Managed account administrator required");
-        let Users::Managed(accounts) = &self.users else {
+        let Users::Managed(accounts, _) = &self.users else {
             return Err(denied());
         };
         let session = self.live_session(&caller.session.ok_or_else(denied)?)?;

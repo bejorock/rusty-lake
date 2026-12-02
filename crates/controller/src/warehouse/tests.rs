@@ -62,7 +62,9 @@ async fn scoped_journals_isolate_request_replay_and_survive_restart() -> anyhow:
         let warehouses = setup().await?;
         for (index, (name, affected)) in [("acme", 41), ("beta", 73)].into_iter().enumerate() {
             requested.insert(WAREHOUSE_HEADER, name.parse()?);
-            let binding = warehouses.select(&requested, principal.clone()).await?;
+            let binding = warehouses
+                .select(&requested, principal.clone(), None)
+                .await?;
             let journal = &binding.write_state.as_ref().unwrap().journal;
             if !restart {
                 assert!(journal.operations().await?.is_empty());
@@ -102,13 +104,15 @@ async fn scoped_journals_isolate_request_replay_and_survive_restart() -> anyhow:
         }
         requested.insert(WAREHOUSE_HEADER, "unregistered".parse()?);
         assert!(warehouses
-            .select(&requested, principal.clone())
+            .select(&requested, principal.clone(), None)
             .await?
             .write_state
             .is_none());
         for (index, name) in ["acme", "beta"].into_iter().enumerate() {
             requested.insert(WAREHOUSE_HEADER, name.parse()?);
-            let binding = warehouses.select(&requested, principal.clone()).await?;
+            let binding = warehouses
+                .select(&requested, principal.clone(), None)
+                .await?;
             let journal = &binding.write_state.as_ref().unwrap().journal;
             assert_eq!(
                 journal
@@ -171,7 +175,7 @@ async fn selected_catalog_cannot_inherit_another_catalogs_journal() -> anyhow::R
     let mut metadata = MetadataMap::new();
     metadata.insert(WAREHOUSE_HEADER, "acme".parse()?);
     let error = warehouses
-        .select(&metadata, "alice".into())
+        .select(&metadata, "alice".into(), None)
         .await
         .err()
         .unwrap();
