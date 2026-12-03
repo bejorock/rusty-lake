@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     external, invalid,
-    recovery::{resolve_scoped_append, resolve_scoped_creation},
+    recovery::{resolve_scoped_append, resolve_scoped_creation, ScopedCreation},
     LanceTable, WriteIntent, WriteKind, WriteOptions,
 };
 
@@ -132,9 +132,21 @@ impl ScopedCatalogSnapshot {
 
     /// Prepare a journal intent for creating an owned table.
     pub async fn prepare_create_table(&self, change: &CatalogChange) -> Result<WriteIntent> {
-        let CatalogChange::CreateOwnedTable { .. } = change else {
+        if !matches!(change, CatalogChange::CreateOwnedTable { .. }) {
             return Err(invalid("Expected an owned table creation"));
-        };
+        }
+        self.prepare_creation(change).await
+    }
+
+    /// Prepare a journal intent for creating an owned namespace, with no data staging.
+    pub async fn prepare_create_namespace(&self, change: &CatalogChange) -> Result<WriteIntent> {
+        if !matches!(change, CatalogChange::CreateOwnedNamespace { .. }) {
+            return Err(invalid("Expected an owned namespace creation"));
+        }
+        self.prepare_creation(change).await
+    }
+
+    async fn prepare_creation(&self, change: &CatalogChange) -> Result<WriteIntent> {
         let storage = self
             .catalog
             .storage
@@ -186,7 +198,32 @@ impl ScopedCatalogSnapshot {
                 "Expected a table creation for this catalog snapshot",
             ));
         }
-        super::write::publish_scoped_creation(&self.catalog, intent, change, reader, options).await
+        super::write::publish_scoped_creation(&self.catalog, intent, change, Some(reader), options)
+            .await
+    }
+
+    /// Create only an owned namespace in this snapshot's pinned manifest slot.
+    pub async fn publish_create_namespace(
+        &self,
+        intent: &WriteIntent,
+        change: &CatalogChange,
+    ) -> Result<u64> {
+        if !matches!(change, CatalogChange::CreateOwnedNamespace { .. })
+            || !self.is_catalog_intent(intent)
+            || self.version != intent.read_version
+        {
+            return Err(invalid(
+                "Expected a namespace creation for this catalog snapshot",
+            ));
+        }
+        super::write::publish_scoped_creation(
+            &self.catalog,
+            intent,
+            change,
+            None,
+            WriteOptions::default(),
+        )
+        .await
     }
 
     /// Read-only recovery of an exact tagged catalog overwrite. Never opens
@@ -194,6 +231,26 @@ impl ScopedCatalogSnapshot {
     pub async fn committed_table_creation(
         &self,
         table: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        self.committed_creation(ScopedCreation::Table, table, intent)
+            .await
+    }
+
+    /// Read-only proof for a namespace creation, never a table creation or fence.
+    pub async fn committed_namespace_creation(
+        &self,
+        namespace: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        self.committed_creation(ScopedCreation::Namespace, namespace, intent)
+            .await
+    }
+
+    async fn committed_creation(
+        &self,
+        kind: ScopedCreation,
+        path: &[String],
         intent: &WriteIntent,
     ) -> Result<Option<u64>> {
         if !self.is_catalog_intent(intent) {
@@ -208,7 +265,7 @@ impl ScopedCatalogSnapshot {
             .catalog
             .load_scoped_dataset(&self.manifest_uri(), storage)
             .await?;
-        resolve_scoped_creation(&ds, intent, table).await
+        resolve_scoped_creation(&ds, intent, kind, path).await
     }
 
     fn is_catalog_intent(&self, intent: &WriteIntent) -> bool {

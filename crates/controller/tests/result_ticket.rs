@@ -699,6 +699,252 @@ async fn check_scoped_upload() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_create_namespace_requires_current_permission_and_stays_in_warehouse() -> Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(60), check_create_namespace()).await?
+}
+
+async fn check_create_namespace() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let tls = test_tls(root)?;
+    let ca = std::fs::read(&tls.cert)?;
+    let auth = passwords(root)?;
+    let (mut services, scheduler) = cluster(root, ExecutionExtensions::new()).await?;
+    for id in ["a", "b"] {
+        std::fs::create_dir(root.join(id))?;
+    }
+    let allow_root = Arc::new(AtomicBool::new(true));
+    const CREATE: &str = "CREATE NAMESPACE inventory";
+    const REQUEST: &str = "c0ba95d2-3255-448b-a753-0f49865453ff";
+    let mut initial_versions = None;
+    let mut ownership = None;
+    for phase in 0..3 {
+        let catalog_a = Arc::new(
+            LanceCatalog::open_scoped(root.join("a").to_str().unwrap(), "a", Default::default())
+                .await?,
+        );
+        let catalog_b = Arc::new(
+            LanceCatalog::open_scoped(root.join("b").to_str().unwrap(), "b", Default::default())
+                .await?,
+        );
+        let a = catalog_a.scoped_snapshot().await?.version();
+        let b = catalog_b.scoped_snapshot().await?.version();
+        let (initial_a, initial_b) = *initial_versions.get_or_insert((a, b));
+        let mut config = ScopedReadConfig::new(
+            auth.clone(),
+            FrontendTls {
+                cert: tls.cert.clone(),
+                key: tls.key.clone(),
+            },
+        )
+        .with_local_write_journal("a", catalog_a.clone(), root.join("journal-a"))
+        .with_local_write_journal("b", catalog_b.clone(), root.join("journal-b"));
+        if phase != 0 {
+            config = config.with_create_namespace();
+        }
+        config.scheduler = format!("df://127.0.0.1:{scheduler}");
+        config.flight_bind = ([127, 0, 0, 1], 0).into();
+        let a_catalog = catalog_a.clone();
+        let b_catalog = catalog_b.clone();
+        let policy = allow_root.clone();
+        let frontend = FrontendServer::start_scoped_reads(
+            config,
+            ExecutionExtensions::new(),
+            move |caller: ExtensionCaller, warehouse: String| {
+                let id = match caller.principal() {
+                    Some("alice") => Some(ALICE_ID),
+                    Some("bob") => Some(BOB_ID),
+                    _ => None,
+                };
+                let binding = id.and_then(|id| match warehouse.as_str() {
+                    "a" => Some((a_catalog.clone(), id)),
+                    "b" | "b-read" => Some((b_catalog.clone(), id)),
+                    _ => None,
+                });
+                std::future::ready(Ok(binding))
+            },
+            move |caller: ExtensionCaller, warehouse: String| {
+                let access = match caller.principal() {
+                    Some("alice") if warehouse == "a" && policy.load(Ordering::SeqCst) => {
+                        ScopedReadAccess::new(ALICE_ID).with_create_root_namespace()
+                    }
+                    Some("alice") if warehouse == "b-read" => {
+                        ScopedReadAccess::new(ALICE_ID).with_create_root_namespace()
+                    }
+                    Some("alice") => ScopedReadAccess::new(ALICE_ID),
+                    _ => ScopedReadAccess::new(BOB_ID),
+                };
+                std::future::ready(Ok(Some(access)))
+            },
+        )
+        .await?;
+        let endpoint = endpoint(&frontend, ca.clone())?;
+        let mut serving = tokio::task::JoinSet::new();
+        let (stop, closed) = tokio::sync::oneshot::channel();
+        serving.spawn(frontend.serve(async {
+            let _ = closed.await;
+        }));
+        let login = |warehouse: &'static str, user: &'static str, password: &'static str| {
+            let endpoint = endpoint.clone();
+            async move {
+                let mut client = Client::new(endpoint.connect().await?);
+                client.set_header(WAREHOUSE_HEADER, warehouse);
+                client.handshake(user, password).await?;
+                Ok::<_, anyhow::Error>(client)
+            }
+        };
+        let mut alice = login("a", "alice", ALICE_PASSWORD).await?;
+        alice.set_header(WAREHOUSE_HEADER, "b"); // Only login selects a warehouse.
+        assert_eq!(
+            namespace_sql_info(&mut alice).await?,
+            [phase == 0, false, false]
+        );
+        if phase == 0 {
+            expect_code(
+                alice.execute_update(CREATE.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            assert_eq!(catalog_a.scoped_snapshot().await?.version(), initial_a);
+        } else if phase == 1 {
+            for (warehouse, user, password) in [
+                ("a", "bob", BOB_PASSWORD),
+                ("b", "alice", ALICE_PASSWORD),
+                ("b-read", "alice", ALICE_PASSWORD),
+            ] {
+                let mut client = login(warehouse, user, password).await?;
+                if warehouse == "b-read" {
+                    assert_eq!(namespace_sql_info(&mut client).await?, [true, false, false]);
+                }
+                expect_code(
+                    client.execute_update(CREATE.into(), None).await,
+                    Code::PermissionDenied,
+                )?;
+            }
+            assert_eq!(catalog_a.scoped_snapshot().await?.version(), initial_a);
+            assert_eq!(catalog_b.scoped_snapshot().await?.version(), initial_b);
+            alice.set_header("erica-request-id", REQUEST);
+            assert_eq!(alice.execute_update(CREATE.into(), None).await?, 0);
+            assert_eq!(alice.execute_update(CREATE.into(), None).await?, 0);
+            let snapshot = catalog_a.scoped_snapshot().await?;
+            assert_eq!(snapshot.version(), initial_a + 1);
+            let path = vec!["inventory".to_owned()];
+            let owned = snapshot.ownership().namespaces[&path].unwrap();
+            assert_eq!(owned.owner, NamespaceOwner::User(ALICE_ID));
+            ownership = Some(owned);
+
+            allow_root.store(false, Ordering::SeqCst);
+            expect_code(
+                alice.execute_update(CREATE.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            let mut bob = login("a", "bob", BOB_PASSWORD).await?;
+            let child = "CREATE NAMESPACE inventory.analytics";
+            expect_code(
+                bob.execute_update(child.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            // The parent owner can create a child without the independent root grant.
+            alice.set_header("erica-request-id", "88534d13-adfe-44a3-be53-8849a1eec211");
+            assert_eq!(alice.execute_update(child.into(), None).await?, 0);
+            allow_root.store(true, Ordering::SeqCst);
+        } else {
+            alice.set_header("erica-request-id", REQUEST);
+            assert_eq!(alice.execute_update(CREATE.into(), None).await?, 0);
+            let info = alice
+                .get_db_schemas(CommandGetDbSchemas {
+                    catalog: Some(lance::ROOT_CATALOG.into()),
+                    ..Default::default()
+                })
+                .await?;
+            let names =
+                text_column(&mut alice, info.endpoint[0].ticket.clone().unwrap(), 1).await?;
+            assert!(names.iter().any(|name| name == "inventory"));
+            let snapshot = catalog_a.scoped_snapshot().await?;
+            let identities = snapshot.ownership();
+            assert_eq!(identities.namespaces[&vec!["inventory".into()]], ownership);
+            assert_eq!(
+                identities.namespaces[&vec!["inventory".into(), "analytics".into()]]
+                    .unwrap()
+                    .owner,
+                NamespaceOwner::User(ALICE_ID),
+            );
+            for sql in [
+                "DROP NAMESPACE inventory.analytics",
+                "CREATE TABLE inventory.orders (value INTEGER)",
+                "CREATE SCHEMA inventory.stock",
+            ] {
+                expect_code(
+                    alice.execute_update(sql.into(), None).await,
+                    Code::Unimplemented,
+                )?;
+            }
+            expect_code(
+                alice
+                    .execute_update(
+                        "CREATE NAMESPACE extra; CREATE NAMESPACE hidden".into(),
+                        None,
+                    )
+                    .await,
+                Code::InvalidArgument,
+            )?;
+            assert_eq!(catalog_a.scoped_snapshot().await?.version(), initial_a + 2);
+        }
+        assert_eq!(catalog_b.scoped_snapshot().await?.version(), initial_b);
+        drop(alice);
+        stop.send(()).ok();
+        serving.join_next().await.unwrap()??;
+    }
+    services.shutdown().await;
+    Ok(())
+}
+
+async fn namespace_sql_info(client: &mut Client) -> Result<[bool; 3]> {
+    use arrow_flight::sql::SqlInfo;
+    use datafusion::arrow::array::{BooleanArray, UInt32Array, UnionArray};
+    let requested = [
+        SqlInfo::FlightSqlServerReadOnly,
+        SqlInfo::SqlDdlSchema,
+        SqlInfo::SqlDdlTable,
+    ];
+    let info = client.get_sql_info(requested.to_vec()).await?;
+    let ticket = info.endpoint[0]
+        .ticket
+        .clone()
+        .context("No SQL info ticket")?;
+    let batches: Vec<_> = client.do_get(ticket).await?.try_collect().await?;
+    let mut results = [None; 3];
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UnionArray>()
+            .unwrap();
+        for (i, id) in ids.values().iter().enumerate() {
+            let slot = requested
+                .iter()
+                .position(|info| *info as u32 == *id)
+                .unwrap();
+            results[slot] = Some(
+                values
+                    .value(i)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .unwrap()
+                    .value(0),
+            );
+        }
+    }
+    Ok(results.map(|result| result.expect("Missing SQL info capability")))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires openssl to generate a disposable TLS identity"]
 async fn scoped_create_table_uses_only_the_bound_catalog() -> Result<()> {
     let root = tempfile::tempdir()?;

@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use datafusion::{
-    catalog::MemoryCatalogProvider, common::tree_node::TreeNodeRecursion,
-    datasource::source_as_provider, execution::context::SQLOptions, logical_expr::LogicalPlan,
+    arrow::record_batch::RecordBatchReader, catalog::MemoryCatalogProvider,
+    common::tree_node::TreeNodeRecursion, datasource::source_as_provider,
+    execution::context::SQLOptions, logical_expr::LogicalPlan,
 };
+use lance::CatalogChange;
 use tonic::Status;
 
 use super::{
@@ -24,7 +26,37 @@ use crate::{
     warehouse::journals::WarehouseWrite,
 };
 
+enum CatalogCreation {
+    Namespace,
+    Table {
+        reader: Box<dyn RecordBatchReader + Send>,
+        options: lance::WriteOptions,
+    },
+}
+
 impl SqlService {
+    pub(super) async fn execute_scoped_create_namespace(
+        &self,
+        sql: &str,
+        request_id: Option<String>,
+        caller: Caller,
+        change: CatalogChange,
+    ) -> Result<i64, Status> {
+        if !self.scoped_create_namespace {
+            return Err(Status::unimplemented(
+                "Scoped CREATE NAMESPACE is not enabled",
+            ));
+        }
+        self.execute_scoped_catalog_creation(
+            caller,
+            request_id,
+            sql.to_owned(),
+            change,
+            CatalogCreation::Namespace,
+        )
+        .await
+    }
+
     pub(super) async fn execute_scoped_create_table(
         &self,
         sql: &str,
@@ -58,9 +90,27 @@ impl SqlService {
         caller: Caller,
         request_id: Option<String>,
         identity: String,
-        change: lance::CatalogChange,
-        reader: Box<dyn datafusion::arrow::record_batch::RecordBatchReader + Send>,
+        change: CatalogChange,
+        reader: Box<dyn RecordBatchReader + Send>,
         options: lance::WriteOptions,
+    ) -> Result<i64, Status> {
+        self.execute_scoped_catalog_creation(
+            caller,
+            request_id,
+            identity,
+            change,
+            CatalogCreation::Table { reader, options },
+        )
+        .await
+    }
+
+    async fn execute_scoped_catalog_creation(
+        &self,
+        caller: Caller,
+        request_id: Option<String>,
+        identity: String,
+        change: CatalogChange,
+        creation: CatalogCreation,
     ) -> Result<i64, Status> {
         let write = scoped_write_state(&caller)?;
         let gate = tokio::time::timeout(
@@ -70,13 +120,39 @@ impl SqlService {
         .await
         .map_err(|_| Status::deadline_exceeded("Warehouse namespace write gate timed out"))?;
         let (caller, snapshot) = self.current_scoped_write(&caller, &write).await?;
-        let lance::CatalogChange::CreateTable { ref path, .. } = change else {
-            return Err(Status::internal("Expected CREATE TABLE"));
+        let access = &Self::warehouse_reader(&caller)?.access;
+        let policy = Access::for_snapshot(snapshot.ownership());
+        let (key, change) = match (&creation, change) {
+            (
+                CatalogCreation::Namespace,
+                CatalogChange::CreateNamespace {
+                    path,
+                    if_not_exists,
+                    database: false,
+                },
+            ) => (
+                lance::ledger_key(&path),
+                policy.bind_scoped_namespace_creation(access, path, if_not_exists)?,
+            ),
+            (
+                CatalogCreation::Table { .. },
+                CatalogChange::CreateTable {
+                    path,
+                    if_not_exists,
+                },
+            ) => (
+                lance::ledger_key(&path),
+                policy.bind_catalog(
+                    &access.principal,
+                    CatalogChange::CreateTable {
+                        path,
+                        if_not_exists,
+                    },
+                )?,
+            ),
+            _ => return Err(Status::internal("Unexpected warehouse creation command")),
         };
-        let key = lance::ledger_key(path);
-        let principal = &Self::warehouse_reader(&caller)?.access.0;
-        let change = Access::for_snapshot(snapshot.ownership()).bind_catalog(principal, change)?;
-        let owner = principal.id.to_string();
+        let owner = access.principal.id.to_string();
         if let Some(id) = request_id.as_deref() {
             if let Some(rows) = write
                 .journal
@@ -88,14 +164,18 @@ impl SqlService {
         }
         write.journal.reconcile(None).await?;
         write.journal.admit_namespace_change().await?;
-        let intent = tokio::time::timeout(
-            self.app.execution_timeout,
-            snapshot.prepare_create_table(&change),
-        )
+        let is_namespace = matches!(creation, CatalogCreation::Namespace);
+        let intent = tokio::time::timeout(self.app.execution_timeout, async {
+            if is_namespace {
+                snapshot.prepare_create_namespace(&change).await
+            } else {
+                snapshot.prepare_create_table(&change).await
+            }
+        })
         .await
         .map_err(|_| Status::deadline_exceeded("Warehouse manifest validation timed out"))?
         .map_err(|_| {
-            Status::failed_precondition("Warehouse table creation preconditions were not met")
+            Status::failed_precondition("Warehouse catalog creation preconditions were not met")
         })?;
         // As with INSERT, a disconnected client cannot release the gate while
         // publication is in flight. The persisted intent precedes all staging.
@@ -105,10 +185,17 @@ impl SqlService {
                 .journal
                 .begin_request(key, &identity, intent.clone(), request_id, Some(owner))
                 .await?;
-            let rows = match snapshot
-                .publish_create_from_reader(&intent, &change, reader, options)
-                .await
-            {
+            let result = match creation {
+                CatalogCreation::Namespace => {
+                    snapshot.publish_create_namespace(&intent, &change).await
+                }
+                CatalogCreation::Table { reader, options } => {
+                    snapshot
+                        .publish_create_from_reader(&intent, &change, reader, options)
+                        .await
+                }
+            };
+            let rows = match result {
                 Ok(rows) => i64::try_from(rows).map_err(|e| operation_error(&op.id, e))?,
                 Err(_) => {
                     if let Ok(resolved) = write.journal.recover(&op.id).await {
@@ -118,7 +205,7 @@ impl SqlService {
                     }
                     return Err(operation_error(
                         &op.id,
-                        "Warehouse table publication could not be confirmed",
+                        "Warehouse catalog publication could not be confirmed",
                     ));
                 }
             };
@@ -160,7 +247,7 @@ impl SqlService {
                 .map_err(|_| Status::deadline_exceeded("Warehouse write lane timed out"))??;
         let (caller, snapshot) = self.current_scoped_write(&caller, &write).await?;
         let reader = Self::warehouse_reader(&caller)?;
-        let principal = &reader.access.0;
+        let principal = &reader.access.principal;
         let access = Access::for_snapshot(snapshot.ownership());
         if !access.allows_relation(
             principal,

@@ -327,11 +327,32 @@ impl Journal {
         }
         for op in pending {
             let [catalog, schema, table] = &op.key;
-            let path = lance::resolved_path(catalog, schema, table);
-            let outcome = if op.intent.kind == lance::WriteKind::Catalog {
-                snapshot.committed_table_creation(&path, &op.intent).await
+            let outcome = if op.intent.kind != lance::WriteKind::Catalog {
+                snapshot
+                    .committed_append(&lance::resolved_path(catalog, schema, table), &op.intent)
+                    .await
+            } else if let Ok(Some(lance::CatalogChange::CreateNamespace {
+                path,
+                database: false,
+                ..
+            })) = crate::catalog::management::namespace_change(&op.sql)
+            {
+                // The immutable SQL gives the native path. The ledger key
+                // must agree, and namespace commits have a distinct marker.
+                if lance::ledger_key(&path) != op.key {
+                    continue;
+                }
+                snapshot
+                    .committed_namespace_creation(&path, &op.intent)
+                    .await
             } else {
-                snapshot.committed_append(&path, &op.intent).await
+                // Existing table and Arrow entries keep their original format.
+                snapshot
+                    .committed_table_creation(
+                        &lance::resolved_path(catalog, schema, table),
+                        &op.intent,
+                    )
+                    .await
             };
             if let Ok(Some(rows)) = outcome {
                 self.record_resolution(&op.id, lance::WriteResolution::Committed(rows))?;

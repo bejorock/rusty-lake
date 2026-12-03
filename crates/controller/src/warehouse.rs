@@ -126,7 +126,7 @@ impl ScopedWarehouses {
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
         Ok(access
-            .filter(|access| access.0.id == binding.principal_id)
+            .filter(|access| access.principal.id == binding.principal_id)
             .map(|access| WarehouseReader {
                 catalog: binding.catalog.clone(),
                 access: Arc::new(access),

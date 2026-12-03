@@ -283,6 +283,91 @@ async fn scoped_restart_recovers_only_exact_table_creation() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn scoped_restart_recovers_only_exact_namespace_creation() -> anyhow::Result<()> {
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner};
+
+    let (dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let open = |state: &str| {
+        Journal::open_scoped(
+            &dir.path().join(state),
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let path = vec!["erica".into(), "public".into(), "Pantry".into()];
+    let key = lance::ledger_key(&path);
+    let sql = "CREATE NAMESPACE erica.public.\"Pantry\"";
+    let change = CatalogChange::CreateOwnedNamespace {
+        path: path.clone(),
+        if_not_exists: false,
+        identity: NamespaceIdentity::new(NamespaceOwner::User(uuid::Uuid::new_v4())),
+    };
+    let intent = snapshot.prepare_create_namespace(&change).await?;
+    let journal = open("scoped-state")?;
+    let operation = journal.begin(key.clone(), sql, intent.clone())?;
+    assert!(journal.recover(&operation.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    let entries = || {
+        std::fs::read_dir(catalog.root())?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()
+    };
+    let before = entries()?;
+    assert_eq!(
+        snapshot.publish_create_namespace(&intent, &change).await?,
+        0
+    );
+    assert_eq!(
+        entries()?,
+        before,
+        "namespace creation must not stage a dataset"
+    );
+    drop(journal); // Intentionally omit the normal ledger completion.
+
+    let journal = open("scoped-state")?;
+    assert_eq!(journal.recover(&operation.id).await?.rows, Some(0));
+    journal.admit_namespace_change()?;
+    drop(journal);
+    let other = lance::ledger_key(&["other".into()]);
+    for (directory, key, identity) in [
+        (
+            "wrong-kind",
+            key,
+            "CREATE TABLE erica.public.\"Pantry\" (id BIGINT)",
+        ),
+        ("wrong-path", other.clone(), "CREATE NAMESPACE other"),
+        ("wrong-key", other, sql),
+    ] {
+        // Check unrelated pending records in their own sequentially opened
+        // journals; a real pending catalog write blocks every new write.
+        let journal = open(directory)?;
+        let operation = journal.begin(key, identity, intent.clone())?;
+        assert!(journal.recover(&operation.id).await.is_err());
+        assert!(journal.admit_namespace_change().is_err());
+    }
+    let published = catalog.scoped_snapshot().await?;
+    assert_eq!(published.version(), snapshot.version() + 1);
+    assert_eq!(
+        published.committed_table_creation(&path, &intent).await?,
+        None
+    );
+    let mut wrong_generation = intent;
+    wrong_generation.creation_transaction = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        published
+            .committed_namespace_creation(&path, &wrong_generation)
+            .await?,
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unresolved_operations_survive_restart_and_isolate_the_destination() {
     let (dir, catalog) = fixture().await;
     let path = dir.path().join("state");

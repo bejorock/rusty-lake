@@ -109,6 +109,7 @@ pub struct ScopedReadConfig {
     journal_directory: Option<Box<JournalDirectory>>,
     insert_values: bool,
     insert_select: bool,
+    create_namespace: bool,
     create_table: bool,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
@@ -142,6 +143,7 @@ impl ScopedReadConfig {
             journal_directory: None,
             insert_values: false,
             insert_select: false,
+            create_namespace: false,
             create_table: false,
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
@@ -198,6 +200,14 @@ impl ScopedReadConfig {
     /// on the destination (or ownership), and a worker resolver for both.
     pub fn with_insert_select(mut self) -> Self {
         self.insert_select = true;
+        self
+    }
+
+    /// Allow native CREATE NAMESPACE in the bound warehouse. Requires a
+    /// bound journal, plus an explicit root grant or the native permission
+    /// to create within the parent namespace. Does not enable any other DDL.
+    pub fn with_create_namespace(mut self) -> Self {
+        self.create_namespace = true;
         self
     }
 
@@ -309,6 +319,10 @@ impl FrontendServer {
             !(config.insert_values || config.insert_select) || has_journal_source,
             "Scoped inserts require a local write journal"
         );
+        ensure!(
+            !config.create_namespace || has_journal_source,
+            "Scoped namespace creation requires a local write journal"
+        );
         if let Some(limit) = config.create_ingest_max_bytes {
             ensure!(
                 limit > 0,
@@ -340,6 +354,7 @@ impl FrontendServer {
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
         frontend.service.scoped_insert_values = config.insert_values;
         frontend.service.scoped_insert_select = config.insert_select;
+        frontend.service.scoped_create_namespace = config.create_namespace;
         frontend.service.scoped_create_table = config.create_table;
         Ok(frontend)
     }

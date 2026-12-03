@@ -7,7 +7,7 @@ use lance::{
 };
 use tonic::Status;
 
-use super::{store, Grantee, Privilege, Resource, RoleChange};
+use super::{store, Grantee, Privilege, Resource, RoleChange, ScopedReadAccess};
 use crate::{auth::AccountStamp, control::Postgres, WarehouseReadRelation};
 
 pub(crate) struct Access {
@@ -213,17 +213,7 @@ impl Access {
                 path,
                 if_not_exists,
                 database: false,
-            } => {
-                self.may_create(principal, &path)?;
-                if if_not_exists && self.ownership.namespaces.contains_key(&path) {
-                    self.owner(principal, &path, Resource::Namespace)?;
-                }
-                CatalogChange::CreateOwnedNamespace {
-                    path,
-                    if_not_exists,
-                    identity: NamespaceIdentity::new(owner),
-                }
-            }
+            } => self.namespace_creation(principal, path, if_not_exists, false)?,
             CatalogChange::CreateTable {
                 path,
                 if_not_exists,
@@ -283,6 +273,40 @@ impl Access {
             _ => return Err(super::unavailable()),
         };
         Ok(change)
+    }
+
+    pub(crate) fn bind_scoped_namespace_creation(
+        &self,
+        access: &ScopedReadAccess,
+        path: Vec<String>,
+        if_not_exists: bool,
+    ) -> Result<CatalogChange, Status> {
+        self.namespace_creation(
+            &access.principal,
+            path,
+            if_not_exists,
+            access.create_root_namespace,
+        )
+    }
+
+    fn namespace_creation(
+        &self,
+        principal: &store::Principal,
+        path: Vec<String>,
+        if_not_exists: bool,
+        allow_root: bool,
+    ) -> Result<CatalogChange, Status> {
+        if !(path.len() == 1 && allow_root) {
+            self.may_create(principal, &path)?;
+        }
+        if if_not_exists && self.ownership.namespaces.contains_key(&path) {
+            self.owner(principal, &path, Resource::Namespace)?;
+        }
+        Ok(CatalogChange::CreateOwnedNamespace {
+            path,
+            if_not_exists,
+            identity: NamespaceIdentity::new(NamespaceOwner::User(principal.id)),
+        })
     }
 
     pub(crate) fn may_create(

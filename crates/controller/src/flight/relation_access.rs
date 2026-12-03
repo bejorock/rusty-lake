@@ -135,7 +135,7 @@ impl SqlService {
                 .map_err(|_| Status::deadline_exceeded("Warehouse catalog read timed out"))?
                 .map_err(|_| Status::unavailable("Warehouse catalog unavailable"))?;
         let access = Access::for_snapshot(snapshot.ownership());
-        let principal = &reader.access.0;
+        let principal = &reader.access.principal;
         let tables = access.table_paths(principal, Privilege::Select);
         let mut relations = tables.clone();
         relations.extend(

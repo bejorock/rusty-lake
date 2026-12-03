@@ -178,15 +178,16 @@ impl SqlService {
             .as_ref()
             .is_some_and(|reader| reader.write_state.is_some());
         let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
-        let can_create = has_journal && self.scoped_create_table;
+        let can_create_table = has_journal && self.scoped_create_table;
+        let can_create_namespace = has_journal && self.scoped_create_namespace;
         let can_ingest = has_journal && self.app.max_upload_bytes > 0;
         builder.append(
             SqlInfo::FlightSqlServerReadOnly,
-            scoped && !(can_insert || can_create || can_ingest),
+            scoped && !(can_insert || can_create_table || can_create_namespace || can_ingest),
         );
         builder.append(SqlInfo::FlightSqlServerBulkIngestion, !scoped || can_ingest);
         builder.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, false);
-        builder.append(SqlInfo::SqlDdlTable, !scoped || can_create);
+        builder.append(SqlInfo::SqlDdlTable, !scoped || can_create_table);
         builder.append(SqlInfo::SqlDdlSchema, !scoped && !self.namespace_preview);
         builder.append(SqlInfo::SqlDdlCatalog, !scoped && !self.namespace_preview);
         builder.append(SqlInfo::FlightSqlServerSql, true);

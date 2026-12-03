@@ -142,13 +142,29 @@ pub(crate) async fn resolve_scoped_append(
     scoped_commit(ds, intent, Evidence::Append).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScopedCreation {
+    Table,
+    Namespace,
+}
+
+impl ScopedCreation {
+    pub(crate) fn property(self) -> &'static str {
+        match self {
+            Self::Table => "erica.scoped_creation",
+            Self::Namespace => "erica.scoped_namespace_creation",
+        }
+    }
+}
+
 pub(crate) async fn resolve_scoped_creation(
     ds: &Dataset,
     intent: &WriteIntent,
-    table: &[String],
+    kind: ScopedCreation,
+    path: &[String],
 ) -> Result<Option<u64>> {
-    let path = serde_json::to_string(table).map_err(external)?;
-    scoped_commit(ds, intent, Evidence::CatalogCreation(&path)).await
+    let path = serde_json::to_string(path).map_err(external)?;
+    scoped_commit(ds, intent, Evidence::CatalogCreation(kind, &path)).await
 }
 
 async fn scoped_commit(
@@ -171,7 +187,7 @@ async fn scoped_commit(
 enum Evidence<'a> {
     Stock,
     Append,
-    CatalogCreation(&'a str),
+    CatalogCreation(ScopedCreation, &'a str),
 }
 
 fn candidate_version(intent: &WriteIntent) -> Result<u64> {
@@ -223,8 +239,10 @@ async fn resolve_loaded_write(
             && match evidence {
                 Evidence::Stock => true,
                 Evidence::Append => false,
-                Evidence::CatalogCreation(path) => {
-                    properties.get("erica.scoped_creation").map(String::as_str) == Some(path)
+                Evidence::CatalogCreation(kind, path) => {
+                    properties.get(kind.property()).map(String::as_str) == Some(path)
+                        && (!matches!(kind, ScopedCreation::Namespace)
+                            || properties.get("erica.rows").map(String::as_str) == Some("0"))
                 }
             })
             || (matches!(evidence, Evidence::Stock)

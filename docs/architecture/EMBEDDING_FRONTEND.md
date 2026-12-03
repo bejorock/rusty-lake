@@ -65,7 +65,7 @@ Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepa
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-When opened, a journal can confirm a pending append or table creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching table and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials. Journal inspection and manual recovery are not exposed in this mode.
+When opened, a journal can confirm a pending append, table creation, or namespace creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials. Journal inspection and manual recovery are not exposed in this mode.
 
 ### Opt in to inserts
 
@@ -77,6 +77,12 @@ After registering a journal, enable either or both Flight SQL statement update f
 A session without a matching journal stays read-only. Each ancestor requires ownership or `USAGE`. The destination requires ownership or `INSERT` (`ScopedReadAccess::with_insert`); each source requires ownership or `SELECT`, including tables referenced in CTEs and subqueries. `INSERT` alone does not let the caller read the destination. Workers must authorize each scan with the scoped resolver and the destination separately with `resolve_append`. Use the same Rusty Lake revision on the frontend, scheduler, and workers.
 
 Matching `erica-request-id` retries by the same authorized principal return the recorded row count without appending again. `INSERT … SELECT` retries check current source access without running the query again. Request IDs are independent across warehouse journals. Use only one active writer frontend per warehouse and do not mutate its catalog or data out of band while serving writes. Nonliteral `VALUES` and prepared updates remain disabled. These insert options do not enable bulk ingestion.
+
+### Opt in to namespace creation
+
+`config.with_create_namespace()` enables native `CREATE NAMESPACE inventory` and `CREATE NAMESPACE inventory.analytics` through Flight SQL statement updates. Each session needs a bound journal. For a root-level namespace, the host must include `ScopedReadAccess::with_create_root_namespace()` in the caller's current grants. This does not grant access to other namespaces. For a child namespace, ownership or `USAGE` is required along the parent path and ownership or `CREATE` is required on the immediate parent. The caller owns the new namespace. `IF NOT EXISTS` also requires ownership if the namespace exists.
+
+The frontend writes only the bound warehouse's manifest; there is no table or worker job to stage. A matching `erica-request-id` retry checks current creation permissions before replay. `DROP NAMESPACE`, `CREATE SCHEMA`, `CREATE DATABASE`, table creation, and ingestion are not enabled by this option.
 
 ### Opt in to table creation
 

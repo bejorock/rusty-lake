@@ -5,7 +5,9 @@
 pub use super::change::CatalogChange;
 use super::{change::change_rows, options::ScopedStorage, LanceCatalog};
 use crate::{
-    external, invalid, storage_options, WriteIntent, WriteKind, WriteOptions, WriteResolution,
+    external, invalid,
+    recovery::{resolve_scoped_creation, ScopedCreation},
+    storage_options, WriteIntent, WriteKind, WriteOptions, WriteResolution,
 };
 use datafusion::{
     arrow::{
@@ -75,10 +77,10 @@ pub(super) async fn publish_scoped_creation(
     catalog: &LanceCatalog,
     intent: &WriteIntent,
     change: &CatalogChange,
-    reader: Box<dyn RecordBatchReader + Send>,
+    reader: Option<Box<dyn RecordBatchReader + Send>>,
     options: WriteOptions,
 ) -> Result<u64> {
-    publish(intent, change, Some(reader), options, None, Some(catalog)).await
+    publish(intent, change, reader, options, None, Some(catalog)).await
 }
 
 async fn publish(
@@ -89,10 +91,15 @@ async fn publish(
     inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
     catalog: Option<&LanceCatalog>,
 ) -> Result<u64> {
-    let scoped_path = match (catalog, change) {
-        (Some(_), CatalogChange::CreateOwnedTable { path, .. }) => Some(path.as_slice()),
-        (Some(_), _) => return Err(invalid("Expected scoped owned table creation")),
-        (None, _) => None,
+    let scoped_creation = match (catalog, change, reader.is_some()) {
+        (Some(_), CatalogChange::CreateOwnedTable { path, .. }, true) => {
+            Some((ScopedCreation::Table, path.as_slice()))
+        }
+        (Some(_), CatalogChange::CreateOwnedNamespace { path, .. }, false) => {
+            Some((ScopedCreation::Namespace, path.as_slice()))
+        }
+        (Some(_), _, _) => return Err(invalid("Expected scoped owned creation")),
+        (None, _, _) => None,
     };
     let storage = || -> Result<_> {
         match catalog {
@@ -105,7 +112,7 @@ async fn publish(
         }
     };
     let resolve = || async {
-        let Some((catalog, path)) = catalog.zip(scoped_path) else {
+        let Some((catalog, (kind, path))) = catalog.zip(scoped_creation) else {
             return crate::resolve_write(intent).await;
         };
         let storage = catalog
@@ -113,7 +120,7 @@ async fn publish(
             .as_ref()
             .ok_or_else(|| invalid("Expected scoped catalog"))?;
         let ds = catalog.load_scoped_dataset(&intent.uri, storage).await?;
-        Ok(crate::recovery::resolve_scoped_creation(&ds, intent, path)
+        Ok(resolve_scoped_creation(&ds, intent, kind, path)
             .await?
             .map_or(WriteResolution::Unresolved, WriteResolution::Committed))
     };
@@ -293,9 +300,9 @@ async fn publish(
         ),
         ("erica.rows".into(), count.to_string()),
     ]);
-    if let Some(path) = scoped_path {
+    if let Some((kind, path)) = scoped_creation {
         properties.insert(
-            "erica.scoped_creation".into(),
+            kind.property().into(),
             serde_json::to_string(path).map_err(external)?,
         );
     }

@@ -112,6 +112,7 @@ impl SqlService {
             && (!scoped
                 || !(self.scoped_insert_values
                     || self.scoped_insert_select
+                    || self.scoped_create_namespace
                     || self.scoped_create_table))
         {
             self.app.fixed()?;
@@ -159,6 +160,17 @@ impl SqlService {
                 .await;
         }
         if scoped {
+            if let Some(change) = crate::catalog::management::namespace_change(&command.query)? {
+                let lance::CatalogChange::CreateNamespace {
+                    database: false, ..
+                } = change
+                else {
+                    return Err(Status::unimplemented("Only CREATE NAMESPACE is supported"));
+                };
+                return self
+                    .execute_scoped_create_namespace(&command.query, request_id, caller, change)
+                    .await;
+            }
             if crate::catalog::management::is_create_table(&command.query) {
                 return self
                     .execute_scoped_create_table(&command.query, request_id, caller)
