@@ -1,11 +1,12 @@
 //! Authenticated Flight SQL result delivery over a disposable Ballista cluster.
 use std::{
+    collections::BTreeMap,
     net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -200,6 +201,104 @@ async fn check_scoped_delegated_login() -> Result<()> {
     rejected(&mut client, &ticket, Code::PermissionDenied).await?;
     allowed.store(true, Ordering::SeqCst);
     expect_code(client.get_catalogs().await, Code::Unauthenticated)?;
+    services.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_frontend_opens_journals_on_authorized_login() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_late_journals()).await?
+}
+
+async fn check_late_journals() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let journals = root.join("journals");
+    let tls = test_tls(root)?;
+    let ca = std::fs::read(&tls.cert)?;
+    let (mut services, scheduler) = cluster(root, ExecutionExtensions::new()).await?;
+    let mut original_ledgers = BTreeMap::new();
+    for restart in [false, true] {
+        let directory = journals.clone();
+        let catalog_map = Arc::new(RwLock::new(BTreeMap::<String, Arc<LanceCatalog>>::new()));
+        let by_id = catalog_map.clone();
+        let mut config = ScopedReadConfig::new_with_identity_provider(
+            FrontendTls {
+                cert: tls.cert.clone(),
+                key: tls.key.clone(),
+            },
+            TestIdentity,
+        )
+        .with_local_write_journal_resolver(move |id, _catalog| Ok(Some(directory.join(id))));
+        config.scheduler = format!("df://127.0.0.1:{scheduler}");
+        config.flight_bind = ([127, 0, 0, 1], 0).into();
+        let verified = format!("account:{ALICE_ID}");
+        let frontend = FrontendServer::start_scoped_reads(
+            config,
+            ExecutionExtensions::new(),
+            move |caller, id| {
+                let selection = (caller.principal() == Some(verified.as_str()))
+                    .then(|| by_id.read().unwrap().get(&id).cloned())
+                    .flatten()
+                    .map(|catalog| (catalog, ALICE_ID));
+                std::future::ready(Ok(selection))
+            },
+            |_, _| std::future::ready(Ok(Some(ScopedReadAccess::new(ALICE_ID)))),
+        )
+        .await?;
+        let endpoint = endpoint(&frontend, ca.clone())?;
+        let (shutdown, closed) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(frontend.serve(async {
+            let _ = closed.await;
+        }));
+        if !restart {
+            assert!(!journals.exists());
+        }
+        for id in ["a", "b"] {
+            let directory = root.join(id);
+            if !restart {
+                std::fs::create_dir(&directory)?;
+            }
+            let catalog = Arc::new(
+                LanceCatalog::open_scoped(directory.to_str().unwrap(), id, Default::default())
+                    .await?,
+            );
+            catalog_map.write().unwrap().insert(id.to_owned(), catalog);
+        }
+        let mut denied = Client::new(endpoint.connect().await?);
+        denied.set_header(WAREHOUSE_HEADER, "a");
+        assert!(denied.handshake("operator", "accepted").await.is_err());
+        if !restart {
+            assert!(!journals.exists());
+        }
+        for id in ["a", "b"] {
+            let mut client = Client::new(endpoint.connect().await?);
+            client.set_header(WAREHOUSE_HEADER, id);
+            client.handshake("alias", "accepted").await?;
+            client.get_catalogs().await?;
+            expect_code(
+                client
+                    .execute_update("INSERT INTO orders VALUES (42)".into(), None)
+                    .await,
+                Code::PermissionDenied,
+            )?;
+            let ledger = std::fs::read(journals.join(id).join("operations.json"))?;
+            let meta: serde_json::Value = serde_json::from_slice(&ledger)?;
+            assert_eq!(meta["scoped"]["warehouse_id"], id);
+            assert_eq!(meta["root"], root.join(id).to_str().unwrap());
+            assert_eq!(meta["operations"], serde_json::json!({}));
+            if restart {
+                assert_eq!(original_ledgers[id], ledger);
+            } else {
+                original_ledgers.insert(id, ledger);
+            }
+        }
+        assert_ne!(original_ledgers["a"], original_ledgers["b"]);
+        drop(denied);
+        shutdown.send(()).ok();
+        task.await??;
+    }
     services.shutdown().await;
     Ok(())
 }

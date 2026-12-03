@@ -13,7 +13,7 @@ use crate::{
     control::{Control, Journal, Postgres},
     flight::SqlService,
     warehouse::{
-        journals::{JournalConfig, LocalWriteJournals},
+        journals::{JournalConfig, JournalDirectory, LocalWriteJournals},
         ScopedWarehouses,
     },
     ExtensionCaller, IdentityProvider, QueryExtensions, ScopedReadAccess,
@@ -106,6 +106,7 @@ enum ScopedLogin {
 /// TLS configuration for catalog-bound, read-only-by-default sessions.
 pub struct ScopedReadConfig {
     local_journals: Vec<JournalConfig>,
+    journal_directory: Option<Box<JournalDirectory>>,
     insert_values: bool,
     insert_select: bool,
     create_table: bool,
@@ -138,6 +139,7 @@ impl ScopedReadConfig {
         let defaults = FrontendConfig::new("");
         Self {
             local_journals: Vec::new(),
+            journal_directory: None,
             insert_values: false,
             insert_select: false,
             create_table: false,
@@ -165,6 +167,21 @@ impl ScopedReadConfig {
     ) -> Self {
         self.local_journals
             .push((warehouse_id.into(), catalog, directory.into()));
+        self
+    }
+
+    /// Choose an absolute local journal directory on the first authorized login
+    /// for an ID not registered at startup. Return `Ok(None)` to stay read-only.
+    /// The resolver is synchronous; return promptly and use a stable private
+    /// directory per warehouse. Subsequent logins for an enrolled ID must
+    /// return the same catalog `Arc` from the selection callback. An error or an
+    /// incompatible journal fails login instead of falling back. This does not
+    /// enable writes or recovery RPCs by itself.
+    pub fn with_local_write_journal_resolver(
+        mut self,
+        resolve: impl Fn(&str, &LanceCatalog) -> anyhow::Result<Option<PathBuf>> + Send + Sync + 'static,
+    ) -> Self {
+        self.journal_directory = Some(Box::new(resolve));
         self
     }
 
@@ -286,8 +303,10 @@ impl FrontendServer {
                 || matches!(&config.login, ScopedLogin::IdentityProvider(_)),
             "Catalog-free SQL requires a delegated identity provider"
         );
+        let has_journal_source =
+            !config.local_journals.is_empty() || config.journal_directory.is_some();
         ensure!(
-            !(config.insert_values || config.insert_select) || !config.local_journals.is_empty(),
+            !(config.insert_values || config.insert_select) || has_journal_source,
             "Scoped inserts require a local write journal"
         );
         if let Some(limit) = config.create_ingest_max_bytes {
@@ -296,11 +315,13 @@ impl FrontendServer {
                 "Scoped ingestion requires a positive upload byte limit"
             );
             ensure!(
-                !config.local_journals.is_empty(),
+                has_journal_source,
                 "Scoped ingestion requires a local write journal"
             );
         }
-        let journals = LocalWriteJournals::open(config.local_journals).await?;
+        let journals = LocalWriteJournals::open(config.local_journals)
+            .await?
+            .with_directory_resolver(config.journal_directory);
         let warehouses = ScopedWarehouses::new(select, recheck, journals);
         let auth = Some(match config.login {
             ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,

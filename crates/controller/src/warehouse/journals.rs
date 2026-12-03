@@ -1,21 +1,50 @@
-//! Startup-owned local journals, keyed by the same IDs used at login.
+//! Exclusive local journals, keyed by the same IDs used at login.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::ensure;
 use lance::LanceCatalog;
+use tokio::sync::{Mutex, OnceCell};
 
 use super::valid_warehouse_id;
 use crate::control::{writes::WriteLanes, Control, Journal};
 
 pub(crate) type JournalConfig = (String, Arc<LanceCatalog>, PathBuf);
+pub(crate) type JournalDirectory =
+    dyn Fn(&str, &LanceCatalog) -> anyhow::Result<Option<PathBuf>> + Send + Sync;
 
 struct Binding {
     catalog: Arc<LanceCatalog>,
     write_state: Arc<WarehouseWrite>,
+}
+
+impl Binding {
+    fn open(
+        id: &str,
+        catalog: Arc<LanceCatalog>,
+        directory: &Path,
+        generation: String,
+    ) -> anyhow::Result<Self> {
+        let journal = Journal::open_scoped(
+            directory,
+            catalog.clone(),
+            id.to_owned(),
+            generation.clone(),
+        )?;
+        Ok(Self {
+            catalog,
+            write_state: Arc::new(WarehouseWrite {
+                generation,
+                journal: journal.into(),
+                lanes: WriteLanes::default(),
+                namespace_gate: Default::default(),
+                reconciled: OnceCell::new(),
+            }),
+        })
+    }
 }
 
 pub(crate) struct WarehouseWrite {
@@ -23,9 +52,22 @@ pub(crate) struct WarehouseWrite {
     pub(crate) journal: Control,
     pub(crate) lanes: WriteLanes,
     pub(crate) namespace_gate: Arc<tokio::sync::RwLock<()>>,
+    reconciled: OnceCell<()>,
 }
 
-pub(crate) struct LocalWriteJournals(BTreeMap<String, Binding>);
+impl WarehouseWrite {
+    async fn ready(&self) -> anyhow::Result<()> {
+        self.reconciled
+            .get_or_try_init(|| self.journal.reconcile(None))
+            .await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct LocalWriteJournals {
+    bindings: Arc<Mutex<BTreeMap<String, Binding>>>,
+    directory: Option<Box<JournalDirectory>>,
+}
 
 impl LocalWriteJournals {
     pub(crate) async fn open(config: Vec<JournalConfig>) -> anyhow::Result<Self> {
@@ -51,40 +93,106 @@ impl LocalWriteJournals {
             );
             prepared.push((id, catalog, directory, generation));
         }
-        let mut journals = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
         for (id, catalog, directory, generation) in prepared {
-            let journal =
-                Journal::open_scoped(&directory, catalog.clone(), id.clone(), generation.clone())?;
-            journal.reconcile(None).await?;
-            journals.insert(
-                id,
-                Binding {
-                    catalog,
-                    write_state: Arc::new(WarehouseWrite {
-                        generation,
-                        journal: journal.into(),
-                        lanes: WriteLanes::default(),
-                        namespace_gate: Default::default(),
-                    }),
-                },
-            );
+            let binding = Binding::open(&id, catalog, &directory, generation)?;
+            binding.write_state.ready().await?;
+            bindings.insert(id, binding);
         }
-        Ok(Self(journals))
+        Ok(Self {
+            bindings: Arc::new(Mutex::new(bindings)),
+            directory: None,
+        })
     }
 
-    pub(super) fn select(
+    pub(crate) fn with_directory_resolver(
+        mut self,
+        directory: Option<Box<JournalDirectory>>,
+    ) -> Self {
+        self.directory = directory;
+        self
+    }
+
+    pub(super) async fn select(
         &self,
         id: &str,
         catalog: &Arc<LanceCatalog>,
-    ) -> Result<Option<Arc<WarehouseWrite>>, ()> {
-        let Some(binding) = self.0.get(id) else {
-            return Ok(None);
+    ) -> anyhow::Result<Option<Arc<WarehouseWrite>>> {
+        let existing = matching(&*self.bindings.lock().await, id, catalog)?;
+        let state = match existing {
+            Some(state) => state,
+            None => {
+                let Some(resolve) = &self.directory else {
+                    return Ok(None);
+                };
+                let Some(directory) = resolve(id, catalog)? else {
+                    return Ok(None);
+                };
+                ensure!(
+                    directory.is_absolute(),
+                    "Journal directory must be absolute"
+                );
+                self.open_late(id, catalog, directory).await?
+            }
         };
-        // The selecting host must return precisely the instance registered at
-        // startup, not a new connection that could have different credentials.
-        if !Arc::ptr_eq(catalog, &binding.catalog) {
-            return Err(());
-        }
-        Ok(Some(binding.write_state.clone()))
+        state.ready().await?;
+        Ok(Some(state))
     }
+
+    async fn open_late(
+        &self,
+        id: &str,
+        catalog: &Arc<LanceCatalog>,
+        directory: PathBuf,
+    ) -> anyhow::Result<Arc<WarehouseWrite>> {
+        // Do not hold the local registry lock during object-store I/O. Double
+        // check the bindings in the same critical section as the durable open.
+        let generation = catalog.scoped_snapshot().await?.generation().to_owned();
+        let id = id.to_owned();
+        let catalog = catalog.clone();
+        let mut bindings = self.bindings.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            if let Some(state) = matching(&bindings, &id, &catalog)? {
+                ensure!(
+                    state.generation == generation,
+                    "Journal catalog generation changed"
+                );
+                return Ok(state);
+            }
+            ensure!(
+                bindings
+                    .values()
+                    .all(|binding| binding.catalog.root() != catalog.root()),
+                "Duplicate journal catalog root"
+            );
+            ensure!(
+                bindings
+                    .values()
+                    .all(|binding| binding.write_state.generation != generation),
+                "Duplicate journal catalog generation"
+            );
+            let binding = Binding::open(&id, catalog, &directory, generation)?;
+            let state = binding.write_state.clone();
+            bindings.insert(id, binding);
+            Ok(state)
+        })
+        .await?
+    }
+}
+
+fn matching(
+    bindings: &BTreeMap<String, Binding>,
+    id: &str,
+    catalog: &Arc<LanceCatalog>,
+) -> anyhow::Result<Option<Arc<WarehouseWrite>>> {
+    let Some(binding) = bindings.get(id) else {
+        return Ok(None);
+    };
+    // Only the authorized instance may reuse this journal. A new connection
+    // could point to different storage or use different credentials.
+    ensure!(
+        Arc::ptr_eq(catalog, &binding.catalog),
+        "Journal catalog instance changed"
+    );
+    Ok(Some(binding.write_state.clone()))
 }

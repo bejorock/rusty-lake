@@ -97,10 +97,13 @@ impl ScopedWarehouses {
         if !catalog.has_explicit_storage_scope() {
             return Err(unavailable());
         }
-        let write_state = self
-            .journals
-            .select(requested, &catalog)
-            .map_err(|_| unavailable())?;
+        let write_state = tokio::time::timeout(
+            AUTHORIZATION_TIMEOUT,
+            self.journals.select(requested, &catalog),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
         Ok(WarehouseBinding {
             id: requested.into(),
             catalog,

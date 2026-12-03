@@ -9,6 +9,15 @@ use crate::control::Journal;
 
 #[tokio::test]
 async fn scoped_journals_isolate_request_replay_and_survive_restart() -> anyhow::Result<()> {
+    check_scoped_journal_replay(false).await
+}
+
+#[tokio::test]
+async fn late_journals_isolate_request_replay_and_survive_restart() -> anyhow::Result<()> {
+    check_scoped_journal_replay(true).await
+}
+
+async fn check_scoped_journal_replay(late: bool) -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let state = temp.path().join("state");
     let id = Uuid::new_v4();
@@ -27,11 +36,20 @@ async fn scoped_journals_isolate_request_replay_and_survive_restart() -> anyhow:
         let [acme, beta] = [roots[0].clone(), roots[1].clone()];
         let state = &state;
         async move {
-            let journals = LocalWriteJournals::open(vec![
-                ("acme".into(), acme.clone(), state.join("acme")),
-                ("beta".into(), beta.clone(), state.join("beta")),
-            ])
-            .await?;
+            let journals = if late {
+                let state = state.to_owned();
+                LocalWriteJournals::open(Vec::new())
+                    .await?
+                    .with_directory_resolver(Some(Box::new(move |id, _| {
+                        Ok(matches!(id, "acme" | "beta").then(|| state.join(id)))
+                    })))
+            } else {
+                LocalWriteJournals::open(vec![
+                    ("acme".into(), acme.clone(), state.join("acme")),
+                    ("beta".into(), beta.clone(), state.join("beta")),
+                ])
+                .await?
+            };
             Ok::<_, anyhow::Error>(ScopedWarehouses::new(
                 move |_, name| {
                     let catalog = match name.as_str() {
@@ -146,6 +164,44 @@ async fn scoped_journals_isolate_request_replay_and_survive_restart() -> anyhow:
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_journal_is_shared_but_cannot_be_rebound() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let a_root = temp.path().join("a");
+    let b_root = temp.path().join("b");
+    for root in [&a_root, &b_root] {
+        std::fs::create_dir(root)?;
+    }
+    let make_catalog = |root, id| async move {
+        LanceCatalog::open_scoped(root, id, Default::default())
+            .await
+            .map(Arc::new)
+    };
+    let a = make_catalog(a_root.to_str().unwrap(), "a").await?;
+    let b = make_catalog(b_root.to_str().unwrap(), "b").await?;
+    let same_root = make_catalog(a_root.to_str().unwrap(), "renamed").await?;
+    let state = temp.path().join("state");
+    let directory = state.clone();
+    let journals = LocalWriteJournals::open(vec![])
+        .await?
+        .with_directory_resolver(Some(Box::new(move |id, _| {
+            Ok(Some(directory.join(if id == "occupied" {
+                "a"
+            } else {
+                id
+            })))
+        })));
+    let (first, concurrent) = tokio::join!(journals.select("a", &a), journals.select("a", &a));
+    assert!(Arc::ptr_eq(&first?.unwrap(), &concurrent?.unwrap()));
+    assert!(journals.select("a", &same_root).await.is_err());
+    assert!(journals.select("a", &b).await.is_err());
+    assert!(journals.select("renamed", &same_root).await.is_err());
+    assert!(!state.join("renamed").exists());
+    assert!(journals.select("occupied", &b).await.is_err());
+    assert!(journals.select("b", &b).await?.is_some());
     Ok(())
 }
 
