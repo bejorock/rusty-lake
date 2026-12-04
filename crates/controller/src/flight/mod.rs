@@ -17,6 +17,7 @@ mod scoped_write;
 mod session;
 mod status;
 mod user_admin;
+mod warehouse_access;
 mod write;
 
 use std::{
@@ -48,6 +49,7 @@ pub(crate) struct SqlService {
     pub(crate) scoped_insert_select: bool,
     pub(crate) scoped_create_namespace: bool,
     pub(crate) scoped_create_table: bool,
+    pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     auth: Option<Arc<Auth>>,
     namespace_preview: bool,
     pub(super) tickets: Arc<Mutex<HashMap<String, Handle>>>,
@@ -64,6 +66,7 @@ impl SqlService {
             scoped_insert_select: false,
             scoped_create_namespace: false,
             scoped_create_table: false,
+            warehouse_access_admin: None,
             auth: None,
             namespace_preview: false,
             tickets: Default::default(),

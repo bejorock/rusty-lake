@@ -40,6 +40,7 @@ pub(crate) struct WarehouseBinding {
 
 #[derive(Clone)]
 pub(crate) struct WarehouseReader {
+    pub(crate) id: Arc<str>,
     pub(crate) catalog: Arc<LanceCatalog>,
     pub(crate) access: Arc<ScopedReadAccess>,
     pub(crate) write_state: Option<Arc<WarehouseWrite>>,
@@ -128,6 +129,7 @@ impl ScopedWarehouses {
         Ok(access
             .filter(|access| access.principal.id == binding.principal_id)
             .map(|access| WarehouseReader {
+                id: binding.id.clone(),
                 catalog: binding.catalog.clone(),
                 access: Arc::new(access),
                 write_state: binding.write_state.clone(),

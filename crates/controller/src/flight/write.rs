@@ -108,12 +108,19 @@ impl SqlService {
     ) -> Result<i64, Status> {
         let caller = crate::auth::Caller::of(&request);
         let scoped = self.app.is_scoped();
+        let warehouse_access =
+            if scoped && caller.catalog_free.is_none() && self.warehouse_access_admin.is_some() {
+                crate::authorization::warehouse_sql::parse(&command.query)?
+            } else {
+                None
+            };
         if caller.catalog_free.is_none()
             && (!scoped
                 || !(self.scoped_insert_values
                     || self.scoped_insert_select
                     || self.scoped_create_namespace
-                    || self.scoped_create_table))
+                    || self.scoped_create_table
+                    || warehouse_access.is_some()))
         {
             self.app.fixed()?;
         }
@@ -160,6 +167,11 @@ impl SqlService {
                 .await;
         }
         if scoped {
+            if let Some(command) = warehouse_access {
+                return self
+                    .update_warehouse_access(caller, command, request_id.as_deref())
+                    .await;
+            }
             if let Some(change) = crate::catalog::management::namespace_change(&command.query)? {
                 let lance::CatalogChange::CreateNamespace {
                     database: false, ..

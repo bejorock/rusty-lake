@@ -181,9 +181,15 @@ impl SqlService {
         let can_create_table = has_journal && self.scoped_create_table;
         let can_create_namespace = has_journal && self.scoped_create_namespace;
         let can_ingest = has_journal && self.app.max_upload_bytes > 0;
+        let can_manage_access = caller.warehouse.is_some() && self.warehouse_access_admin.is_some();
         builder.append(
             SqlInfo::FlightSqlServerReadOnly,
-            scoped && !(can_insert || can_create_table || can_create_namespace || can_ingest),
+            scoped
+                && !(can_insert
+                    || can_create_table
+                    || can_create_namespace
+                    || can_ingest
+                    || can_manage_access),
         );
         builder.append(SqlInfo::FlightSqlServerBulkIngestion, !scoped || can_ingest);
         builder.append(SqlInfo::FlightSqlServerIngestTransactionsSupported, false);

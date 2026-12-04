@@ -96,6 +96,12 @@ The frontend stages the empty Lance table and publishes it to the bound catalog 
 
 The server spools the upload before taking the warehouse write lock. Failed decoding or a canceled RPC before upload completion publishes nothing. After receiving the complete upload, the server checks current permissions and journals the operation before staging and publishing the table. A matching `erica-request-id` retry with the same target, options, and Arrow payload returns the recorded row count. Reusing the ID with different data is rejected.
 
+### Opt in to warehouse role SQL
+
+`config.with_warehouse_access_admin(handler)` accepts `CREATE ROLE`, `DROP ROLE`, `GRANT/REVOKE ROLE … TO/FROM USER`, and `GRANT/REVOKE USAGE ON NAMESPACE` or `SELECT ON TABLE/VIEW` to or from a role. Send these as statement updates without a transaction or `erica-request-id`. Only warehouse sessions dispatch to this handler. It does not enable prepared updates, data writes, user management, or ownership transfer.
+
+Implement `WarehouseAccessAdmin` to store changes in the host registry. Each call receives the verified principal, the warehouse ID saved at login, and ownership from that catalog only. The host must check current role-management authority and target membership before persisting role changes. For resource grants, pass the actor's current `ScopedReadAccess` to `WarehouseAccessContext::authorize_read_grant` and persist the returned native resource UUID, not the SQL name. This enforces ownership and ancestor `USAGE` using the same policy as the native frontend. `require_unowned_role` can guard against deleting or delegating roles that own resources. The host should persist changes transactionally and return their effects through `recheck` on subsequent requests.
+
 ## Handle host-owned SQL on the same listener
 
 With delegated identity, `config.with_catalog_free_sql(handler)` registers a `controller::CatalogFreeSql` handler. Clients send one `x-rusty-lake-session: catalog-free` header (`controller::SESSION_HEADER`) on the Basic handshake **without** a warehouse header. This selects a different session type on the same TLS address, not a fallback for missing or denied warehouse access. Request headers cannot switch session types after login.

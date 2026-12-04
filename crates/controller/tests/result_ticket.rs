@@ -25,7 +25,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use controller::{
     users::password_verifier, CatalogFreeSql, ExtensionCaller, FrontendAuth, FrontendConfig,
     FrontendServer, FrontendTls, IdentityProvider, ScopedReadAccess, ScopedReadConfig,
-    SESSION_HEADER, WAREHOUSE_HEADER,
+    WarehouseAccessAdmin, WarehouseAccessCommand, WarehouseAccessContext, SESSION_HEADER,
+    WAREHOUSE_HEADER,
 };
 use datafusion::{
     arrow::{
@@ -330,6 +331,23 @@ impl CatalogFreeSql for TestCatalogFreeSql {
     }
 }
 
+struct TestWarehouseAccess(Arc<AtomicU8>);
+
+#[tonic::async_trait]
+impl WarehouseAccessAdmin for TestWarehouseAccess {
+    async fn apply(
+        &self,
+        context: WarehouseAccessContext,
+        command: WarehouseAccessCommand,
+    ) -> Result<(), tonic::Status> {
+        assert_eq!(context.principal_id(), ALICE_ID);
+        assert_eq!(context.warehouse_id(), "a");
+        assert!(matches!(command, WarehouseAccessCommand::CreateRole(role) if role == "readers"));
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
 async fn catalog_free_sql_shares_listener_without_warehouse_access() -> Result<()> {
@@ -349,11 +367,13 @@ async fn check_catalog_free_sql() -> Result<()> {
     let ca = std::fs::read(&tls.cert)?;
     let allowed = Arc::new(AtomicBool::new(true));
     let updates = Arc::new(AtomicU8::new(0));
+    let role_updates = Arc::new(AtomicU8::new(0));
     let mut config = ScopedReadConfig::new_with_identity_provider(tls, TestIdentity)
         .with_catalog_free_sql(TestCatalogFreeSql {
             allowed: allowed.clone(),
             updates: updates.clone(),
-        });
+        })
+        .with_warehouse_access_admin(TestWarehouseAccess(role_updates.clone()));
     config.scheduler = format!("df://127.0.0.1:{port}");
     config.flight_bind = ([127, 0, 0, 1], 0).into();
     let selected_principal = format!("account:{ALICE_ID}");
@@ -458,6 +478,26 @@ async fn check_catalog_free_sql() -> Result<()> {
         .await
         .is_err());
     assert_eq!(updates.load(Ordering::SeqCst), 0);
+    let create_role = "CREATE ROLE readers";
+    expect_code(
+        operator.execute_update(create_role.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    assert_eq!(role_updates.load(Ordering::SeqCst), 0);
+    warehouse.set_header(WAREHOUSE_HEADER, "other");
+    assert_eq!(warehouse.execute_update(create_role.into(), None).await?, 0);
+    expect_code(
+        warehouse
+            .execute_update("INSERT INTO orders VALUES (42)".into(), None)
+            .await,
+        Code::PermissionDenied,
+    )?;
+    warehouse.set_header("erica-request-id", "24bfe5ae-40b3-4a44-a3ff-987a42640be7");
+    expect_code(
+        warehouse.execute_update(create_role.into(), None).await,
+        Code::InvalidArgument,
+    )?;
+    assert_eq!(role_updates.load(Ordering::SeqCst), 1);
     operator.set_header("erica-request-id", "24bfe5ae-40b3-4a44-a3ff-987a42640be7");
     expect_code(
         operator.execute_update(sql.into(), None).await,

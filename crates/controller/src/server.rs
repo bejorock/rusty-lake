@@ -113,6 +113,7 @@ pub struct ScopedReadConfig {
     create_table: bool,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
+    warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
@@ -147,6 +148,7 @@ impl ScopedReadConfig {
             create_table: false,
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
+            warehouse_access_admin: None,
             login,
             tls,
             scheduler: defaults.scheduler,
@@ -229,6 +231,16 @@ impl ScopedReadConfig {
     /// Requires delegated identity; a password-file configuration fails startup.
     pub fn with_catalog_free_sql(mut self, handler: impl crate::CatalogFreeSql) -> Self {
         self.catalog_free_sql = Some(Arc::new(handler));
+        self
+    }
+
+    /// Allow native role and read-grant SQL on catalog-bound sessions only.
+    /// The host owns registry writes; this does not enable warehouse data writes.
+    pub fn with_warehouse_access_admin(
+        mut self,
+        handler: impl crate::WarehouseAccessAdmin,
+    ) -> Self {
+        self.warehouse_access_admin = Some(Arc::new(handler));
         self
     }
 }
@@ -356,6 +368,7 @@ impl FrontendServer {
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_create_namespace = config.create_namespace;
         frontend.service.scoped_create_table = config.create_table;
+        frontend.service.warehouse_access_admin = config.warehouse_access_admin;
         Ok(frontend)
     }
 

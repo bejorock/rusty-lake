@@ -146,7 +146,7 @@ impl Access {
         (1..=path.len()).all(|depth| self.allows(principal, &path[..depth], Privilege::Usage))
     }
 
-    fn owner(
+    pub(super) fn owner(
         &self,
         principal: &store::Principal,
         path: &[String],

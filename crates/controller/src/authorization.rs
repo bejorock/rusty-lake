@@ -4,6 +4,7 @@ pub(crate) mod inventory;
 mod policy;
 mod read_policy;
 mod store;
+pub(crate) mod warehouse_sql;
 
 pub(crate) use command::{parse, Change, Grantee, Privilege, Resource, RoleChange};
 pub(crate) use policy::{drop_user, role_change, Access};
