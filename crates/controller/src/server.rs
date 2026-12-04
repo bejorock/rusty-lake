@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use crate::{
-    auth::{Auth, AuthLayer, SessionLimits},
+    auth::{Auth, AuthLayer, ScopedIdentityProvider, SessionLimits},
     configuration::{App, FixedWarehouse},
     control::{Control, Journal, Postgres},
     flight::SqlService,
@@ -17,6 +17,7 @@ use crate::{
         ScopedWarehouses,
     },
     ExtensionCaller, IdentityProvider, QueryExtensions, ScopedReadAccess,
+    VersionedIdentityProvider,
 };
 
 /// Configuration for a single warehouse. Construction doesn't open storage or
@@ -100,7 +101,7 @@ pub struct FrontendTls {
 
 enum ScopedLogin {
     PasswordFile(PathBuf),
-    IdentityProvider(Arc<dyn IdentityProvider>),
+    Delegated(ScopedIdentityProvider),
 }
 
 /// TLS configuration for catalog-bound, read-only-by-default sessions.
@@ -134,7 +135,23 @@ impl ScopedReadConfig {
     /// password file or managed accounts. The provider returns a stable account
     /// UUID. A rejection or outage never falls back to another verifier.
     pub fn new_with_identity_provider(tls: FrontendTls, identity: impl IdentityProvider) -> Self {
-        Self::with_login(tls, ScopedLogin::IdentityProvider(Arc::new(identity)))
+        Self::with_login(
+            tls,
+            ScopedLogin::Delegated(ScopedIdentityProvider::LoginOnly(Arc::new(identity))),
+        )
+    }
+
+    /// Delegate both Basic credential verification and currentness checks for
+    /// the verified credential revision. The stable UUID still goes through
+    /// the same scope authorization as other delegated sessions.
+    pub fn new_with_versioned_identity_provider(
+        tls: FrontendTls,
+        identity: impl VersionedIdentityProvider,
+    ) -> Self {
+        Self::with_login(
+            tls,
+            ScopedLogin::Delegated(ScopedIdentityProvider::Versioned(Arc::new(identity))),
+        )
     }
 
     fn with_login(tls: FrontendTls, login: ScopedLogin) -> Self {
@@ -321,8 +338,7 @@ impl FrontendServer {
         )?;
         let server = server_builder(Some(config.tls))?;
         ensure!(
-            config.catalog_free_sql.is_none()
-                || matches!(&config.login, ScopedLogin::IdentityProvider(_)),
+            config.catalog_free_sql.is_none() || matches!(&config.login, ScopedLogin::Delegated(_)),
             "Catalog-free SQL requires a delegated identity provider"
         );
         let has_journal_source =
@@ -351,7 +367,7 @@ impl FrontendServer {
         let warehouses = ScopedWarehouses::new(select, recheck, journals);
         let auth = Some(match config.login {
             ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,
-            ScopedLogin::IdentityProvider(provider) => {
+            ScopedLogin::Delegated(provider) => {
                 Auth::scoped_with_identity(limits, provider, warehouses, config.catalog_free_sql)?
             }
         });

@@ -19,7 +19,7 @@ mod tests;
 pub mod users;
 mod warehouse;
 
-pub use auth::IdentityProvider;
+pub use auth::{IdentityProvider, VerifiedIdentity, VersionedIdentityProvider};
 pub use authorization::warehouse_sql::{
     WarehouseAccessAdmin, WarehouseAccessCommand, WarehouseAccessContext, WarehouseReadGrant,
     WarehouseReadPrivilege,

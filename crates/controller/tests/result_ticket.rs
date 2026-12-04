@@ -2,6 +2,7 @@
 use std::{
     collections::BTreeMap,
     net::TcpListener,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -17,16 +18,17 @@ use arrow_flight::{
     flight_service_client::FlightServiceClient,
     sql::{
         client::FlightSqlServiceClient, CommandGetDbSchemas, CommandGetTables,
-        CommandStatementIngest, TableDefinitionOptions, TableExistsOption, TableNotExistOption,
+        CommandStatementIngest, CommandStatementUpdate, ProstMessageExt, TableDefinitionOptions,
+        TableExistsOption, TableNotExistOption,
     },
-    HandshakeRequest, Ticket,
+    FlightData, FlightDescriptor, HandshakeRequest, Ticket,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use controller::{
     users::password_verifier, CatalogFreeSql, ExtensionCaller, FrontendAuth, FrontendConfig,
     FrontendServer, FrontendTls, IdentityProvider, ScopedReadAccess, ScopedReadConfig,
-    WarehouseAccessAdmin, WarehouseAccessCommand, WarehouseAccessContext, SESSION_HEADER,
-    WAREHOUSE_HEADER,
+    VerifiedIdentity, VersionedIdentityProvider, WarehouseAccessAdmin, WarehouseAccessCommand,
+    WarehouseAccessContext, SESSION_HEADER, WAREHOUSE_HEADER,
 };
 use datafusion::{
     arrow::{
@@ -38,10 +40,12 @@ use datafusion::{
 };
 use futures::{stream, StreamExt, TryStreamExt};
 use lance::{CatalogChange, LanceCatalog, NamespaceIdentity, NamespaceOwner};
+use prost::Message;
 use query_runtime::{
     start_executor, start_scheduler, ExecutionExtensions, ExecutorProcessConfig, ScanStorage,
     ScanStorageResolver, SchedulerConfig,
 };
+use tokio::sync::{mpsc, Notify};
 use tonic::{
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
     Code,
@@ -202,6 +206,265 @@ async fn check_scoped_delegated_login() -> Result<()> {
     rejected(&mut client, &ticket, Code::PermissionDenied).await?;
     allowed.store(true, Ordering::SeqCst);
     expect_code(client.get_catalogs().await, Code::Unauthenticated)?;
+    services.shutdown().await;
+    Ok(())
+}
+
+struct VersionedCredentials {
+    revision: AtomicU8,
+    unavailable: AtomicBool,
+    pause_verified: Notify,
+    resume_verification: Notify,
+    observe_check: AtomicBool,
+    checked: Notify,
+}
+
+struct TestVersionedIdentity(Arc<VersionedCredentials>);
+
+#[tonic::async_trait]
+impl VersionedIdentityProvider for TestVersionedIdentity {
+    async fn authenticate(
+        &self,
+        login: &str,
+        credential: &str,
+    ) -> Result<Option<VerifiedIdentity>> {
+        let revision = self.0.revision.load(Ordering::SeqCst);
+        let (principal_id, revision) = match (login, credential, revision) {
+            ("alice" | "paused-alice", "first", 1) => (ALICE_ID, 1),
+            ("alice", "replacement", 2) => (ALICE_ID, 2),
+            ("bob", "unchanged", _) => (BOB_ID, 1),
+            _ => return Ok(None),
+        };
+        let identity = VerifiedIdentity {
+            principal_id,
+            credential_revision: NonZeroU64::new(revision).unwrap(),
+        };
+        if login == "paused-alice" {
+            self.0.pause_verified.notify_one();
+            self.0.resume_verification.notified().await;
+        }
+        Ok(Some(identity))
+    }
+
+    async fn is_current(&self, identity: VerifiedIdentity) -> Result<bool> {
+        if self.0.unavailable.load(Ordering::SeqCst) {
+            anyhow::bail!("private revision provider detail");
+        }
+        let current = match identity.principal_id {
+            ALICE_ID => u64::from(self.0.revision.load(Ordering::SeqCst)),
+            BOB_ID => 1,
+            _ => 0,
+        } == identity.credential_revision.get();
+        if self.0.observe_check.swap(false, Ordering::SeqCst) {
+            self.0.checked.notify_one();
+        }
+        Ok(current)
+    }
+}
+
+struct VersionedTestCommands(Arc<AtomicU8>);
+
+#[tonic::async_trait]
+impl CatalogFreeSql for VersionedTestCommands {
+    async fn authorize(&self, principal: Uuid) -> Result<bool> {
+        Ok(principal == ALICE_ID)
+    }
+
+    async fn execute_update(
+        &self,
+        principal: Uuid,
+        sql: &str,
+        request_id: Option<&str>,
+    ) -> Result<i64, tonic::Status> {
+        assert_eq!(
+            (principal, sql, request_id),
+            (ALICE_ID, "TEST UPDATE", None)
+        );
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_credential_revision_rejects_old_sessions_and_racing_logins() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_versioned_identity()).await?
+}
+
+async fn check_versioned_identity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let (catalog_a, _) = seed(&a, "a", "only_a", 41, ALICE_ID).await?;
+    let (catalog_b, [database_b, public_b, orders_b, ..]) =
+        seed(&b, "b", "only_b", 73, BOB_ID).await?;
+    let execution =
+        ExecutionExtensions::new().with_scan_storage_resolver(LocalScopes([("a", a), ("b", b)]));
+    let (mut services, port) = cluster(root.path(), execution.clone()).await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let credentials = Arc::new(VersionedCredentials {
+        revision: AtomicU8::new(1),
+        unavailable: AtomicBool::new(false),
+        pause_verified: Notify::new(),
+        resume_verification: Notify::new(),
+        observe_check: AtomicBool::new(false),
+        checked: Notify::new(),
+    });
+    let updates = Arc::new(AtomicU8::new(0));
+    let mut config = ScopedReadConfig::new_with_versioned_identity_provider(
+        tls,
+        TestVersionedIdentity(credentials.clone()),
+    )
+    .with_catalog_free_sql(VersionedTestCommands(updates.clone()));
+    config.scheduler = format!("df://127.0.0.1:{port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let principal = |caller: ExtensionCaller| -> Option<Uuid> {
+        caller.principal()?.strip_prefix("account:")?.parse().ok()
+    };
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        execution,
+        move |caller, requested| {
+            let binding = match (principal(caller), requested.as_str()) {
+                (Some(ALICE_ID), "a") => Some((catalog_a.clone(), ALICE_ID)),
+                (Some(id @ (ALICE_ID | BOB_ID)), "b") => Some((catalog_b.clone(), id)),
+                _ => None,
+            };
+            async move { Ok(binding) }
+        },
+        move |caller, bound| async move {
+            Ok(match (principal(caller), bound.as_str()) {
+                (Some(ALICE_ID), "a") => Some(ScopedReadAccess::new(ALICE_ID)),
+                (Some(ALICE_ID), "b") => Some(
+                    ScopedReadAccess::new(ALICE_ID)
+                        .with_usage(database_b)
+                        .with_usage(public_b)
+                        .with_select(orders_b),
+                ),
+                (Some(BOB_ID), "b") => Some(ScopedReadAccess::new(BOB_ID)),
+                _ => None,
+            })
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+
+    let mut alice_a = Client::new(endpoint.connect().await?);
+    alice_a.set_header(WAREHOUSE_HEADER, "a");
+    alice_a.handshake("alice", "first").await?;
+    let mut alice_b = Client::new(endpoint.connect().await?);
+    alice_b.set_header(WAREHOUSE_HEADER, "b");
+    alice_b.handshake("alice", "first").await?;
+    let mut platform = Client::new(endpoint.connect().await?);
+    platform.set_header(SESSION_HEADER, "catalog-free");
+    platform.handshake("alice", "first").await?;
+    let mut streaming_platform = Client::new(endpoint.connect().await?);
+    streaming_platform.set_header(SESSION_HEADER, "catalog-free");
+    streaming_platform.handshake("alice", "first").await?;
+    let mut bob = Client::new(endpoint.connect().await?);
+    bob.set_header(WAREHOUSE_HEADER, "b");
+    bob.handshake("bob", "unchanged").await?;
+    let sql = "SELECT value FROM erica.public.orders";
+    let ticket = issue(&mut alice_a, sql).await?;
+    let mut prepared_b = alice_b.prepare(sql.into(), None).await?;
+    assert_eq!(values_for_sql(&mut alice_b, sql).await?, [73]);
+    assert_eq!(
+        platform.execute_update("TEST UPDATE".into(), None).await?,
+        0
+    );
+
+    let basic_request = |name: &str, password: &str| -> Result<_> {
+        let mut request = tonic::Request::new(stream::empty::<HandshakeRequest>());
+        let basic = STANDARD.encode(format!("{name}:{password}"));
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Basic {basic}").parse()?);
+        request
+            .metadata_mut()
+            .insert(WAREHOUSE_HEADER, "a".parse()?);
+        Ok(request)
+    };
+    let mut flight = FlightServiceClient::new(endpoint.connect().await?);
+    credentials.unavailable.store(true, Ordering::SeqCst);
+    let error = flight
+        .handshake(basic_request("alice", "first")?)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert!(!error.message().contains("private revision provider detail"));
+    expect_code(bob.get_catalogs().await, Code::Unavailable)?;
+    credentials.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(values_for_sql(&mut bob, sql).await?, [73]);
+
+    let mut racing_login = flight.clone();
+    let request = basic_request("paused-alice", "first")?;
+    let racing_login = tokio::spawn(async move { racing_login.handshake(request).await });
+    credentials.pause_verified.notified().await;
+
+    // Admit a platform RPC at revision 1 but don't finish sending its input.
+    let command = CommandStatementUpdate {
+        query: "TEST UPDATE".into(),
+        transaction_id: None,
+    };
+    let (input, receiver) = mpsc::channel(1);
+    input
+        .send(FlightData {
+            flight_descriptor: Some(FlightDescriptor::new_cmd(command.as_any().encode_to_vec())),
+            ..Default::default()
+        })
+        .await?;
+    let mut blocked_put = tonic::Request::new(stream::unfold(receiver, |mut receiver| async {
+        receiver.recv().await.map(|message| (message, receiver))
+    }));
+    blocked_put.metadata_mut().insert(
+        "authorization",
+        format!(
+            "Bearer {}",
+            streaming_platform
+                .token()
+                .context("missing platform token")?
+        )
+        .parse()?,
+    );
+    credentials.observe_check.store(true, Ordering::SeqCst);
+    let mut stream_client = flight.clone();
+    let blocked_put = tokio::spawn(async move { stream_client.do_put(blocked_put).await });
+    credentials.checked.notified().await;
+
+    credentials.revision.store(2, Ordering::SeqCst);
+    credentials.resume_verification.notify_one();
+    drop(input);
+    assert_eq!(
+        racing_login.await?.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        blocked_put.await?.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        flight
+            .handshake(basic_request("alice", "first")?)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    let mut replacement = Client::new(endpoint.connect().await?);
+    replacement.set_header(WAREHOUSE_HEADER, "a");
+    replacement.handshake("alice", "replacement").await?;
+    rejected(&mut replacement, &ticket, Code::NotFound).await?;
+    rejected(&mut alice_a, &ticket, Code::Unauthenticated).await?;
+    expect_code(prepared_b.execute().await, Code::Unauthenticated)?;
+    expect_code(
+        platform.execute_update("TEST UPDATE".into(), None).await,
+        Code::Unauthenticated,
+    )?;
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    assert_eq!(values_for_sql(&mut replacement, sql).await?, [41]);
+    assert_eq!(values_for_sql(&mut bob, sql).await?, [73]);
     services.shutdown().await;
     Ok(())
 }

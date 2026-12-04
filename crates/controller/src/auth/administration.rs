@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 use super::{
     accounts::{AccountSummary, Accounts},
-    password, Auth, Caller, Users,
+    password, Auth, Caller, SessionCredential, Users,
 };
 
 #[derive(Clone)]
@@ -32,14 +32,15 @@ impl Auth {
             .session
             .ok_or_else(|| Status::unauthenticated("Managed login required"))?;
         self.live_session(&id)?
-            .account
+            .credential
+            .managed_stamp()
             .ok_or_else(|| Status::permission_denied("Managed login required"))
     }
 
     /// Validate a managed login at admission, independently of object permissions.
     pub(crate) async fn require_current_account(&self, caller: &Caller) -> Result<(), Status> {
         let stamp = self.managed_stamp(caller)?;
-        if !self.is_current(Some(stamp)).await? {
+        if !self.is_current(SessionCredential::Managed(stamp)).await? {
             return Err(Status::unauthenticated(
                 "Account session is no longer active",
             ));
@@ -54,7 +55,7 @@ impl Auth {
             return Err(denied());
         };
         let session = self.live_session(&caller.session.ok_or_else(denied)?)?;
-        let stamp = session.account.ok_or_else(denied)?;
+        let stamp = session.credential.managed_stamp().ok_or_else(denied)?;
         if !accounts.is_admin(stamp).await? {
             return Err(denied());
         }

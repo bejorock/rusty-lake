@@ -11,6 +11,7 @@ mod tests;
 
 use std::{
     collections::HashMap,
+    future::Future,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -33,7 +34,7 @@ use crate::warehouse::{ScopedWarehouses, WarehouseBinding, WarehouseReader};
 pub(crate) use accounts::AccountStamp;
 use accounts::Accounts;
 pub(crate) use administration::UserChange;
-pub use identity::IdentityProvider;
+pub use identity::{IdentityProvider, VerifiedIdentity, VersionedIdentityProvider};
 pub(crate) use middleware::AuthLayer;
 pub(crate) use password::valid_username;
 pub use password::MAX_PASSWORD;
@@ -72,9 +73,25 @@ impl Caller {
 #[derive(Clone)]
 struct Session {
     principal: Arc<str>,
-    account: Option<AccountStamp>,
+    credential: SessionCredential,
     scope: SessionScope,
     expires: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum SessionCredential {
+    Unversioned,
+    Managed(AccountStamp),
+    Versioned(VerifiedIdentity),
+}
+
+impl SessionCredential {
+    fn managed_stamp(self) -> Option<AccountStamp> {
+        match self {
+            Self::Managed(stamp) => Some(stamp),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -88,9 +105,35 @@ enum Users {
     File(HashMap<String, Arc<password::Verifier>>),
     Managed(Accounts, Option<Arc<dyn IdentityProvider>>),
     ScopedIdentity {
-        provider: Arc<dyn IdentityProvider>,
+        provider: ScopedIdentityProvider,
         catalog_free: Option<Arc<dyn crate::CatalogFreeSql>>,
     },
+}
+
+pub(crate) enum ScopedIdentityProvider {
+    LoginOnly(Arc<dyn IdentityProvider>),
+    Versioned(Arc<dyn VersionedIdentityProvider>),
+}
+
+impl ScopedIdentityProvider {
+    async fn verify_login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<(uuid::Uuid, SessionCredential), Status> {
+        match self {
+            Self::LoginOnly(provider) => Ok((
+                verify_identity(provider.as_ref(), username, password).await?,
+                SessionCredential::Unversioned,
+            )),
+            Self::Versioned(provider) => {
+                let stamp = provider_call(provider.authenticate(username, password))
+                    .await?
+                    .ok_or_else(invalid)?;
+                Ok((stamp.principal_id, SessionCredential::Versioned(stamp)))
+            }
+        }
+    }
 }
 
 pub(crate) struct Auth {
@@ -129,7 +172,7 @@ impl Auth {
 
     pub(crate) fn scoped_with_identity(
         limits: SessionLimits,
-        provider: Arc<dyn IdentityProvider>,
+        provider: ScopedIdentityProvider,
         warehouses: ScopedWarehouses,
         catalog_free: Option<Arc<dyn crate::CatalogFreeSql>>,
     ) -> anyhow::Result<Arc<Self>> {
@@ -207,11 +250,11 @@ impl Auth {
         let (name, password) = (&credentials[..name_end], &credentials[name_end + 1..]);
         if !(1..=64).contains(&name.len())
             || !(1..=password::MAX_PASSWORD).contains(&password.len())
-            || std::str::from_utf8(password).is_err()
         {
             return Err(invalid());
         }
         let username = std::str::from_utf8(name).map_err(|_| invalid())?.to_owned();
+        let password = std::str::from_utf8(password).map_err(|_| invalid())?;
         let permit = self
             .password_checks
             .clone()
@@ -221,7 +264,7 @@ impl Auth {
             })?;
         let (account, verifier) = match &self.users {
             Users::ScopedIdentity { provider, .. } => {
-                let id = verify_identity(provider.as_ref(), &username, password).await?;
+                let (id, credential) = provider.verify_login(&username, password).await?;
                 drop(credentials);
                 let principal = identity_principal(id);
                 let scope = if crate::catalog_free::requested(metadata)? {
@@ -237,8 +280,8 @@ impl Auth {
                             .await?,
                     )
                 };
-                drop(permit);
-                return self.finish_login(principal, None, scope).await;
+                // Keep the login permit through the final provider check.
+                return self.finish_login(principal, credential, scope).await;
             }
             Users::Managed(users, Some(identity)) => {
                 let id = verify_identity(identity.as_ref(), &username, password).await?;
@@ -247,7 +290,7 @@ impl Auth {
                 return self
                     .finish_login(
                         identity_principal(account.id),
-                        Some(account),
+                        SessionCredential::Managed(account),
                         SessionScope::Fixed,
                     )
                     .await;
@@ -285,17 +328,18 @@ impl Auth {
             None => SessionScope::Fixed,
         };
         drop(permit);
-        self.finish_login(principal, account, scope).await
+        let credential = account.map_or(SessionCredential::Unversioned, SessionCredential::Managed);
+        self.finish_login(principal, credential, scope).await
     }
 
     async fn finish_login(
         &self,
         principal: Arc<str>,
-        account: Option<AccountStamp>,
+        credential: SessionCredential,
         scope: SessionScope,
     ) -> Result<MetadataValue<Ascii>, Status> {
-        self.reclaim_revoked_at_capacity().await?;
-        if !self.is_current(account).await? {
+        self.reclaim_managed_at_capacity().await?;
+        if !self.is_current(credential).await? {
             return Err(invalid());
         }
         let mut random = Zeroizing::new([0; 32]);
@@ -314,6 +358,17 @@ impl Auth {
         let now = Instant::now();
         sessions.retain(|_, session| session.expires > now);
         if sessions.len() >= self.limits.max_sessions {
+            if let SessionCredential::Versioned(current) = credential {
+                // Do not probe the provider for unrelated users. Even if the
+                // currentness check raced a change, never remove newer stamps.
+                sessions.retain(|_, session| {
+                    !matches!(session.credential, SessionCredential::Versioned(old)
+                        if old.principal_id == current.principal_id
+                            && old.credential_revision < current.credential_revision)
+                });
+            }
+        }
+        if sessions.len() >= self.limits.max_sessions {
             return Err(Status::resource_exhausted(
                 "Too many active login sessions; close unused connections or wait for them to expire",
             ));
@@ -322,7 +377,7 @@ impl Auth {
         match sessions.entry(id) {
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Session {
                 principal,
-                account,
+                credential,
                 scope,
                 expires: now + self.limits.ttl,
             }),
@@ -359,15 +414,31 @@ impl Auth {
         })
     }
 
-    async fn is_current(&self, account: Option<AccountStamp>) -> Result<bool, Status> {
-        match (&self.users, account) {
-            (Users::File(_) | Users::ScopedIdentity { .. }, None) => Ok(true),
-            (Users::Managed(users, _), Some(account)) => users.is_current(account).await,
+    async fn is_current(&self, credential: SessionCredential) -> Result<bool, Status> {
+        match (&self.users, credential) {
+            (
+                Users::File(_)
+                | Users::ScopedIdentity {
+                    provider: ScopedIdentityProvider::LoginOnly(_),
+                    ..
+                },
+                SessionCredential::Unversioned,
+            ) => Ok(true),
+            (Users::Managed(users, _), SessionCredential::Managed(account)) => {
+                users.is_current(account).await
+            }
+            (
+                Users::ScopedIdentity {
+                    provider: ScopedIdentityProvider::Versioned(provider),
+                    ..
+                },
+                SessionCredential::Versioned(stamp),
+            ) => provider_call(provider.is_current(stamp)).await,
             _ => Ok(false),
         }
     }
 
-    async fn reclaim_revoked_at_capacity(&self) -> Result<(), Status> {
+    async fn reclaim_managed_at_capacity(&self) -> Result<(), Status> {
         let Users::Managed(users, _) = &self.users else {
             return Ok(());
         };
@@ -380,7 +451,7 @@ impl Auth {
             }
             sessions
                 .iter()
-                .filter_map(|(id, session)| session.account.map(|account| (*id, account)))
+                .filter_map(|(id, session)| session.credential.managed_stamp().map(|s| (*id, s)))
                 .collect::<Vec<_>>()
         };
         let ids = candidates
@@ -407,10 +478,6 @@ impl Auth {
 
     pub(crate) async fn recheck_session(&self, id: [u8; 32]) -> Result<Caller, Status> {
         let before = self.live_session(&id)?;
-        if !self.is_current(before.account).await? {
-            self.close(&id)?;
-            return Err(expired());
-        }
         let (warehouse, catalog_free) = match &before.scope {
             SessionScope::Fixed => (None, None),
             SessionScope::Warehouse(binding) => {
@@ -431,7 +498,12 @@ impl Auth {
                 (None, Some(*principal))
             }
         };
-        // Logout, revocation, or expiration may have happened during an async check.
+        // Check the original stamp after async scope checks, not a new one.
+        if !self.is_current(before.credential).await? {
+            self.close(&id)?;
+            return Err(expired());
+        }
+        // Logout or expiration may have happened during an async check.
         let session = self.live_session(&id)?;
         Ok(Caller {
             principal: Some(session.principal),
@@ -465,17 +537,18 @@ impl Auth {
 async fn verify_identity(
     identity: &dyn IdentityProvider,
     username: &str,
-    password: &[u8],
+    password: &str,
 ) -> Result<uuid::Uuid, Status> {
-    let credential = std::str::from_utf8(password).map_err(|_| invalid())?;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        identity.authenticate(username, credential),
-    )
-    .await
-    .map_err(|_| provider_unavailable())?
-    .map_err(|_| provider_unavailable())?
-    .ok_or_else(invalid)
+    provider_call(identity.authenticate(username, password))
+        .await?
+        .ok_or_else(invalid)
+}
+
+async fn provider_call<T>(work: impl Future<Output = anyhow::Result<T>>) -> Result<T, Status> {
+    tokio::time::timeout(Duration::from_secs(5), work)
+        .await
+        .map_err(|_| provider_unavailable())?
+        .map_err(|_| provider_unavailable())
 }
 
 fn identity_principal(id: uuid::Uuid) -> Arc<str> {
