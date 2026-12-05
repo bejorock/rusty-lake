@@ -25,6 +25,7 @@ enum Failure {
 #[derive(Clone)]
 struct ServerProbe {
     failure: Failure,
+    scoped_login: bool,
     counts: Arc<[AtomicUsize; 4]>,
 }
 
@@ -40,6 +41,15 @@ impl FlightSqlService for ServerProbe {
     ) -> Result<Response<<Self as FlightService>::HandshakeStream>, Status> {
         if request.metadata().get("authorization").unwrap() != "Basic YWxpY2U6dGVzdA==" {
             return Err(Status::unauthenticated("Expected a fresh Basic login"));
+        }
+        let metadata = request.metadata();
+        assert!(!metadata.contains_key("erica-request-id"));
+        if self.scoped_login {
+            assert_eq!(metadata.get("x-test-scope").unwrap(), "west=1");
+            assert_eq!(metadata.get("x-test-mode").unwrap(), "reader");
+        } else {
+            assert!(!metadata.contains_key("x-test-scope"));
+            assert!(!metadata.contains_key("x-test-mode"));
         }
         let generation = self.counts[0].fetch_add(1, SeqCst);
         let mut response = Response::new(Box::pin(futures::stream::iter([Ok(
@@ -57,6 +67,7 @@ impl FlightSqlService for ServerProbe {
         _: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        assert_operation_metadata(&request);
         self.counts[1].fetch_add(1, SeqCst);
         if matches!(self.failure, Failure::BeforePlanning) && first_token(&request) {
             return Err(expired());
@@ -78,6 +89,7 @@ impl FlightSqlService for ServerProbe {
         _: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        assert_operation_metadata(&request);
         self.counts[2].fetch_add(1, SeqCst);
         if matches!(self.failure, Failure::BeforeStream) && first_token(&request) {
             return Err(expired());
@@ -99,11 +111,19 @@ impl FlightSqlService for ServerProbe {
     async fn do_put_statement_update(
         &self,
         _: CommandStatementUpdate,
-        _: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
+        request: Request<arrow_flight::sql::server::PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        assert_operation_metadata(&request);
         self.counts[3].fetch_add(1, SeqCst);
         Err(expired())
     }
+}
+
+fn assert_operation_metadata<T>(request: &Request<T>) {
+    let metadata = request.metadata();
+    assert!(!metadata.contains_key("x-test-scope"));
+    assert!(!metadata.contains_key("x-test-mode"));
+    assert_eq!(metadata.get("erica-request-id").unwrap(), "operation-only");
 }
 
 fn first_token<T>(request: &Request<T>) -> bool {
@@ -116,15 +136,16 @@ fn expired() -> Status {
 
 #[tokio::test]
 async fn only_reads_that_have_not_started_streaming_are_retried() {
-    for (failure, expected, success) in [
-        (Failure::BeforePlanning, [2, 2, 1, 0], true),
-        (Failure::BeforeStream, [2, 2, 2, 0], true),
-        (Failure::DuringStream, [1, 1, 1, 0], false),
-        (Failure::Write, [1, 0, 0, 1], false),
+    for (failure, scoped_login, expected, success) in [
+        (Failure::BeforePlanning, false, [2, 2, 1, 0], true),
+        (Failure::BeforeStream, true, [2, 2, 2, 0], true),
+        (Failure::DuringStream, false, [1, 1, 1, 0], false),
+        (Failure::Write, true, [1, 0, 0, 1], false),
     ] {
         let counts = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
         let probe = ServerProbe {
             failure,
+            scoped_login,
             counts: counts.clone(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -137,7 +158,24 @@ async fn only_reads_that_have_not_started_streaming_are_retried() {
                 .add_service(FlightServiceServer::new(probe))
                 .serve_with_incoming(incoming),
         );
-        let mut connection = connection::test_connection(addr).await;
+        let options: &[_] = if scoped_login {
+            &[
+                "--handshake-header",
+                "x-test-scope=west=1",
+                "--handshake-header",
+                "x-test-mode=reader",
+            ]
+        } else {
+            &[]
+        };
+        let mut args = options.iter().copied().map(str::to_owned).peekable();
+        let headers = args::ConnectionArgs::parse(&mut args)
+            .unwrap()
+            .handshake_headers;
+        let mut connection = connection::test_connection(addr, headers).await;
+        connection
+            .client
+            .set_header("erica-request-id", "operation-only");
         let update = matches!(failure, Failure::Write);
         let result = run(
             &mut connection,

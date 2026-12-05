@@ -1,4 +1,7 @@
 //! Authenticated Flight SQL result delivery over a disposable Ballista cluster.
+//!
+//! To include the real CLI in the stock and scoped TLS cases, build `client-cli`
+//! and set `RUSTY_LAKE_TEST_CLIENT_CLI` to the absolute path of its binary.
 use std::{
     collections::BTreeMap,
     net::TcpListener,
@@ -107,6 +110,18 @@ async fn check_result_ownership() -> Result<()> {
     rejected(&mut alice, &ticket, Code::NotFound).await?;
     rejected(&mut bob, &bob_ticket, Code::NotFound).await?;
 
+    if let Some(binary) = std::env::var_os("RUSTY_LAKE_TEST_CLIENT_CLI") {
+        let output = run_fixture_cli(
+            Path::new(&binary),
+            &endpoint,
+            root.path(),
+            "alice",
+            ALICE_PASSWORD,
+            &["SELECT value FROM results WHERE value = 73"],
+        )
+        .await?;
+        assert_cli_row(output, "73")?;
+    }
     services.shutdown().await;
     Ok(())
 }
@@ -585,10 +600,13 @@ impl CatalogFreeSql for TestCatalogFreeSql {
         request_id: Option<&str>,
     ) -> Result<i64, tonic::Status> {
         assert_eq!(principal, BOB_ID);
-        if sql != "RESET FIXTURE" {
-            return Err(tonic::Status::invalid_argument("Unsupported test command"));
+        match sql {
+            "RESET FIXTURE" => {
+                assert_eq!(request_id, Some("24bfe5ae-40b3-4a44-a3ff-987a42640be7"));
+            }
+            "CHECK FIXTURE" => assert_eq!(request_id, None),
+            _ => return Err(tonic::Status::invalid_argument("Unsupported test command")),
         }
-        assert_eq!(request_id, Some("24bfe5ae-40b3-4a44-a3ff-987a42640be7"));
         self.updates.fetch_add(1, Ordering::SeqCst);
         Ok(1)
     }
@@ -784,7 +802,81 @@ async fn check_catalog_free_sql() -> Result<()> {
     )?;
     assert_eq!(updates.load(Ordering::SeqCst), 1);
     assert_eq!(values_for_sql(&mut warehouse, sql).await?, [41]);
+    if let Some(binary) = std::env::var_os("RUSTY_LAKE_TEST_CLIENT_CLI") {
+        check_cli_session_modes(Path::new(&binary), &endpoint, root.path(), sql).await?;
+        assert_eq!(updates.load(Ordering::SeqCst), 2);
+    }
     services.shutdown().await;
+    Ok(())
+}
+
+async fn check_cli_session_modes(
+    binary: &Path,
+    endpoint: &Endpoint,
+    root: &Path,
+    query: &str,
+) -> Result<()> {
+    let warehouse = format!("{WAREHOUSE_HEADER}=a");
+    let catalog_free = format!("{SESSION_HEADER}=catalog-free");
+    let read = run_fixture_cli(
+        binary,
+        endpoint,
+        root,
+        "alias",
+        "accepted",
+        &["--handshake-header", &warehouse, query],
+    )
+    .await?;
+    assert_cli_row(read, "41")?;
+    let update = run_fixture_cli(
+        binary,
+        endpoint,
+        root,
+        "operator",
+        "accepted",
+        &[
+            "--handshake-header",
+            &catalog_free,
+            "--update",
+            "CHECK FIXTURE",
+        ],
+    )
+    .await?;
+    ensure!(
+        update.status.success()
+            && String::from_utf8_lossy(&update.stdout).contains("Affected rows: 1"),
+        "catalog-free CLI update failed: {}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    for (login, arguments) in [
+        ("operator", vec!["--handshake-header", &catalog_free, query]),
+        (
+            "alias",
+            vec![
+                "--handshake-header",
+                &warehouse,
+                "--update",
+                "CHECK FIXTURE",
+            ],
+        ),
+        (
+            "operator",
+            vec![
+                "--handshake-header",
+                &catalog_free,
+                "--handshake-header",
+                &warehouse,
+                query,
+            ],
+        ),
+    ] {
+        let rejected =
+            run_fixture_cli(binary, endpoint, root, login, "accepted", &arguments).await?;
+        assert!(
+            !rejected.status.success(),
+            "invalid CLI session use succeeded"
+        );
+    }
     Ok(())
 }
 
@@ -2512,6 +2604,58 @@ fn test_tls(root: &Path) -> Result<FrontendTls> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(FrontendTls { cert, key })
+}
+
+async fn run_fixture_cli(
+    binary: &Path,
+    endpoint: &Endpoint,
+    root: &Path,
+    user: &str,
+    password: &str,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    ensure!(
+        binary.is_absolute(),
+        "use an absolute RUSTY_LAKE_TEST_CLIENT_CLI path"
+    );
+    let port = endpoint
+        .uri()
+        .port_u16()
+        .context("missing fixture TLS port")?;
+    let password_file = root.join("cli-password");
+    std::fs::write(&password_file, password)?;
+    Ok(tokio::process::Command::new(binary)
+        .current_dir(root)
+        .env_clear()
+        .kill_on_drop(true)
+        .args([
+            "--uri",
+            &format!("https://localhost:{port}"),
+            "--user",
+            user,
+            "--ca-cert",
+        ])
+        .arg(root.join("localhost.pem"))
+        .arg("--password-file")
+        .arg(password_file)
+        .args(arguments)
+        .output()
+        .await?)
+}
+
+fn assert_cli_row(output: std::process::Output, value: &str) -> Result<()> {
+    ensure!(
+        output.status.success(),
+        "CLI query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        String::from_utf8_lossy(&output.stdout)
+            .split('|')
+            .any(|cell| cell.trim() == value),
+        "missing query value {value} in CLI output"
+    );
+    Ok(())
 }
 
 async fn login(endpoint: &Endpoint, user: &str, password: &str) -> Result<Client> {

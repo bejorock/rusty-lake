@@ -55,6 +55,12 @@ The versioned provider checks the original revision before token issuance and at
 
 Clients send one `x-rusty-lake-warehouse` header (`controller::WAREHOUSE_HEADER`) on the Basic handshake. IDs are 1–128 ASCII letters, digits, hyphens, or underscores. Use a stable ID for each warehouse. Later headers cannot change the catalog: start a new authenticated session to select another.
 
+```sh
+./target/debug/client-cli --uri https://localhost:50060 --user alice \
+  --ca-cert /path/to/ca.pem --password-file /path/to/password \
+  --handshake-header x-rusty-lake-warehouse=west 'SELECT 1 AS value'
+```
+
 Before each authenticated RPC, the server calls `recheck` with the verified caller and warehouse ID saved at login. Return `Ok(Some(ScopedReadAccess))` with the same account UUID and current effective grants and roles for that warehouse. `Ok(None)` or a changed UUID invalidates the session; renewed access requires a new login. An error or five-second timeout returns `UNAVAILABLE` without invalidating the session. This check does not cancel already admitted requests or streams.
 
 SQL and metadata use the same native ownership rules: each ancestor namespace requires ownership or `USAGE`, and the table requires ownership or `SELECT`. The host supplies role membership and effective grants keyed by native resource UUIDs. Unowned legacy resources are not exposed. Prepared reads and issued tickets are checked again; a catalog change or loss of previously visible access requires resubmitting the query.
@@ -108,7 +114,7 @@ Implement `WarehouseAccessAdmin` to store changes in the host registry. Each cal
 
 ## Handle host-owned SQL on the same listener
 
-With delegated identity, `config.with_catalog_free_sql(handler)` registers a `controller::CatalogFreeSql` handler. Clients send one `x-rusty-lake-session: catalog-free` header (`controller::SESSION_HEADER`) on the Basic handshake **without** a warehouse header. This selects a different session type on the same TLS address, not a fallback for missing or denied warehouse access. Request headers cannot switch session types after login.
+With delegated identity, `config.with_catalog_free_sql(handler)` registers a `controller::CatalogFreeSql` handler. Clients send one `x-rusty-lake-session: catalog-free` header (`controller::SESSION_HEADER`) on the Basic handshake **without** a warehouse header. With `client-cli`, replace the warehouse option in the example above with `--handshake-header x-rusty-lake-session=catalog-free` and send the host command with `--update`. This selects a different session type on the same TLS address, not a fallback for missing or denied warehouse access. Request headers cannot switch session types after login.
 
 The handler authorizes the verified UUID at login, before each RPC, and again before dispatching a statement after receiving its complete request. A denial invalidates an existing session; an authorization error or timeout returns `UNAVAILABLE`. Catalog-free sessions support Flight SQL statement updates and session close only. They cannot query, discover a catalog, use prepared statements, upload data, or redeem tickets. Warehouse sessions do not dispatch to this handler.
 

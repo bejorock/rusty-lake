@@ -1,4 +1,4 @@
-use crate::args::ConnectionArgs;
+use crate::args::{ConnectionArgs, HandshakeHeader};
 use arrow_flight::{error::FlightError, sql::client::FlightSqlServiceClient, Action};
 use prost::Message;
 use std::{io::Read, path::Path, time::Duration};
@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 pub(super) struct Connection {
     pub(super) client: FlightSqlServiceClient<Channel>,
     credentials: Option<(String, Zeroizing<String>)>,
+    handshake_headers: Vec<HandshakeHeader>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -27,13 +28,19 @@ impl Connection {
 
     pub(super) async fn login(&mut self) -> anyhow::Result<()> {
         if let Some((user, password)) = &self.credentials {
-            // The pinned Arrow client writes any existing bearer over the
-            // Basic header, so clear it before reauthenticating.
             self.client.clear_token();
-            self.client.handshake(user, password).await?;
-            anyhow::ensure!(
-                self.client.token().is_some(),
-                "Flight SQL login returned no session token"
+            // Arrow custom headers apply to every RPC on that client. Share
+            // the transport, not the header map or bearer, with the handshake.
+            let mut login = FlightSqlServiceClient::new_from_inner(self.client.inner().clone());
+            for header in &self.handshake_headers {
+                login.set_header(&header.name, &header.value);
+            }
+            login.handshake(user, password).await?;
+            self.client.set_token(
+                login
+                    .token()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("Flight SQL login returned no session token"))?,
             );
         }
         Ok(())
@@ -68,11 +75,15 @@ impl Connection {
 }
 
 #[cfg(test)]
-pub(super) async fn test_connection(addr: std::net::SocketAddr) -> Connection {
+pub(super) async fn test_connection(
+    addr: std::net::SocketAddr,
+    handshake_headers: Vec<HandshakeHeader>,
+) -> Connection {
     let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
     let mut connection = Connection {
         client: FlightSqlServiceClient::new(endpoint.connect().await.unwrap()),
         credentials: Some(("alice".into(), Zeroizing::new("test".into()))),
+        handshake_headers,
     };
     connection.login().await.unwrap();
     connection
@@ -94,6 +105,10 @@ pub(super) async fn connect(args: ConnectionArgs) -> anyhow::Result<Connection> 
     anyhow::ensure!(
         args.password_file.is_none() || user.is_some(),
         "A password file requires --user or FLIGHT_SQL_USER"
+    );
+    anyhow::ensure!(
+        args.handshake_headers.is_empty() || user.is_some(),
+        "--handshake-header requires --user or FLIGHT_SQL_USER and an https:// Flight SQL URI"
     );
     let mut endpoint =
         Endpoint::from_shared(uri).map_err(|_| anyhow::anyhow!("Invalid Flight SQL URI"))?;
@@ -134,6 +149,7 @@ pub(super) async fn connect(args: ConnectionArgs) -> anyhow::Result<Connection> 
     let mut connection = Connection {
         client: FlightSqlServiceClient::new(endpoint.connect().await?),
         credentials,
+        handshake_headers: args.handshake_headers,
     };
     connection.login().await?;
     Ok(connection)

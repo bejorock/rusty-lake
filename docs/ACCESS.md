@@ -36,6 +36,8 @@ For static login instead, add `--auth-users FILE` and the TLS flags. Store one `
 
 Use `--ca-cert` for a private CA; otherwise use the normal certificate trust store. Keep the password file private. `--password-file -` reads stdin for a one-shot command, but cannot be used with `--interactive` since the shell reads SQL from stdin. `FLIGHT_SQL_URI`, `FLIGHT_SQL_USER`, `FLIGHT_SQL_PASSWORD`, and `FLIGHT_SQL_CA_CERT` are environment fallbacks.
 
+For servers that require [a warehouse or session selector](architecture/EMBEDDING_FRONTEND.md#bind-a-session-to-a-warehouse), put `--handshake-header NAME=VALUE` before the SQL or operation flag. It requires an HTTPS login and can be repeated for distinct lowercase `x-*` text headers. These headers are sent only at login, including when the CLI reconnects, not on subsequent requests. Use non-secret values only; command-line arguments are visible to other local processes or can be saved in shell history.
+
 In Python ADBC, pass the credentials and CA using driver options:
 
 ```python
