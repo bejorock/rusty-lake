@@ -9,7 +9,7 @@ use tonic::{Request, Status};
 use super::{
     handles::ResultPlan,
     status::{client_request_id, internal, mutation_rows, operation_error, write_status},
-    user_admin, SqlService,
+    user_admin, write_inspection, SqlService,
 };
 
 pub(super) struct JournaledMutation {
@@ -35,6 +35,10 @@ impl SqlService {
         caller: &crate::auth::Caller,
     ) -> Result<ResultPlan, Status> {
         if self.app.is_scoped() {
+            if write_inspection::parse(sql)? {
+                self.require_write_operation_inspection(caller)?;
+                return Ok(ResultPlan::ShowWriteOperations);
+            }
             let (ctx, snapshot, scope) = self.warehouse_session(caller, true).await?;
             let statement = crate::catalog::names::statement(&ctx, sql)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;

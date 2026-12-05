@@ -368,6 +368,86 @@ async fn scoped_restart_recovers_only_exact_namespace_creation() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn scoped_pending_inspection_is_bounded_and_rebuilt_on_open() -> anyhow::Result<()> {
+    use crate::control::journal::MAX_INSPECTED_OPERATIONS;
+    use lance::{WriteIntent, WriteKind};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("catalog");
+    std::fs::create_dir(&root)?;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(root.to_str().unwrap(), "warehouse", Default::default())
+            .await?,
+    );
+    let generation = catalog.scoped_snapshot().await?.generation().to_owned();
+    let path = dir.path().join("scoped-journal");
+    let open = || {
+        Journal::open_scoped(
+            &path,
+            catalog.clone(),
+            "warehouse".into(),
+            generation.clone(),
+        )
+    };
+    let journal = open()?;
+    assert!(journal.pending_scoped_operations()?.entries.is_empty());
+    let mut operations = Vec::new();
+    // The ledger permits simultaneous appends to independent destinations.
+    for i in 0..=MAX_INSPECTED_OPERATIONS {
+        let key = ["inventory".into(), "sales".into(), format!("table_{i}")];
+        let intent = WriteIntent {
+            kind: WriteKind::Dml,
+            uri: format!("local-dataset-{i}"),
+            read_version: 1,
+            creation_transaction: uuid::Uuid::new_v4().to_string(),
+            mutation_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let op = journal.begin(key, "INSERT INTO inventory.sales.t VALUES (42)", intent)?;
+        operations.push(op.id);
+    }
+    let before = std::fs::read(path.join("operations.json"))?;
+    let pending = journal.pending_scoped_operations()?;
+    assert!(pending.truncated);
+    assert_eq!(pending.entries.len(), MAX_INSPECTED_OPERATIONS);
+    assert!(pending.entries.iter().all(|op| !op.blocks_all_writes));
+    assert_eq!(std::fs::read(path.join("operations.json"))?, before);
+    assert!(journal.admit_namespace_change().is_err());
+
+    operations.sort_unstable();
+    assert_eq!(
+        pending.entries.iter().map(|op| &op.id).collect::<Vec<_>>(),
+        operations[..MAX_INSPECTED_OPERATIONS]
+            .iter()
+            .collect::<Vec<_>>()
+    );
+    let assert_committed_hidden = |journal: &Journal| -> anyhow::Result<()> {
+        let pending = journal.pending_scoped_operations()?;
+        assert!(!pending.truncated);
+        assert_eq!(
+            pending
+                .entries
+                .into_iter()
+                .map(|op| op.id)
+                .collect::<Vec<_>>(),
+            operations[1..]
+        );
+        Ok(())
+    };
+    journal.committed(&operations[0], 1)?;
+    assert_committed_hidden(&journal)?;
+    drop(journal);
+    let reopened = open()?;
+    assert_committed_hidden(&reopened)?;
+    assert!(reopened.admit_namespace_change().is_err());
+
+    let stock = Journal::open(&dir.path().join("fixed-journal"), catalog.root())?;
+    assert!(
+        matches!(stock.pending_scoped_operations(), Err(e) if e.code() == tonic::Code::PermissionDenied)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unresolved_operations_survive_restart_and_isolate_the_destination() {
     let (dir, catalog) = fixture().await;
     let path = dir.path().join("state");

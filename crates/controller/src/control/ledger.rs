@@ -1,5 +1,5 @@
 //! Common control ledger interface; local backend is retained for development.
-use super::journal::{Journal, Key, Operation};
+use super::journal::{Journal, Key, Operation, PendingOperations};
 use super::postgres::{Postgres, OPAQUE_URI};
 use tonic::Status;
 
@@ -19,6 +19,13 @@ impl Control {
             Self::Postgres(p) => p.operations().await,
         }
     }
+    pub(crate) fn pending_scoped_operations(&self) -> Result<PendingOperations, Status> {
+        match self {
+            Self::Local(j) => j.pending_scoped_operations(),
+            Self::Postgres(_) => Err(Status::permission_denied("No bound warehouse journal")),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn begin(
         &self,

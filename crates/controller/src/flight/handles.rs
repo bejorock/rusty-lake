@@ -18,7 +18,10 @@ use futures::StreamExt;
 use prost::Message;
 use tonic::{Response, Status};
 
-use super::{extension_access::ReadAdmission, status::internal, user_admin, Output, SqlService};
+use super::{
+    extension_access::ReadAdmission, status::internal, user_admin, write_inspection, Output,
+    SqlService,
+};
 use crate::auth::{Caller, UserChange};
 
 const TTL: Duration = Duration::from_secs(300);
@@ -31,6 +34,7 @@ pub(super) enum ResultPlan {
     Update(String),
     UserUpdate(UserChange),
     ShowUsers,
+    ShowWriteOperations,
     Protected(Box<(ResultPlan, ReadAdmission)>),
 }
 
@@ -58,6 +62,7 @@ impl ResultPlan {
                 Arc::new(datafusion::arrow::datatypes::Schema::empty())
             }
             Self::ShowUsers => user_admin::user_list_schema(),
+            Self::ShowWriteOperations => write_inspection::schema(),
             Self::Protected(pair) => pair.0.schema(),
         }
     }
@@ -266,6 +271,11 @@ impl SqlService {
                 .expect("checked under registry lock")
                 .plan
         };
+        if matches!(plan, ResultPlan::ShowWriteOperations) {
+            // The middleware already refreshed this caller's warehouse grants
+            // for DoGet. Read the bound local journal now, not at ticket issue.
+            return self.output(self.write_operations(&caller)?).await;
+        }
         let _gate = self.namespace_gate.read().await;
         self.check_read_plan_locked(&plan, &caller).await?;
         self.output(self.resolve_user_list(plan, &caller).await?)
@@ -286,8 +296,12 @@ impl SqlService {
         plan: &ResultPlan,
         caller: &Caller,
     ) -> Result<(), Status> {
-        if let ResultPlan::Protected(pair) = plan {
-            self.recheck_read_admission(&pair.1, caller).await?;
+        match plan {
+            ResultPlan::Protected(pair) => self.recheck_read_admission(&pair.1, caller).await?,
+            ResultPlan::ShowWriteOperations => {
+                self.require_write_operation_inspection(caller)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -322,6 +336,7 @@ impl SqlService {
             ResultPlan::Update(_)
             | ResultPlan::UserUpdate(_)
             | ResultPlan::ShowUsers
+            | ResultPlan::ShowWriteOperations
             | ResultPlan::Protected(_) => {
                 return Err(Status::invalid_argument("Update has no result stream"))
             }

@@ -8,6 +8,7 @@ use super::{Principal, Privilege};
 pub struct ScopedReadAccess {
     pub(crate) principal: Principal,
     pub(super) create_root_namespace: bool,
+    pub(crate) inspect_write_operations: bool,
 }
 
 impl ScopedReadAccess {
@@ -21,7 +22,15 @@ impl ScopedReadAccess {
                 grants: Default::default(),
             },
             create_root_namespace: false,
+            inspect_write_operations: false,
         }
+    }
+
+    /// Allow inspection of unresolved write operations in this warehouse, if
+    /// enabled. This grants neither table access nor write or recovery rights.
+    pub fn with_inspect_write_operations(mut self) -> Self {
+        self.inspect_write_operations = true;
+        self
     }
 
     /// Allow CREATE NAMESPACE directly under the warehouse root, if enabled.

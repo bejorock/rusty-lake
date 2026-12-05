@@ -3,11 +3,11 @@
 //! recovery can occupy a worker's fixed manifest slot with a durable fence.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
 };
 use tonic::Status;
 
@@ -25,6 +25,19 @@ pub(crate) struct Operation {
     pub state: String,
     pub rows: Option<i64>,
 }
+
+pub(crate) const MAX_INSPECTED_OPERATIONS: usize = 100;
+
+pub(crate) struct PendingOperation {
+    pub id: String,
+    pub blocks_all_writes: bool,
+}
+
+pub(crate) struct PendingOperations {
+    pub entries: Vec<PendingOperation>,
+    pub truncated: bool,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
     format: u32,
@@ -40,6 +53,9 @@ struct ScopedIdentity {
 }
 struct State {
     ledger: Ledger,
+    // Derived, never serialized. Inspection must not walk a potentially long
+    // history of terminal operations or clone raw operation records.
+    pending: BTreeSet<String>,
     poisoned: bool,
 }
 pub(crate) struct Journal {
@@ -186,8 +202,15 @@ impl Journal {
                 "Invalid mutation identity"
             );
         }
+        let pending = ledger
+            .operations
+            .iter()
+            .filter(|(_, op)| op.state == "pending")
+            .map(|(id, _)| id.clone())
+            .collect();
         let mut state = State {
             ledger,
+            pending,
             poisoned: false,
         };
         // Persist a scoped binding even before admitting the first operation.
@@ -225,6 +248,40 @@ impl Journal {
         }
         Ok(state.ledger.operations.values().cloned().collect())
     }
+    /// Snapshot only unresolved operations. No persistence, reconciliation, or
+    /// storage I/O. Refuse a busy journal rather than waiting for disk under a
+    /// write lock or revealing a partial in-memory write.
+    pub(crate) fn pending_scoped_operations(&self) -> Result<PendingOperations, Status> {
+        if self.scoped.is_none() {
+            return Err(Status::permission_denied("No bound warehouse journal"));
+        }
+        let unavailable = || Status::unavailable("Warehouse journal unavailable");
+        let state = self.state.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Status::unavailable("Warehouse journal busy; try again"),
+            TryLockError::Poisoned(_) => unavailable(),
+        })?;
+        if state.poisoned {
+            return Err(unavailable());
+        }
+        let entries = state
+            .pending
+            .iter()
+            .take(MAX_INSPECTED_OPERATIONS)
+            .map(|id| {
+                let op = state.ledger.operations.get(id).ok_or_else(unavailable)?;
+                Ok(PendingOperation {
+                    id: id.clone(),
+                    blocks_all_writes: op.intent.kind == lance::WriteKind::Catalog
+                        || op.intent.uri == super::postgres::OPAQUE_URI,
+                })
+            })
+            .collect::<Result<_, Status>>()?;
+        Ok(PendingOperations {
+            entries,
+            truncated: state.pending.len() > MAX_INSPECTED_OPERATIONS,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn begin(
         &self,
@@ -275,6 +332,7 @@ impl Journal {
             state: "pending".into(),
             rows: None,
         };
+        state.pending.insert(op.id.clone());
         state.ledger.operations.insert(op.id.clone(), op.clone());
         Self::persist(&self.directory, &mut state)?;
         Ok(op)
@@ -291,6 +349,7 @@ impl Journal {
             .ok_or_else(|| error("Missing operation"))?;
         op.state = "committed".into();
         op.rows = Some(rows);
+        state.pending.remove(id);
         Self::persist(&self.directory, &mut state)
     }
     pub(crate) async fn reconcile(&self, key: Option<&Key>) -> Result<(), Status> {
@@ -383,6 +442,7 @@ impl Journal {
                     .ok_or_else(|| error("Missing operation"))?;
                 op.state = "fenced".into();
                 op.rows = None;
+                state.pending.remove(id);
                 Self::persist(&self.directory, &mut state)
             }
             lance::WriteResolution::Unresolved => Ok(()),
@@ -432,7 +492,12 @@ impl Journal {
                     || op.intent.kind == lance::WriteKind::Catalog
                     || op.intent.uri == super::postgres::OPAQUE_URI)
         }) {
-            let mut status = Status::failed_precondition(format!("Table write blocked by unresolved operation {}; inspect system.write_operations. No automatic retry or timeout unlock.", op.id));
+            let inspection = if self.scoped.is_some() {
+                "use SHOW WRITE OPERATIONS if authorized"
+            } else {
+                "inspect system.write_operations"
+            };
+            let mut status = Status::failed_precondition(format!("Table write blocked by unresolved operation {}; {inspection}. No automatic retry or timeout unlock.", op.id));
             status
                 .metadata_mut()
                 .insert("erica-operation-id", op.id.parse().expect("UUID metadata"));

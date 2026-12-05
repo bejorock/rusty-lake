@@ -582,6 +582,286 @@ async fn check_late_journals() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_write_inspection_is_read_only_and_warehouse_bound() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_write_inspection()).await?
+}
+
+async fn check_scoped_write_inspection() -> Result<()> {
+    const SHOW: &str = "SHOW WRITE OPERATIONS";
+    const A: &str = "9e99993a-94b7-42a4-a0c1-40566c665bcf";
+    const B: &str = "9e99993a-94b7-42a4-a0c1-40566c665bce";
+    const COMMITTED: &str = "c11e7983-9ca0-4852-8e53-45c71a97cf24";
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let tls = test_tls(root)?;
+    let ca = std::fs::read(&tls.cert)?;
+    let (mut services, scheduler) = cluster(root, ExecutionExtensions::new()).await?;
+    let catalog_a = inspection_catalog(root, "a").await?;
+    let catalog_b = inspection_catalog(root, "b").await?;
+    let a = catalog_a.scoped_snapshot().await?;
+    let change = CatalogChange::CreateOwnedNamespace {
+        path: vec!["private_a".into()],
+        if_not_exists: false,
+        identity: NamespaceIdentity::new(NamespaceOwner::User(ALICE_ID)),
+    };
+    let intent = a.prepare_create_namespace(&change).await?;
+    let journal_a = root.join("journal-a");
+    let journal_b = root.join("journal-b");
+    for (catalog, id, directory, operation) in [
+        (&catalog_a, "a", &journal_a, A),
+        (&catalog_b, "b", &journal_b, B),
+    ] {
+        let snapshot = catalog.scoped_snapshot().await?;
+        let pending = if id == "a" {
+            intent.clone()
+        } else {
+            snapshot.prepare_create_namespace(&change).await?
+        };
+        let mut entry = serde_json::json!({
+            "id": operation,
+            "owner": ALICE_ID.to_string(),
+            "request_id": "never-disclose-request-identity",
+            "key": lance::ledger_key(&["private_a".into()]),
+            "sql": "CREATE NAMESPACE private_a",
+            "intent": pending,
+            "state": "pending",
+            "rows": null,
+        });
+        let mut operations = serde_json::Map::new();
+        operations.insert(operation.into(), entry.clone());
+        if id == "a" {
+            entry["id"] = COMMITTED.into();
+            entry["state"] = "committed".into();
+            entry["rows"] = 0.into();
+            operations.insert(COMMITTED.into(), entry);
+        }
+        std::fs::create_dir(directory)?;
+        std::fs::write(
+            directory.join("operations.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format": 2,
+                "root": catalog.root(),
+                "scoped": {"warehouse_id": id, "catalog_generation": snapshot.generation()},
+                "operations": operations,
+            }))?,
+        )?;
+    }
+    let files = || -> Result<_> {
+        Ok((
+            std::fs::read(journal_a.join("operations.json"))?,
+            std::fs::read(journal_b.join("operations.json"))?,
+        ))
+    };
+    let ledgers = files()?;
+    let allow_a = Arc::new(AtomicBool::new(true));
+    for enabled in [false, true] {
+        let mut config = ScopedReadConfig::new_with_identity_provider(
+            FrontendTls {
+                cert: tls.cert.clone(),
+                key: tls.key.clone(),
+            },
+            TestIdentity,
+        )
+        .with_local_write_journal("a", catalog_a.clone(), journal_a.clone())
+        .with_local_write_journal("b", catalog_b.clone(), journal_b.clone())
+        .with_catalog_free_sql(TestCatalogFreeSql {
+            allowed: Arc::new(AtomicBool::new(true)),
+            updates: Arc::new(AtomicU8::new(0)),
+        });
+        if enabled {
+            config = config.with_write_operation_inspection();
+        }
+        config.scheduler = format!("df://127.0.0.1:{scheduler}");
+        config.flight_bind = ([127, 0, 0, 1], 0).into();
+        let a_catalog = catalog_a.clone();
+        let b_catalog = catalog_b.clone();
+        let allowed = allow_a.clone();
+        let frontend = FrontendServer::start_scoped_reads(
+            config,
+            ExecutionExtensions::new(),
+            move |caller: ExtensionCaller, bound| {
+                let principal = inspection_principal(&caller);
+                let catalog = match bound.as_str() {
+                    "a" | "without_journal" => Some(a_catalog.clone()),
+                    "b" => Some(b_catalog.clone()),
+                    _ => None,
+                };
+                std::future::ready(Ok(catalog.zip(principal)))
+            },
+            move |caller: ExtensionCaller, bound| {
+                let permitted = bound != "a" || allowed.load(Ordering::SeqCst);
+                std::future::ready(Ok(inspection_principal(&caller).map(|id| {
+                    let access = ScopedReadAccess::new(id);
+                    if permitted && id == ALICE_ID {
+                        access.with_inspect_write_operations()
+                    } else {
+                        access
+                    }
+                })))
+            },
+        )
+        .await?;
+        let endpoint = endpoint(&frontend, ca.clone())?;
+        let (stop, closed) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(frontend.serve(async {
+            let _ = closed.await;
+        }));
+        let login = |warehouse: &'static str, name: &'static str| {
+            let endpoint = endpoint.clone();
+            async move {
+                let mut client = Client::new(endpoint.connect().await?);
+                client.set_header(WAREHOUSE_HEADER, warehouse);
+                client.handshake(name, "accepted").await?;
+                Ok::<_, anyhow::Error>(client)
+            }
+        };
+        let mut alice_a = login("a", "alias").await?;
+        if !enabled {
+            expect_code(
+                alice_a.execute(SHOW.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+        } else {
+            assert_eq!(
+                namespace_sql_info(&mut alice_a).await?,
+                [true, false, false]
+            );
+            let mut alice_b = login("b", "alias").await?;
+            let mut bob = login("a", "operator").await?;
+            let mut no_journal = login("without_journal", "alias").await?;
+            let mut platform = Client::new(endpoint.connect().await?);
+            platform.set_header(SESSION_HEADER, "catalog-free");
+            platform.handshake("operator", "accepted").await?;
+            for denied in [&mut bob, &mut no_journal, &mut platform] {
+                expect_code(
+                    denied.execute(SHOW.into(), None).await,
+                    Code::PermissionDenied,
+                )?;
+            }
+            alice_a.set_header(WAREHOUSE_HEADER, "b");
+            expect_code(
+                alice_a
+                    .execute("SHOW WRITE OPERATIONS IN b".into(), None)
+                    .await,
+                Code::InvalidArgument,
+            )?;
+            expect_code(
+                alice_a
+                    .execute("SHOW WRITE OPERATIONS; SELECT 1".into(), None)
+                    .await,
+                Code::InvalidArgument,
+            )?;
+            // A previously admitted writer can publish after the frontend opens
+            // its journal. Inspection must not reconcile even positive evidence.
+            a.publish_create_namespace(&intent, &change).await?;
+            let published = catalog_a.scoped_snapshot().await?;
+            assert_eq!(
+                published
+                    .committed_namespace_creation(&["private_a".into()], &intent)
+                    .await?,
+                Some(0)
+            );
+            let a_ticket = issue(&mut alice_a, "/* status */ ShOw WRITE OPERATIONS;").await?;
+            rejected(&mut alice_b, &a_ticket, Code::NotFound).await?;
+            assert_inspection(&mut alice_a, a_ticket, A).await?;
+            let b_ticket = issue(&mut alice_b, SHOW).await?;
+            assert_inspection(&mut alice_b, b_ticket, B).await?;
+            if let Some(binary) = std::env::var_os("RUSTY_LAKE_TEST_CLIENT_CLI") {
+                let output = run_fixture_cli(
+                    Path::new(&binary),
+                    &endpoint,
+                    root,
+                    "alias",
+                    "accepted",
+                    &["--handshake-header", "x-rusty-lake-warehouse=a", SHOW],
+                )
+                .await?;
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(B));
+                assert_cli_row(output, A)?;
+            }
+            let mut prepared = alice_a.prepare(SHOW.into(), None).await?;
+            let prepared_ticket = prepared.execute().await?.endpoint[0]
+                .ticket
+                .clone()
+                .unwrap();
+            assert_inspection(&mut alice_a, prepared_ticket, A).await?;
+            let revoked = issue(&mut alice_a, SHOW).await?;
+            allow_a.store(false, Ordering::SeqCst);
+            expect_code(
+                alice_a.execute(SHOW.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            expect_code(prepared.execute().await, Code::PermissionDenied)?;
+            rejected(&mut alice_a, &revoked, Code::PermissionDenied).await?;
+            allow_a.store(true, Ordering::SeqCst);
+            rejected(&mut alice_a, &revoked, Code::NotFound).await?;
+            let b_ticket = issue(&mut alice_b, SHOW).await?;
+            assert_inspection(&mut alice_b, b_ticket, B).await?;
+            expect_code(
+                alice_b
+                    .execute_update("CREATE NAMESPACE non_mutating".into(), None)
+                    .await,
+                Code::PermissionDenied,
+            )?;
+        }
+        assert_eq!(files()?, ledgers);
+        drop(alice_a);
+        stop.send(()).ok();
+        task.await??;
+    }
+    services.shutdown().await;
+    Ok(())
+}
+
+fn inspection_principal(caller: &ExtensionCaller) -> Option<Uuid> {
+    caller.principal()?.strip_prefix("account:")?.parse().ok()
+}
+
+async fn inspection_catalog(root: &Path, id: &str) -> Result<Arc<LanceCatalog>> {
+    let directory = root.join(id);
+    std::fs::create_dir(&directory)?;
+    Ok(Arc::new(
+        LanceCatalog::open_scoped(directory.to_str().unwrap(), id, Default::default()).await?,
+    ))
+}
+
+async fn assert_inspection(client: &mut Client, ticket: Ticket, operation: &str) -> Result<()> {
+    let batches: Vec<_> = client.do_get(ticket).await?.try_collect().await?;
+    let [batch] = batches.as_slice() else {
+        anyhow::bail!("expected one inspection batch")
+    };
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>(),
+        ["operation_id", "state", "write_scope", "more_pending"]
+    );
+    let text = |index: usize| {
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0)
+    };
+    assert_eq!(text(0), operation);
+    assert_eq!(text(1), "pending");
+    assert_eq!(text(2), "warehouse");
+    assert!(!batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::BooleanArray>()
+        .unwrap()
+        .value(0));
+    Ok(())
+}
+
 struct TestCatalogFreeSql {
     allowed: Arc<AtomicBool>,
     updates: Arc<AtomicU8>,

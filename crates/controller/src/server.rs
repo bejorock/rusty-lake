@@ -108,6 +108,7 @@ enum ScopedLogin {
 pub struct ScopedReadConfig {
     local_journals: Vec<JournalConfig>,
     journal_directory: Option<Box<JournalDirectory>>,
+    inspect_write_operations: bool,
     insert_values: bool,
     insert_select: bool,
     create_namespace: bool,
@@ -159,6 +160,7 @@ impl ScopedReadConfig {
         Self {
             local_journals: Vec::new(),
             journal_directory: None,
+            inspect_write_operations: false,
             insert_values: false,
             insert_select: false,
             create_namespace: false,
@@ -203,6 +205,13 @@ impl ScopedReadConfig {
         resolve: impl Fn(&str, &LanceCatalog) -> anyhow::Result<Option<PathBuf>> + Send + Sync + 'static,
     ) -> Self {
         self.journal_directory = Some(Box::new(resolve));
+        self
+    }
+
+    /// Enable `SHOW WRITE OPERATIONS` for explicitly authorized sessions with
+    /// a bound local journal. This does not enable writes or recovery.
+    pub fn with_write_operation_inspection(mut self) -> Self {
+        self.inspect_write_operations = true;
         self
     }
 
@@ -344,6 +353,10 @@ impl FrontendServer {
         let has_journal_source =
             !config.local_journals.is_empty() || config.journal_directory.is_some();
         ensure!(
+            !config.inspect_write_operations || has_journal_source,
+            "Write operation inspection requires a local write journal"
+        );
+        ensure!(
             !(config.insert_values || config.insert_select) || has_journal_source,
             "Scoped inserts require a local write journal"
         );
@@ -380,6 +393,7 @@ impl FrontendServer {
         };
         app.remote_session().await?;
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
+        frontend.service.scoped_inspect_write_operations = config.inspect_write_operations;
         frontend.service.scoped_insert_values = config.insert_values;
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_create_namespace = config.create_namespace;

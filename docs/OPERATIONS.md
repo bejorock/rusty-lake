@@ -13,6 +13,8 @@ FROM system.write_operations;
 
 Protected mode does not expose this unfiltered view. A trusted operator can stop the protected server and run `server --catalog-root "$ROOT" --control-database "$CONTROL_DB" --access-inventory` against the same bound warehouse to check access and the pending-operation count. The inventory is not an end-user privilege listing.
 
+An [embedded scoped frontend](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-journal-inspection) can instead opt in to `SHOW WRITE OPERATIONS` for explicitly authorized warehouse sessions. This lists pending operation IDs from the journal selected at login; it does not verify or unblock any operation. Do not run the fixed-warehouse recovery command below on a scoped journal.
+
 For an intentional retry, generate and save the UUID **before** the first attempt. The one-shot CLI uses `ERICA_REQUEST_ID`; Flight SQL clients can send the lowercase `erica-request-id` RPC header on the write. Repeat the *same* statement or ingestion payload, as the same account, to the same destination. Do not reuse an ID for another operation.
 
 ```sh
