@@ -106,7 +106,14 @@ pub(super) async fn change_rows(
     change: &CatalogChange,
     storage: std::collections::HashMap<String, String>,
     scoped: bool,
+    expected_view: Option<NamespaceIdentity>,
 ) -> Result<Changes> {
+    if expected_view.is_some()
+        && (!scoped
+            || !matches!(change, CatalogChange::DropView { path, if_exists: false } if path.len() > 1))
+    {
+        return Err(invalid("Expected a scoped owned view drop"));
+    }
     if intent.kind != WriteKind::Catalog {
         return Err(invalid("Expected catalog write intent"));
     }
@@ -345,6 +352,11 @@ pub(super) async fn change_rows(
                     definitions.insert(name.clone(), definition.clone());
                 }
                 CatalogChange::DropView { .. } => {
+                    if let Some(expected) = expected_view {
+                        if definitions.get(name).and_then(|view| view.identity) != Some(expected) {
+                            return Err(invalid("Owned view identity changed"));
+                        }
+                    }
                     if definitions.remove(name).is_none() && !if_exists {
                         return Err(invalid("View does not exist"));
                     }

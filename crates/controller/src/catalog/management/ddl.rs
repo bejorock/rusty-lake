@@ -5,7 +5,7 @@ use datafusion::{
     prelude::SessionContext,
     sql::{
         parser::{DFParser, Statement},
-        sqlparser::ast::{CreateView, Statement as Ast},
+        sqlparser::ast::{CreateView, ObjectType, Statement as Ast},
     },
 };
 use lance::{LanceCatalog, WriteOptions};
@@ -124,6 +124,41 @@ fn plain_view(view: &CreateView) -> Result<(lance::ViewPath, String), Status> {
         return Err(unsupported());
     }
     Ok((view_path(&view.name)?, query))
+}
+
+/// Extract a single unmodified DROP VIEW inside an existing namespace. The
+/// same resolved path is used at admission and when examining journal evidence.
+pub(crate) fn drop_view_statement(sql: &str) -> Result<Option<lance::ViewPath>, Status> {
+    let Ok(statements) = DFParser::parse_sql(sql) else {
+        return Ok(None);
+    };
+    let Some(statement @ Statement::Statement(ast)) = statements.front() else {
+        return Ok(None);
+    };
+    let Ast::Drop {
+        object_type: ObjectType::View,
+        names,
+        ..
+    } = ast.as_ref()
+    else {
+        return Ok(None);
+    };
+    if statements.len() != 1 {
+        return Err(invalid("Exactly one statement is required"));
+    }
+    let plain = || Status::unimplemented("Only plain DROP VIEW of one view is supported");
+    let [name] = names.as_slice() else {
+        return Err(plain());
+    };
+    let expected = DFParser::parse_sql(&format!("DROP VIEW {name}")).map_err(invalid)?;
+    if expected.front() != Some(statement) {
+        return Err(plain());
+    }
+    let path = view_path(name)?;
+    if path.len() < 2 {
+        return Err(invalid("DROP VIEW requires a view inside a namespace"));
+    }
+    Ok(Some(path))
 }
 
 /// Plan only schema-only creation without ever registering or resolving tables.

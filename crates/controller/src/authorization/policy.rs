@@ -170,6 +170,29 @@ impl Access {
         Ok(())
     }
 
+    pub(crate) fn require_view_owner(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+    ) -> Result<NamespaceIdentity, Status> {
+        self.owner(principal, path, Resource::Relation(RelationKind::View))
+    }
+
+    /// A replay is about the old object, not whatever now has its name.
+    /// The original owning role (if any) and all ancestor rights must still hold.
+    pub(crate) fn authorize_view_drop_replay(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+        original: NamespaceIdentity,
+    ) -> Result<(), Status> {
+        let (_, parent) = path.split_last().ok_or_else(denied)?;
+        if !principal.owns(original.owner) || !self.reachable(principal, parent) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(crate) fn reject_owning(&self, owner: NamespaceOwner) -> Result<(), Status> {
         let mut paths = self
             .ownership

@@ -143,30 +143,40 @@ pub(crate) async fn resolve_scoped_append(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ScopedCreation {
-    Table,
-    Namespace,
-    View,
+pub(crate) enum ScopedCatalogOperation {
+    TableCreation,
+    NamespaceCreation,
+    ViewCreation,
+    ViewDrop(crate::NamespaceIdentity),
 }
 
-impl ScopedCreation {
+impl ScopedCatalogOperation {
     pub(crate) fn property(self) -> &'static str {
         match self {
-            Self::Table => "erica.scoped_creation",
-            Self::Namespace => "erica.scoped_namespace_creation",
-            Self::View => "erica.scoped_view_creation",
+            Self::TableCreation => "erica.scoped_creation",
+            Self::NamespaceCreation => "erica.scoped_namespace_creation",
+            Self::ViewCreation => "erica.scoped_view_creation",
+            Self::ViewDrop(_) => "erica.scoped_view_drop",
         }
+    }
+
+    pub(crate) fn marker(self, path: &[String]) -> Result<String> {
+        match self {
+            Self::ViewDrop(identity) => serde_json::to_string(&(path, identity)),
+            _ => serde_json::to_string(path),
+        }
+        .map_err(external)
     }
 }
 
-pub(crate) async fn resolve_scoped_creation(
+pub(crate) async fn resolve_scoped_catalog(
     ds: &Dataset,
     intent: &WriteIntent,
-    kind: ScopedCreation,
+    operation: ScopedCatalogOperation,
     path: &[String],
 ) -> Result<Option<u64>> {
-    let path = serde_json::to_string(path).map_err(external)?;
-    scoped_commit(ds, intent, Evidence::CatalogCreation(kind, &path)).await
+    let marker = operation.marker(path)?;
+    scoped_commit(ds, intent, Evidence::Catalog(operation, &marker)).await
 }
 
 async fn scoped_commit(
@@ -189,7 +199,7 @@ async fn scoped_commit(
 enum Evidence<'a> {
     Stock,
     Append,
-    CatalogCreation(ScopedCreation, &'a str),
+    Catalog(ScopedCatalogOperation, &'a str),
 }
 
 fn candidate_version(intent: &WriteIntent) -> Result<u64> {
@@ -241,9 +251,9 @@ async fn resolve_loaded_write(
             && match evidence {
                 Evidence::Stock => true,
                 Evidence::Append => false,
-                Evidence::CatalogCreation(kind, path) => {
-                    properties.get(kind.property()).map(String::as_str) == Some(path)
-                        && (matches!(kind, ScopedCreation::Table)
+                Evidence::Catalog(operation, marker) => {
+                    properties.get(operation.property()).map(String::as_str) == Some(marker)
+                        && (matches!(operation, ScopedCatalogOperation::TableCreation)
                             || properties.get("erica.rows").map(String::as_str) == Some("0"))
                 }
             })

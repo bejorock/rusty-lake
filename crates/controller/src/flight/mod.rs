@@ -17,6 +17,7 @@ mod scoped_write;
 mod session;
 mod status;
 mod user_admin;
+mod view_drop;
 mod warehouse_access;
 mod write;
 mod write_inspection;
@@ -54,6 +55,7 @@ pub(crate) struct SqlService {
     pub(crate) scoped_create_namespace: bool,
     pub(crate) scoped_create_table: bool,
     pub(crate) scoped_create_view: bool,
+    pub(crate) scoped_drop_view: bool,
     pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     auth: Option<Arc<Auth>>,
     namespace_preview: bool,
@@ -74,6 +76,7 @@ impl SqlService {
             scoped_create_namespace: false,
             scoped_create_table: false,
             scoped_create_view: false,
+            scoped_drop_view: false,
             warehouse_access_admin: None,
             auth: None,
             namespace_preview: false,

@@ -39,6 +39,8 @@ A matching committed retry returns the recorded outcome rather than writing agai
 
 When a write returns `UNKNOWN` or the connection drops, retain the original request UUID, exact statement or Arrow payload, destination, and account. If the response supplies `erica-operation-id`, save it for the operator; `erica-write-outcome: unknown` is not evidence that the write failed. If you never supplied a request UUID, do not issue the statement again to find out what happened. Inspect the ledger or ask the warehouse operator to reconcile it.
 
+Scoped [`DROP VIEW`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-view-deletion) requires a client request UUID. Reuse it with the exact statement in the same warehouse. A retry can confirm only the original view deletion; it will not drop a replacement or infer success from an absent view.
+
 ## Recover an interrupted write
 
 For a scoped warehouse with [manual recovery enabled](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-operation-recovery), an authorized operator sends `RECOVER WRITE OPERATION '<operation-uuid>'` as a statement update on that warehouse’s connection. It only records an exact, already-published commit in the bound journal. If the evidence is inconclusive, leave the barrier in place and investigate. Do not resend the original write under a different request ID or use the fixed-warehouse recovery command on a scoped journal.

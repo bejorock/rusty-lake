@@ -172,6 +172,7 @@ impl Postgres {
             key,
             sql: sql.into(),
             intent,
+            dropped_view: None,
             state: "pending".into(),
             rows: None,
         };

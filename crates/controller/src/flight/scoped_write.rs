@@ -419,7 +419,7 @@ impl SqlService {
         .map_err(write_status)?
     }
 
-    async fn current_scoped_caller(
+    pub(super) async fn current_scoped_caller(
         &self,
         caller: &Caller,
         write: &Arc<WarehouseWrite>,
@@ -442,7 +442,7 @@ impl SqlService {
         Ok(caller)
     }
 
-    async fn current_scoped_write(
+    pub(super) async fn current_scoped_write(
         &self,
         caller: &Caller,
         write: &Arc<WarehouseWrite>,

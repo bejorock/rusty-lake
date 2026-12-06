@@ -22,8 +22,37 @@ pub(crate) struct Operation {
     pub key: Key,
     pub sql: String,
     pub intent: lance::WriteIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_view: Option<lance::NamespaceIdentity>,
     pub state: String,
     pub rows: Option<i64>,
+}
+
+impl Operation {
+    pub(crate) fn check_request(
+        &self,
+        sql: &str,
+        key: Option<&Key>,
+        owner: Option<&str>,
+    ) -> Result<(), Status> {
+        if self.owner.as_deref() != owner {
+            return Err(Status::permission_denied(
+                "Request ID is not available to this caller",
+            ));
+        }
+        if self.sql != sql || key.is_some_and(|key| key != &self.key) {
+            return Err(Status::invalid_argument(
+                "Request ID reused with different statement/payload",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn bound_view_path(key: &Key, sql: &str) -> Option<lance::ViewPath> {
+    crate::catalog::management::drop_view_statement(sql)
+        .ok()?
+        .filter(|path| lance::ledger_key(path) == *key)
 }
 
 pub(crate) const MAX_INSPECTED_OPERATIONS: usize = 100;
@@ -107,6 +136,10 @@ fn error(e: impl std::fmt::Display) -> Status {
     Status::internal(format!("Write journal: {e}"))
 }
 impl Journal {
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scoped.is_some()
+    }
+
     pub(crate) fn open(directory: &Path, root: &str) -> anyhow::Result<Self> {
         Self::open_with_identity(directory, root, None)
     }
@@ -234,6 +267,26 @@ impl Journal {
                     || uuid::Uuid::parse_str(&op.intent.mutation_id).is_ok(),
                 "Invalid mutation identity"
             );
+            if op.dropped_view.is_some() {
+                anyhow::ensure!(
+                    scoped.is_some()
+                        && op.intent.kind == lance::WriteKind::Catalog
+                        && op
+                            .owner
+                            .as_deref()
+                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                        && op
+                            .request_id
+                            .as_deref()
+                            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                        && bound_view_path(&op.key, &op.sql).is_some()
+                        && matches!(
+                            (op.state.as_str(), op.rows),
+                            ("pending", None) | ("committed", Some(0))
+                        ),
+                    "Invalid scoped view drop record"
+                );
+            }
         }
         let pending = ledger
             .operations
@@ -332,6 +385,80 @@ impl Journal {
         request_id: Option<String>,
         owner: Option<String>,
     ) -> Result<Operation, Status> {
+        self.begin_bound_request(key, sql, intent, request_id, owner, None)
+    }
+
+    pub(crate) fn begin_view_drop(
+        &self,
+        key: Key,
+        sql: &str,
+        intent: lance::WriteIntent,
+        request_id: &str,
+        owner: &str,
+        original: lance::NamespaceIdentity,
+    ) -> Result<Operation, Status> {
+        if self.scoped.is_none() {
+            return Err(Status::permission_denied("No bound warehouse journal"));
+        }
+        if intent.kind != lance::WriteKind::Catalog
+            || bound_view_path(&key, sql).is_none()
+            || uuid::Uuid::parse_str(request_id).is_err()
+            || uuid::Uuid::parse_str(owner).is_err()
+        {
+            return Err(error("Invalid scoped view drop intent"));
+        }
+        self.begin_bound_request(
+            key,
+            sql,
+            intent,
+            Some(request_id.into()),
+            Some(owner.into()),
+            Some(original),
+        )
+    }
+
+    /// Check request ownership and its exact statement without reconciling or
+    /// examining the current destination. Only an admitted drop can be replayed.
+    pub(crate) fn view_drop_request(
+        &self,
+        request_id: &str,
+        key: &Key,
+        sql: &str,
+        owner: &str,
+    ) -> Result<Option<Operation>, Status> {
+        if self.scoped.is_none() {
+            return Err(Status::permission_denied("No bound warehouse journal"));
+        }
+        let state = self.state.lock().map_err(error)?;
+        if state.poisoned {
+            return Err(error("journal unavailable"));
+        }
+        let Some(op) = state
+            .ledger
+            .operations
+            .values()
+            .find(|op| op.request_id.as_deref() == Some(request_id))
+        else {
+            return Ok(None);
+        };
+        op.check_request(sql, Some(key), Some(owner))?;
+        if op.dropped_view.is_none() {
+            return Err(Status::failed_precondition(
+                "Missing original view drop identity",
+            ));
+        }
+        Ok(Some(op.clone()))
+    }
+
+    fn begin_bound_request(
+        &self,
+        key: Key,
+        sql: &str,
+        intent: lance::WriteIntent,
+        request_id: Option<String>,
+        owner: Option<String>,
+        dropped_view: Option<lance::NamespaceIdentity>,
+    ) -> Result<Operation, Status> {
         let mut state = self.state.lock().map_err(error)?;
         if state.poisoned {
             return Err(error("journal unavailable"));
@@ -362,6 +489,7 @@ impl Journal {
             key,
             sql: sql.into(),
             intent,
+            dropped_view,
             state: "pending".into(),
             rows: None,
         };
@@ -588,7 +716,12 @@ async fn scoped_committed_rows(
     op: &Operation,
 ) -> Option<u64> {
     let [catalog, schema, table] = &op.key;
-    let outcome = if op.intent.kind != lance::WriteKind::Catalog {
+    let outcome = if let Some(original) = op.dropped_view {
+        let path = bound_view_path(&op.key, &op.sql)?;
+        snapshot
+            .committed_view_drop(&path, original, &op.intent)
+            .await
+    } else if op.intent.kind != lance::WriteKind::Catalog {
         snapshot
             .committed_append(&lance::resolved_path(catalog, schema, table), &op.intent)
             .await

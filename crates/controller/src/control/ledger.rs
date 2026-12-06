@@ -27,14 +27,18 @@ impl Control {
         }
     }
 
+    pub(crate) fn scoped_journal(&self) -> Result<&Arc<Journal>, Status> {
+        match self {
+            Self::Local(j) if j.is_scoped() => Ok(j),
+            _ => Err(Status::permission_denied("No bound warehouse journal")),
+        }
+    }
+
     pub(crate) async fn verify_scoped_commit(
         &self,
         id: &str,
     ) -> Result<Option<VerifiedScopedCommit>, Status> {
-        match self {
-            Self::Local(j) => j.verify_scoped_commit(id).await,
-            Self::Postgres(_) => Err(Status::permission_denied("No bound warehouse journal")),
-        }
+        self.scoped_journal()?.verify_scoped_commit(id).await
     }
 
     #[cfg(test)]
@@ -76,16 +80,7 @@ impl Control {
             .into_iter()
             .find(|o| o.request_id.as_deref() == Some(id))
         {
-            if op.owner.as_deref() != owner {
-                return Err(Status::permission_denied(
-                    "Request ID is not available to this caller",
-                ));
-            }
-            if op.sql != sql || key.is_some_and(|key| key != &op.key) {
-                return Err(Status::invalid_argument(
-                    "Request ID reused with different statement/payload",
-                ));
-            }
+            op.check_request(sql, key, owner)?;
             return match op.state.as_str() {
                 "committed" => Ok(op.rows),
                 "fenced" => Err(Status::aborted("Request was fenced without publication; use a new ID only for a new intentional attempt")),

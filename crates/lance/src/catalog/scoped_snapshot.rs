@@ -19,11 +19,11 @@ use super::{
     options::ScopedStorage,
     ownership,
     views::{ViewDefinition, ViewPath},
-    CatalogOwnership, LanceCatalog, ObjectPath,
+    CatalogOwnership, LanceCatalog, NamespaceIdentity, ObjectPath,
 };
 use crate::{
     external, invalid,
-    recovery::{resolve_scoped_append, resolve_scoped_creation, ScopedCreation},
+    recovery::{resolve_scoped_append, resolve_scoped_catalog, ScopedCatalogOperation},
     LanceTable, WriteIntent, WriteKind, WriteOptions,
 };
 
@@ -135,7 +135,7 @@ impl ScopedCatalogSnapshot {
         if !matches!(change, CatalogChange::CreateOwnedTable { .. }) {
             return Err(invalid("Expected an owned table creation"));
         }
-        self.prepare_creation(change).await
+        self.prepare_catalog_change(change, None).await
     }
 
     /// Prepare a journal intent for creating an owned namespace, with no data staging.
@@ -143,7 +143,7 @@ impl ScopedCatalogSnapshot {
         if !matches!(change, CatalogChange::CreateOwnedNamespace { .. }) {
             return Err(invalid("Expected an owned namespace creation"));
         }
-        self.prepare_creation(change).await
+        self.prepare_catalog_change(change, None).await
     }
 
     /// Prepare a journal intent for an owned view in an existing namespace.
@@ -152,10 +152,40 @@ impl ScopedCatalogSnapshot {
         if change.scoped_view_path().is_none() {
             return Err(invalid("Expected an owned view inside a namespace"));
         }
-        self.prepare_creation(change).await
+        self.prepare_catalog_change(change, None).await
     }
 
-    async fn prepare_creation(&self, change: &CatalogChange) -> Result<WriteIntent> {
+    /// Prepare metadata-only deletion of this exact owned view inside a namespace.
+    pub async fn prepare_drop_view(
+        &self,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<WriteIntent> {
+        let change = self.owned_view_drop(path, expected)?;
+        self.prepare_catalog_change(&change, Some(expected)).await
+    }
+
+    fn owned_view_drop(
+        &self,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<CatalogChange> {
+        if path.len() < 2 || self.views.get(path).and_then(|view| view.identity) != Some(expected) {
+            return Err(invalid(
+                "Expected the original owned view inside a namespace",
+            ));
+        }
+        Ok(CatalogChange::DropView {
+            path: path.to_vec(),
+            if_exists: false,
+        })
+    }
+
+    async fn prepare_catalog_change(
+        &self,
+        change: &CatalogChange,
+        expected_view: Option<NamespaceIdentity>,
+    ) -> Result<WriteIntent> {
         let storage = self
             .catalog
             .storage
@@ -169,7 +199,7 @@ impl ScopedCatalogSnapshot {
             creation_transaction: self.generation.clone(),
         };
         ScopedStorage::check_location(self.catalog.root(), &intent.uri).await?;
-        change_rows(&intent, change, storage.options(), true).await?;
+        change_rows(&intent, change, storage.options(), true, expected_view).await?;
         Ok(intent)
     }
 
@@ -259,6 +289,21 @@ impl ScopedCatalogSnapshot {
         .await
     }
 
+    /// Delete only the original owned view from this pinned manifest slot.
+    /// No dataset is staged or removed, even if the name is later reused.
+    pub async fn publish_drop_view(
+        &self,
+        intent: &WriteIntent,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<u64> {
+        let change = self.owned_view_drop(path, expected)?;
+        if !self.is_catalog_intent(intent) || self.version != intent.read_version {
+            return Err(invalid("Expected a view drop for this catalog snapshot"));
+        }
+        super::write::publish_scoped_view_drop(&self.catalog, intent, &change, expected).await
+    }
+
     /// Read-only recovery of an exact tagged catalog overwrite. Never opens
     /// an untrusted journal URI or writes a fence to an unresolved slot.
     pub async fn committed_table_creation(
@@ -266,7 +311,7 @@ impl ScopedCatalogSnapshot {
         table: &[String],
         intent: &WriteIntent,
     ) -> Result<Option<u64>> {
-        self.committed_creation(ScopedCreation::Table, table, intent)
+        self.committed_catalog_change(ScopedCatalogOperation::TableCreation, table, intent)
             .await
     }
 
@@ -276,7 +321,7 @@ impl ScopedCatalogSnapshot {
         namespace: &[String],
         intent: &WriteIntent,
     ) -> Result<Option<u64>> {
-        self.committed_creation(ScopedCreation::Namespace, namespace, intent)
+        self.committed_catalog_change(ScopedCatalogOperation::NamespaceCreation, namespace, intent)
             .await
     }
 
@@ -289,13 +334,28 @@ impl ScopedCatalogSnapshot {
         if view.len() < 2 {
             return Ok(None);
         }
-        self.committed_creation(ScopedCreation::View, view, intent)
+        self.committed_catalog_change(ScopedCatalogOperation::ViewCreation, view, intent)
             .await
     }
 
-    async fn committed_creation(
+    /// Read-only proof of the original view drop, not evidence inferred from
+    /// absence or the identity currently published under the same name.
+    pub async fn committed_view_drop(
         &self,
-        kind: ScopedCreation,
+        view: &[String],
+        original: NamespaceIdentity,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if view.len() < 2 {
+            return Ok(None);
+        }
+        self.committed_catalog_change(ScopedCatalogOperation::ViewDrop(original), view, intent)
+            .await
+    }
+
+    async fn committed_catalog_change(
+        &self,
+        operation: ScopedCatalogOperation,
         path: &[String],
         intent: &WriteIntent,
     ) -> Result<Option<u64>> {
@@ -311,7 +371,7 @@ impl ScopedCatalogSnapshot {
             .catalog
             .load_scoped_dataset(&self.manifest_uri(), storage)
             .await?;
-        resolve_scoped_creation(&ds, intent, kind, path).await
+        resolve_scoped_catalog(&ds, intent, operation, path).await
     }
 
     fn is_catalog_intent(&self, intent: &WriteIntent) -> bool {

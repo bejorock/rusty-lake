@@ -130,6 +130,7 @@ impl SqlService {
                     || self.scoped_create_namespace
                     || self.scoped_create_table
                     || self.scoped_create_view
+                    || self.scoped_drop_view
                     || warehouse_access.is_some()
                     || recovery.is_some()))
         {
@@ -205,6 +206,14 @@ impl SqlService {
                 {
                     return self
                         .execute_scoped_create_view(&command.query, request_id, caller, path, query)
+                        .await;
+                }
+            }
+            if self.scoped_drop_view {
+                if let Some(path) = crate::catalog::management::drop_view_statement(&command.query)?
+                {
+                    return self
+                        .execute_scoped_drop_view(&command.query, request_id, caller, path)
                         .await;
                 }
             }

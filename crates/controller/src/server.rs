@@ -115,6 +115,7 @@ pub struct ScopedReadConfig {
     create_namespace: bool,
     create_table: bool,
     create_view: bool,
+    drop_view: bool,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
@@ -169,6 +170,7 @@ impl ScopedReadConfig {
             create_namespace: false,
             create_table: false,
             create_view: false,
+            drop_view: false,
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
             warehouse_access_admin: None,
@@ -263,6 +265,14 @@ impl ScopedReadConfig {
     /// This does not enable view replacement, deletion or other DDL.
     pub fn with_create_view(mut self) -> Self {
         self.create_view = true;
+        self
+    }
+
+    /// Allow metadata-only DROP VIEW of one owned view inside an existing
+    /// namespace. Requires a bound journal, ancestor USAGE, and a stable
+    /// `erica-request-id` UUID. Replays never drop a replacement view.
+    pub fn with_drop_view(mut self) -> Self {
+        self.drop_view = true;
         self
     }
 
@@ -392,6 +402,10 @@ impl FrontendServer {
             !config.create_view || has_journal_source,
             "Scoped view creation requires a local write journal"
         );
+        ensure!(
+            !config.drop_view || has_journal_source,
+            "Scoped view deletion requires a local write journal"
+        );
         if let Some(limit) = config.create_ingest_max_bytes {
             ensure!(
                 limit > 0,
@@ -428,6 +442,7 @@ impl FrontendServer {
         frontend.service.scoped_create_namespace = config.create_namespace;
         frontend.service.scoped_create_table = config.create_table;
         frontend.service.scoped_create_view = config.create_view;
+        frontend.service.scoped_drop_view = config.drop_view;
         frontend.service.warehouse_access_admin = config.warehouse_access_admin;
         Ok(frontend)
     }

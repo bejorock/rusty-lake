@@ -560,6 +560,137 @@ async fn scoped_restart_recovers_only_exact_view_creation() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result<()> {
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, ViewDefinition};
+    use uuid::Uuid;
+
+    let (dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let path = lance::resolved_path("erica", "public", "Summary");
+    let key = lance::ledger_key(&path);
+    let sql = "DROP VIEW erica.public.\"Summary\"";
+    let owner = Uuid::new_v4();
+    let original = NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let replacement = NamespaceIdentity::new(original.owner);
+    let create = |identity| CatalogChange::CreateView {
+        path: path.clone(),
+        definition: ViewDefinition {
+            query: "SELECT id FROM erica.public.docs".into(),
+            dependencies: [lance::resolved_path("erica", "public", "docs")].into(),
+            root_resolution: true,
+            identity: Some(identity),
+        },
+    };
+    let empty = catalog.scoped_snapshot().await?;
+    let creation = empty.prepare_create_view(&create(original)).await?;
+    empty
+        .publish_create_view(&creation, &create(original))
+        .await?;
+    let snapshot = catalog.scoped_snapshot().await?;
+    let open = |state: &str| {
+        Journal::open_scoped(
+            &dir.path().join(state),
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let entries = || {
+        std::fs::read_dir(catalog.root())?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()
+    };
+    let before = entries()?;
+    let intent = snapshot.prepare_drop_view(&path, original).await?;
+    let owner = owner.to_string();
+    let request = Uuid::new_v4().to_string();
+    let journal = open("scoped-state")?;
+    let operation =
+        journal.begin_view_drop(key.clone(), sql, intent.clone(), &request, &owner, original)?;
+    assert!(journal.recover(&operation.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    assert!(snapshot
+        .prepare_drop_view(&path, replacement)
+        .await
+        .is_err());
+    assert!(snapshot
+        .publish_drop_view(&intent, &path, replacement)
+        .await
+        .is_err());
+    assert_eq!(
+        snapshot.publish_drop_view(&intent, &path, original).await?,
+        0
+    );
+    assert_eq!(
+        entries()?,
+        before,
+        "DROP VIEW must not touch source datasets"
+    );
+    drop(journal); // Simulate loss of the frontend after publishing before recording completion.
+    let dropped = catalog.scoped_snapshot().await?;
+    assert!(!dropped.views().contains_key(&path));
+    assert_eq!(dropped.version(), snapshot.version() + 1);
+    let new_creation = dropped.prepare_create_view(&create(replacement)).await?;
+    dropped
+        .publish_create_view(&new_creation, &create(replacement))
+        .await?;
+    let replaced = catalog.scoped_snapshot().await?;
+    assert_eq!(replaced.views()[&path].identity, Some(replacement));
+    // Even the low-level publisher can only replay that exact old commit,
+    // never target a same-name replacement from a stale manifest snapshot.
+    assert_eq!(
+        snapshot.publish_drop_view(&intent, &path, original).await?,
+        0
+    );
+    let mut stale = intent.clone();
+    stale.mutation_id = Uuid::new_v4().to_string();
+    assert!(snapshot
+        .publish_drop_view(&stale, &path, original)
+        .await
+        .is_err());
+    assert_eq!(
+        replaced
+            .committed_view_drop(&path, original, &intent)
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        replaced
+            .committed_view_drop(&path, replacement, &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        replaced.committed_view_creation(&path, &intent).await?,
+        None
+    );
+    assert_eq!(
+        replaced
+            .committed_view_drop(&path, original, &creation)
+            .await?,
+        None
+    );
+    let journal = open("scoped-state")?;
+    let recovered = journal.recover(&operation.id).await?;
+    assert_eq!(recovered.rows, Some(0));
+    assert_eq!(recovered.dropped_view, Some(original));
+    journal.admit_namespace_change()?;
+    drop(journal);
+    // Bindings with the wrong original identity cannot clear the pending barrier.
+    let journal = open("wrong-original")?;
+    let wrong = journal.begin_view_drop(key, sql, intent, &request, &owner, replacement)?;
+    assert!(journal.recover(&wrong.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    let end = catalog.scoped_snapshot().await?;
+    assert_eq!(end.version(), replaced.version());
+    assert_eq!(end.views()[&path].identity, Some(replacement));
+    assert_eq!(entries()?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_pending_inspection_is_bounded_and_rebuilt_on_open() -> anyhow::Result<()> {
     use crate::control::journal::MAX_INSPECTED_OPERATIONS;
     use lance::{WriteIntent, WriteKind};
