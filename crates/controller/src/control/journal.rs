@@ -183,6 +183,26 @@ impl ScopedRecovery {
     }
 }
 
+fn scoped_delete_target(key: &Key, sql: &str) -> Option<management::ScopedDelete> {
+    let target = management::scoped_delete_statement(sql).ok()??;
+    (lance::ledger_key(&target.path) == *key).then_some(target)
+}
+
+fn valid_scoped_delete_request(
+    key: &Key,
+    sql: &str,
+    intent: &lance::WriteIntent,
+    request_id: Option<&str>,
+    owner: Option<&str>,
+) -> bool {
+    let uuid = |value| uuid::Uuid::parse_str(value).is_ok();
+    request_id.is_some_and(uuid)
+        && owner.is_some_and(uuid)
+        && uuid(&intent.creation_transaction)
+        && uuid(&intent.mutation_id)
+        && scoped_delete_target(key, sql).is_some()
+}
+
 fn recovery_unavailable() -> Status {
     Status::unavailable("Write operation recovery unavailable; do not replay the write")
 }
@@ -326,6 +346,20 @@ impl Journal {
                     || uuid::Uuid::parse_str(&op.intent.mutation_id).is_ok(),
                 "Invalid mutation identity"
             );
+            if op.intent.kind == lance::WriteKind::ScopedDelete {
+                anyhow::ensure!(
+                    scoped.is_some()
+                        && op.state != "fenced"
+                        && valid_scoped_delete_request(
+                            &op.key,
+                            &op.sql,
+                            &op.intent,
+                            op.request_id.as_deref(),
+                            op.owner.as_deref(),
+                        ),
+                    "Invalid scoped DELETE record"
+                );
+            }
             if op.dropped_view.is_some()
                 || op.dropped_table.is_some()
                 || op.dropped_namespace.is_some()
@@ -524,6 +558,19 @@ impl Journal {
         owner: Option<String>,
         dropped_object: Option<DroppedObject>,
     ) -> Result<Operation, Status> {
+        if intent.kind == lance::WriteKind::ScopedDelete
+            && (self.scoped.is_none()
+                || dropped_object.is_some()
+                || !valid_scoped_delete_request(
+                    &key,
+                    sql,
+                    &intent,
+                    request_id.as_deref(),
+                    owner.as_deref(),
+                ))
+        {
+            return Err(error("Invalid scoped DELETE intent"));
+        }
         let mut state = self.state.lock().map_err(error)?;
         if state.poisoned {
             return Err(error("journal unavailable"));
@@ -811,6 +858,11 @@ async fn scoped_committed_rows(
                     .await
             }
         }
+    } else if op.intent.kind == lance::WriteKind::ScopedDelete {
+        let target = scoped_delete_target(&op.key, &op.sql)?;
+        snapshot
+            .committed_delete(&target.path, &target.predicate, &op.intent)
+            .await
     } else if op.intent.kind != lance::WriteKind::Catalog {
         snapshot
             .committed_append(&lance::resolved_path(catalog, schema, table), &op.intent)

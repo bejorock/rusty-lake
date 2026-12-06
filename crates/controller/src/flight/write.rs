@@ -129,6 +129,7 @@ impl SqlService {
             && (!scoped
                 || !(self.scoped_insert_values
                     || self.scoped_insert_select
+                    || self.scoped_delete
                     || self.scoped_create_namespace
                     || self.scoped_drop_namespace
                     || self.scoped_create_table
@@ -192,6 +193,13 @@ impl SqlService {
                 return self
                     .update_warehouse_access(caller, command, request_id.as_deref())
                     .await;
+            }
+            if self.scoped_delete {
+                if let Some(delete) = management::scoped_delete_statement(&command.query)? {
+                    return self
+                        .execute_scoped_delete(&command.query, request_id, caller, delete)
+                        .await;
+                }
             }
             if let Some(change) = management::namespace_change(&command.query)? {
                 if matches!(
@@ -475,6 +483,22 @@ impl SqlService {
                 "Scheduler/execution deadline exceeded; {action}"
             )))
         });
+        if scoped && operation.intent.kind == lance::WriteKind::ScopedDelete {
+            // The exact delete commit, including a zero-row result, is the
+            // authority even if the worker reply is lost or incomplete.
+            let verified =
+                tokio::time::timeout(self.app.execution_timeout, journal.recover(&operation.id))
+                    .await;
+            return match verified {
+                Ok(Ok(record)) if record.state == "committed" => {
+                    Ok(record.rows.expect("committed result"))
+                }
+                _ => Err(operation_error(
+                    &operation.id,
+                    "Warehouse DELETE publication could not be confirmed",
+                )),
+            };
+        }
         match result {
             Ok(rows) => {
                 journal

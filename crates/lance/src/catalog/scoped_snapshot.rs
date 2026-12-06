@@ -10,6 +10,11 @@ use datafusion::{
         record_batch::{RecordBatchIterator, RecordBatchReader},
     },
     common::Result,
+    datasource::{empty::EmptyTable, provider_as_source},
+    logical_expr::{
+        dml::{DmlStatement, WriteOp},
+        LogicalPlan, LogicalPlanBuilder,
+    },
     prelude::SessionContext,
 };
 use lance_sdk::dataset::builder::DatasetBuilder;
@@ -23,7 +28,11 @@ use super::{
 };
 use crate::{
     external, invalid,
-    recovery::{resolve_scoped_append, resolve_scoped_catalog, ScopedCatalogOperation},
+    mutation::ScopedDelete,
+    recovery::{
+        resolve_scoped_append, resolve_scoped_catalog, resolve_scoped_delete,
+        ScopedCatalogOperation,
+    },
     LanceTable, WriteIntent, WriteKind, WriteOptions,
 };
 
@@ -496,6 +505,54 @@ impl ScopedCatalogSnapshot {
     /// and table creation identity; neither contains storage secrets.
     pub async fn prepare_append(&self, table: &[String]) -> Result<(LanceTable, WriteIntent)> {
         let dataset = self.load_registered_table(table).await?;
+        let (mut provider, intent) = self.prepare_table_write(&dataset, WriteKind::Dml).await?;
+        provider.snapshot.append_creation = Some(intent.creation_transaction.clone());
+        Ok((provider, intent))
+    }
+
+    /// Prepare a filtered DELETE against a registered table with explicit
+    /// storage. The caller must authorize the table and predicate before using
+    /// this plan; the executor must separately authorize delete storage.
+    pub async fn prepare_delete(
+        &self,
+        table: &[String],
+        predicate: &str,
+    ) -> Result<(LogicalPlan, WriteIntent)> {
+        let dataset = self.load_registered_table(table).await?;
+        let (mut provider, intent) = self
+            .prepare_table_write(&dataset, WriteKind::ScopedDelete)
+            .await?;
+        let delete = ScopedDelete {
+            creation: intent.creation_transaction.clone(),
+            predicate: predicate.to_owned(),
+        };
+        delete.validate(&provider.snapshot)?;
+        // Validate with the same Lance planner the worker will use, before
+        // recording any intent or opening a scheduler job.
+        delete
+            .filter(&dataset)
+            .map_err(|_| invalid("Invalid scoped DELETE predicate"))?;
+        provider.scoped_delete = Some(delete);
+        let name = super::table_reference(table);
+        // DML has a required relational child, but scoped DELETE takes its
+        // predicate and schema solely from the pinned target provider.
+        let empty = Arc::new(EmptyTable::new(Arc::new(provider.snapshot.schema.clone())));
+        let source =
+            LogicalPlanBuilder::scan(name.clone(), provider_as_source(empty), None)?.build()?;
+        let plan = LogicalPlan::Dml(DmlStatement::new(
+            name,
+            provider_as_source(Arc::new(provider)),
+            WriteOp::Delete,
+            Arc::new(source),
+        ));
+        Ok((plan, intent))
+    }
+
+    async fn prepare_table_write(
+        &self,
+        dataset: &lance_sdk::Dataset,
+        kind: WriteKind,
+    ) -> Result<(LanceTable, WriteIntent)> {
         let scope = self
             .catalog
             .storage
@@ -504,16 +561,14 @@ impl ScopedCatalogSnapshot {
             .scope
             .clone();
         let mut provider =
-            LanceTable::from_open_dataset(&dataset)?.with_scan_storage_scope(scope)?;
-        let creation_transaction = crate::recovery::creation_transaction(&dataset).await?;
+            LanceTable::from_open_dataset(dataset)?.with_scan_storage_scope(scope)?;
         provider.snapshot.fixed_mutation_id = true;
-        provider.snapshot.append_creation = Some(creation_transaction.clone());
         let intent = WriteIntent {
-            kind: WriteKind::Dml,
+            kind,
             uri: provider.snapshot.uri.clone(),
             read_version: provider.snapshot.version,
             mutation_id: provider.snapshot.mutation_id.clone(),
-            creation_transaction,
+            creation_transaction: crate::recovery::creation_transaction(dataset).await?,
         };
         Ok((provider, intent))
     }
@@ -543,6 +598,33 @@ impl ScopedCatalogSnapshot {
         if intent.kind != WriteKind::Dml || intent.mutation_id.is_empty() {
             return Ok(None);
         }
+        let Some(dataset) = self.load_commit_target(table, intent).await? else {
+            return Ok(None);
+        };
+        resolve_scoped_append(&dataset, intent).await
+    }
+
+    /// Read positive evidence for this exact scoped delete and predicate.
+    pub async fn committed_delete(
+        &self,
+        table: &[String],
+        predicate: &str,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if intent.kind != WriteKind::ScopedDelete || intent.mutation_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(dataset) = self.load_commit_target(table, intent).await? else {
+            return Ok(None);
+        };
+        resolve_scoped_delete(&dataset, intent, predicate).await
+    }
+
+    async fn load_commit_target(
+        &self,
+        table: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<lance_sdk::Dataset>> {
         let Some(relative) = self.locations.get(table) else {
             return Ok(None);
         };
@@ -552,8 +634,7 @@ impl ScopedCatalogSnapshot {
         if strip_file_scheme(&location) != strip_file_scheme(&intent.uri) {
             return Ok(None);
         }
-        let dataset = self.load_registered_table(table).await?;
-        resolve_scoped_append(&dataset, intent).await
+        Ok(Some(self.load_registered_table(table).await?))
     }
 
     /// Register only admitted names; lazy opens use this snapshot's locations,

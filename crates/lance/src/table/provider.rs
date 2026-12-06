@@ -10,7 +10,11 @@ use datafusion::{
 };
 use lance_sdk::dataset::builder::DatasetBuilder;
 
-use crate::{external, storage_options, validate_uri, LanceScan, Snapshot};
+use crate::{
+    external,
+    mutation::{LanceMutation, MutationKind, ScopedDelete},
+    storage_options, validate_uri, LanceScan, Snapshot,
+};
 
 /// A table pinned at registration time. Filters/limits stay in DataFusion, above
 /// the distributed scan, so no fragment-local limit can discard global results.
@@ -18,6 +22,7 @@ use crate::{external, storage_options, validate_uri, LanceScan, Snapshot};
 pub struct LanceTable {
     pub(crate) snapshot: Snapshot,
     pub(crate) scan_scope: Option<String>,
+    pub(crate) scoped_delete: Option<ScopedDelete>,
 }
 
 impl LanceTable {
@@ -52,11 +57,12 @@ impl LanceTable {
         Ok(Self {
             snapshot,
             scan_scope: None,
+            scoped_delete: None,
         })
     }
 
     /// Attach the trusted host's non-secret storage lookup key to worker scans,
-    /// search reads, and appends. Append permission is separate from read permission.
+    /// search reads and prepared mutations. Worker permissions are operation-specific.
     /// This does not scope `open`, so the host must authorize catalog access separately.
     pub fn with_scan_storage_scope(mut self, scope: impl Into<String>) -> Result<Self> {
         let scope = scope.into();
@@ -90,7 +96,7 @@ impl TableProvider for LanceTable {
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if insert_op != InsertOp::Append {
+        if insert_op != InsertOp::Append || self.scoped_delete.is_some() {
             return Err(crate::invalid("Only append INSERT is supported"));
         }
         let mut snapshot = self.snapshot.clone();
@@ -98,12 +104,8 @@ impl TableProvider for LanceTable {
             snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
         }
         Ok(Arc::new(
-            crate::mutation::LanceMutation::new(
-                snapshot,
-                crate::mutation::MutationKind::Insert,
-                Some(input),
-            )?
-            .with_append_storage(self.scan_scope.clone(), None)?,
+            LanceMutation::new(snapshot, MutationKind::Insert, Some(input))?
+                .with_storage(self.scan_scope.clone(), None)?,
         ))
     }
 
@@ -112,24 +114,28 @@ impl TableProvider for LanceTable {
         _state: &dyn Session,
         filters: Vec<Expr>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if self.scan_scope.is_some() {
-            return Err(crate::invalid(
-                "Scoped Lance storage does not support DELETE",
-            ));
-        }
-        let predicate = filters
-            .into_iter()
-            .reduce(|a, b| a.and(b))
-            .unwrap_or_else(|| lit(true));
+        let kind = match &self.scoped_delete {
+            Some(delete) => MutationKind::ScopedDelete(delete.clone()),
+            None if self.scan_scope.is_some() => {
+                return Err(crate::invalid(
+                    "Scoped DELETE requires a prepared predicate",
+                ));
+            }
+            None => MutationKind::Delete(
+                filters
+                    .into_iter()
+                    .reduce(|a, b| a.and(b))
+                    .unwrap_or_else(|| lit(true)),
+            ),
+        };
         let mut snapshot = self.snapshot.clone();
         if !snapshot.fixed_mutation_id {
             snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
         }
-        Ok(Arc::new(crate::mutation::LanceMutation::new(
-            snapshot,
-            crate::mutation::MutationKind::Delete(predicate),
-            None,
-        )?))
+        Ok(Arc::new(
+            LanceMutation::new(snapshot, kind, None)?
+                .with_storage(self.scan_scope.clone(), None)?,
+        ))
     }
 
     async fn scan(
@@ -139,6 +145,11 @@ impl TableProvider for LanceTable {
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.scoped_delete.is_some() {
+            return Err(crate::invalid(
+                "Prepared DELETE target does not support scans",
+            ));
+        }
         Ok(Arc::new(LanceScan::new(
             self.snapshot.clone(),
             projection.cloned(),

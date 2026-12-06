@@ -59,6 +59,8 @@ type Client = FlightSqlServiceClient<Channel>;
 
 #[path = "result_ticket/namespace_drop.rs"]
 mod namespace_drop;
+#[path = "result_ticket/scoped_delete.rs"]
+mod scoped_delete;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires openssl to generate a disposable TLS identity"]
@@ -2995,6 +2997,15 @@ async fn seed_orders(
     value: i64,
     owner: Uuid,
 ) -> Result<(Arc<LanceCatalog>, Uuid, Uuid, Uuid)> {
+    seed_orders_values(root, scope, vec![value], owner).await
+}
+
+async fn seed_orders_values(
+    root: &Path,
+    scope: &str,
+    values: Vec<i64>,
+    owner: Uuid,
+) -> Result<(Arc<LanceCatalog>, Uuid, Uuid, Uuid)> {
     std::fs::create_dir(root)?;
     let root = root.to_str().unwrap();
     let catalog = Arc::new(LanceCatalog::open_scoped(root, scope, Default::default()).await?);
@@ -3013,7 +3024,13 @@ async fn seed_orders(
         )
         .await?;
     }
-    let table = seed_int_table(Path::new(root), "orders", value, owner).await?;
+    let table = seed_int_table_owned_values(
+        Path::new(root),
+        "orders",
+        values,
+        NamespaceOwner::User(owner),
+    )
+    .await?;
     Ok((catalog, database.id, schema.id, table))
 }
 
@@ -3027,10 +3044,18 @@ async fn seed_int_table_owned(
     value: i64,
     owner: NamespaceOwner,
 ) -> Result<Uuid> {
+    seed_int_table_owned_values(root, name, vec![value], owner).await
+}
+
+async fn seed_int_table_owned_values(
+    root: &Path,
+    name: &str,
+    values: Vec<i64>,
+    owner: NamespaceOwner,
+) -> Result<Uuid> {
     let root = root.to_str().unwrap();
     let table = NamespaceIdentity::new(owner);
-    let batch =
-        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![value])) as _)])?;
+    let batch = RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(values)) as _)])?;
     let batch_schema = batch.schema();
     lance::publish_catalog_change(
         &lance::prepare_catalog_write(root).await?,

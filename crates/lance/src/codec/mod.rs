@@ -25,6 +25,7 @@ const MUTATION_MAGIC: &[u8] = b"erica-lance-mutation-v1\0";
 const SCOPED_APPEND_MAGIC: &[u8] = b"erica-lance-scoped-append-v1\0";
 // Old schedulers/workers must reject rather than ignore a required creation check.
 const GUARDED_APPEND_MAGIC: &[u8] = b"erica-lance-guarded-append-v1\0";
+const GUARDED_DELETE_MAGIC: &[u8] = b"erica-lance-guarded-delete-v1\0";
 
 pub fn logical_codec() -> Arc<dyn LogicalExtensionCodec> {
     Arc::new(logical::LogicalCodec::default())

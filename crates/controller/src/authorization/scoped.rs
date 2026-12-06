@@ -84,4 +84,11 @@ impl ScopedReadAccess {
         self.principal.grants.insert((table_id, Privilege::Insert));
         self
     }
+
+    /// Grant filtered DELETE on the given native table when enabled. Ancestor
+    /// USAGE still applies. This does not grant SELECT or INSERT.
+    pub fn with_delete(mut self, table_id: Uuid) -> Self {
+        self.principal.grants.insert((table_id, Privilege::Delete));
+        self
+    }
 }

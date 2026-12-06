@@ -6,10 +6,16 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    decode, encode, encode_vector, vector_payload, FTS_MAGIC, GUARDED_APPEND_MAGIC, MAGIC,
-    MUTATION_MAGIC, SCOPED_APPEND_MAGIC, SCOPED_FTS_MAGIC, SCOPED_MAGIC,
+    decode, encode, encode_vector, vector_payload, FTS_MAGIC, GUARDED_APPEND_MAGIC,
+    GUARDED_DELETE_MAGIC, MAGIC, MUTATION_MAGIC, SCOPED_APPEND_MAGIC, SCOPED_FTS_MAGIC,
+    SCOPED_MAGIC,
 };
-use crate::{external, invalid, storage::ScanStorageHook, LanceScan, Snapshot};
+use crate::{
+    external, invalid,
+    mutation::{LanceMutation, MutationKind, ScopedDelete},
+    storage::ScanStorageHook,
+    LanceScan, Snapshot,
+};
 
 #[derive(Debug, Default)]
 pub(super) struct PhysicalCodec {
@@ -89,9 +95,19 @@ impl PhysicalExtensionCodec for PhysicalCodec {
                     .with_storage(self.scan_storage.clone()),
             ));
         }
+        if buf.starts_with(GUARDED_DELETE_MAGIC) {
+            if !inputs.is_empty() {
+                return Err(invalid("Scoped DELETE cannot have inputs"));
+            }
+            let (snapshot, scope, delete): (Snapshot, String, ScopedDelete) =
+                decode(GUARDED_DELETE_MAGIC, buf)?;
+            return Ok(Arc::new(
+                LanceMutation::new(snapshot, MutationKind::ScopedDelete(delete), None)?
+                    .with_storage(Some(scope), self.scan_storage.clone())?,
+            ));
+        }
         let guarded = buf.starts_with(GUARDED_APPEND_MAGIC);
         if guarded || buf.starts_with(SCOPED_APPEND_MAGIC) {
-            use crate::mutation::{LanceMutation, MutationKind};
             let tag = if guarded {
                 GUARDED_APPEND_MAGIC
             } else {
@@ -106,11 +122,10 @@ impl PhysicalExtensionCodec for PhysicalCodec {
             };
             return Ok(Arc::new(
                 LanceMutation::new(snapshot, MutationKind::Insert, Some(input.clone()))?
-                    .with_append_storage(Some(scope), self.scan_storage.clone())?,
+                    .with_storage(Some(scope), self.scan_storage.clone())?,
             ));
         }
         if let Some(payload) = buf.strip_prefix(MUTATION_MAGIC) {
-            use crate::mutation::{LanceMutation, MutationKind};
             use datafusion_proto::bytes::Serializeable;
             let payload: MutationPayload = serde_json::from_slice(payload).map_err(external)?;
             if payload.snapshot.append_creation.is_some() {
@@ -128,7 +143,7 @@ impl PhysicalExtensionCodec for PhysicalCodec {
             // Deny at execution so Ballista reports the error as a task failure.
             return Ok(Arc::new(
                 LanceMutation::new(payload.snapshot, kind, inputs.first().cloned())?
-                    .with_append_storage(None, self.scan_storage.clone())?,
+                    .with_storage(None, self.scan_storage.clone())?,
             ));
         }
         let (payload, scope): (ScanPayload, Option<String>) = if buf.starts_with(SCOPED_MAGIC) {
@@ -155,22 +170,27 @@ impl PhysicalExtensionCodec for PhysicalCodec {
                 Some(scope) => encode(SCOPED_FTS_MAGIC, &(&fts.table, &fts.projection, scope), buf),
                 None => encode(FTS_MAGIC, &(&fts.table, &fts.projection), buf),
             }
-        } else if let Some(mutation) = node.downcast_ref::<crate::mutation::LanceMutation>() {
+        } else if let Some(mutation) = node.downcast_ref::<LanceMutation>() {
             use datafusion_proto::bytes::Serializeable;
-            if let Some(scope) = &mutation.append_scope {
-                let tag = if mutation.snapshot.append_creation.is_some() {
-                    GUARDED_APPEND_MAGIC
-                } else {
-                    SCOPED_APPEND_MAGIC
-                };
-                return encode(tag, &(&mutation.snapshot, scope), buf);
-            }
-            if mutation.snapshot.append_creation.is_some() {
-                return Err(invalid("Guarded append requires scoped storage"));
-            }
-            let predicate = match &mutation.kind {
-                crate::mutation::MutationKind::Insert => None,
-                crate::mutation::MutationKind::Delete(expr) => Some(expr.to_bytes()?.to_vec()),
+            let predicate = match (&mutation.kind, &mutation.storage_scope) {
+                (MutationKind::ScopedDelete(delete), Some(scope)) => {
+                    return encode(
+                        GUARDED_DELETE_MAGIC,
+                        &(&mutation.snapshot, scope, delete),
+                        buf,
+                    );
+                }
+                (MutationKind::Insert, Some(scope)) => {
+                    let tag = if mutation.snapshot.append_creation.is_some() {
+                        GUARDED_APPEND_MAGIC
+                    } else {
+                        SCOPED_APPEND_MAGIC
+                    };
+                    return encode(tag, &(&mutation.snapshot, scope), buf);
+                }
+                (MutationKind::Insert, None) if mutation.snapshot.append_creation.is_none() => None,
+                (MutationKind::Delete(expr), None) => Some(expr.to_bytes()?.to_vec()),
+                _ => return Err(invalid("Mutation and storage binding do not match")),
             };
             buf.extend_from_slice(MUTATION_MAGIC);
             serde_json::to_writer(

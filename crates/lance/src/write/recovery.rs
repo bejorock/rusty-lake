@@ -17,6 +17,8 @@ pub enum WriteKind {
     Index,
     Catalog,
     Compaction,
+    /// Filtered delete with explicit warehouse storage and a typed commit marker.
+    ScopedDelete,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -79,6 +81,9 @@ pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option
         .and_then(crate::LanceProvider::as_table)
         .or_else(|| provider.downcast_ref::<LanceTable>())
         .ok_or_else(|| invalid("Write target is not a Lance table"))?;
+    if table.scoped_delete.is_some() {
+        return Err(invalid("Prepared scoped DELETE cannot use ambient storage"));
+    }
     let mut table = table.clone();
     table.snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
     table.snapshot.fixed_mutation_id = true;
@@ -121,6 +126,9 @@ pub enum WriteResolution {
 /// Positive proof only; foreign commits, missing history and replacement tables
 /// do not authorize a new write. Fences use a separate property, never a result ID.
 pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
+    if intent.kind == WriteKind::ScopedDelete {
+        return Err(invalid("Scoped DELETE requires bound warehouse recovery"));
+    }
     crate::validate_uri(&intent.uri)?;
     // Legacy index actions had no identity; never invent recovery evidence.
     if intent.mutation_id.is_empty() {
@@ -140,6 +148,14 @@ pub(crate) async fn resolve_scoped_append(
     intent: &WriteIntent,
 ) -> Result<Option<u64>> {
     scoped_commit(ds, intent, Evidence::Append).await
+}
+
+pub(crate) async fn resolve_scoped_delete(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    predicate: &str,
+) -> Result<Option<u64>> {
+    scoped_commit(ds, intent, Evidence::Delete(predicate)).await
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +221,7 @@ async fn scoped_commit(
 enum Evidence<'a> {
     Stock,
     Append,
+    Delete(&'a str),
     Catalog(ScopedCatalogOperation, &'a str),
 }
 
@@ -237,13 +254,19 @@ async fn resolve_loaded_write(
     let Some(properties) = tx.transaction_properties else {
         return Ok(WriteResolution::Unresolved);
     };
-    if tx.read_version != intent.read_version
-        || (matches!(evidence, Evidence::Append)
-            && !matches!(
-                &tx.operation,
-                lance_table::transaction::Operation::Append { .. }
-            ))
-    {
+    use lance_table::transaction::Operation;
+    let matches_operation = match evidence {
+        Evidence::Append => matches!(&tx.operation, Operation::Append { .. }),
+        Evidence::Delete(predicate) => {
+            matches!(&tx.operation, Operation::Delete { .. })
+                && properties
+                    .get(crate::mutation::SCOPED_DELETE_PROPERTY)
+                    .map(String::as_str)
+                    == Some(predicate)
+        }
+        _ => true,
+    };
+    if tx.read_version != intent.read_version || !matches_operation {
         return Ok(WriteResolution::Unresolved);
     }
     if properties.get("erica.fenced_mutation_id") == Some(&intent.mutation_id)
@@ -252,11 +275,10 @@ async fn resolve_loaded_write(
         return Ok(WriteResolution::Fenced);
     }
     if intent.kind == WriteKind::Catalog {
-        use lance_table::transaction::Operation;
         let catalog_operation = (matches!(&tx.operation, Operation::Overwrite { .. })
             && match evidence {
                 Evidence::Stock => true,
-                Evidence::Append => false,
+                Evidence::Append | Evidence::Delete(_) => false,
                 Evidence::Catalog(operation, marker) => {
                     properties.get(operation.property()).map(String::as_str) == Some(marker)
                         && (matches!(operation, ScopedCatalogOperation::TableCreation)

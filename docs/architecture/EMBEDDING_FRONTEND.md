@@ -75,7 +75,7 @@ Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepa
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-When opened, a journal can confirm a pending append or a table, namespace, or view creation or deletion by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A deletion also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
+When opened, a journal can confirm a pending append, filtered `DELETE`, or a table, namespace, or view creation or drop by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A drop also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
 
 ### Opt in to write-journal inspection
 
@@ -108,7 +108,15 @@ A session without a matching journal stays read-only. Each ancestor requires own
 
 Matching `erica-request-id` retries by the same authorized principal return the recorded row count without appending again. `INSERT … SELECT` retries check current source access without running the query again. Request IDs are independent across warehouse journals. Use only one active writer frontend per warehouse and do not mutate its catalog or data out of band while serving writes. Nonliteral `VALUES` and prepared updates remain disabled. These insert options do not enable bulk ingestion.
 
-### Opt in to namespace creation
+### Opt in to filtered row deletion
+
+`config.with_delete()` enables statement updates such as `DELETE FROM erica.public.orders WHERE id = 42`. It is off by default and requires a bound local journal. The caller needs ownership or `DELETE` (`ScopedReadAccess::with_delete`) on that table and ownership or `USAGE` on each ancestor. `DELETE` does not grant `SELECT`. Each worker must independently authorize the scope and dataset with `ScanStorageResolver::resolve_delete`; allowing reads or appends does not authorize deletion. Use the same revision on the frontend, scheduler, and workers.
+
+Filter one native table using unqualified columns, comparisons with numeric, string, or boolean literals, and `IS [NOT] NULL`. Combine filters with `AND`, `OR`, `NOT`, and parentheses. Views, missing `WHERE`, aliases, joins, subqueries, SQL functions, parameters, and `RETURNING` are not supported in this scoped mode.
+
+Supply an `erica-request-id` UUID on the first attempt and reuse it with the exact statement on retry. The current authorized caller gets the recorded count, including zero, without running the predicate again. The worker deletes against one pinned dataset version and publishes only its next version. This is logical row deletion, not physical data erasure. Use one active writer frontend per warehouse and do not mutate its catalog or data out of band. Keep a frontend that understands scoped `DELETE` records when reopening that journal.
+
+## Opt in to namespace creation
 
 `config.with_create_namespace()` enables native `CREATE NAMESPACE inventory` and `CREATE NAMESPACE inventory.analytics` through Flight SQL statement updates. Each session needs a bound journal. For a root-level namespace, the host must include `ScopedReadAccess::with_create_root_namespace()` in the caller's current grants. This does not grant access to other namespaces. For a child namespace, ownership or `USAGE` is required along the parent path and ownership or `CREATE` is required on the immediate parent. The caller owns the new namespace. `IF NOT EXISTS` also requires ownership if the namespace exists.
 

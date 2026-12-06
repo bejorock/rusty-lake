@@ -8,11 +8,16 @@ use datafusion::{
     logical_expr::LogicalPlan,
     prelude::SessionContext,
     sql::{
-        parser::{DFParser, Statement},
+        parser::{DFParser, DFParserBuilder, Statement},
         planner::object_name_to_table_reference,
-        sqlparser::ast::{
-            Expr, Ident, ObjectName, Query, SetExpr, Statement as Ast, TableFactor, TableObject,
-            UnaryOperator, Value, Visit, Visitor,
+        sqlparser::{
+            ast::{
+                BinaryOperator, Expr, FromTable, Ident, ObjectName, Query, SetExpr,
+                Statement as Ast, TableFactor, TableObject, UnaryOperator, Value, Visit, Visitor,
+            },
+            dialect::GenericDialect,
+            keywords::Keyword,
+            tokenizer::{Token, Tokenizer},
         },
     },
 };
@@ -76,6 +81,121 @@ pub(crate) fn mutation_statement(sql: &str) -> Result<Statement, Status> {
     }
     crate::catalog::names::adapt(&mut statement).map_err(invalid)?;
     Ok(statement)
+}
+
+pub(crate) struct ScopedDelete {
+    pub(crate) path: lance::ObjectPath,
+    pub(crate) predicate: String,
+}
+
+/// Scoped DELETE has no second relation or richer expressions to resolve.
+/// Return the exact canonical predicate also used when verifying commit evidence.
+pub(crate) fn scoped_delete_statement(sql: &str) -> Result<Option<ScopedDelete>, Status> {
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize_with_location()
+        .map_err(invalid)?;
+    let first = tokens
+        .iter()
+        .map(|t| &t.token)
+        .find(|token| !matches!(token, Token::Whitespace(_) | Token::SemiColon));
+    if !matches!(first, Some(Token::Word(word)) if word.keyword == Keyword::DELETE) {
+        return Ok(None);
+    }
+    // Bound untrusted predicate work before building and walking a SQL AST.
+    if sql.len() > 16 * 1024 || tokens.len() > 1024 {
+        return Err(Status::invalid_argument(
+            "Scoped DELETE statement is too large",
+        ));
+    }
+    let invalid_delete = || {
+        Status::invalid_argument(
+        "Scoped DELETE requires one native table and a WHERE filter using column/literal comparisons or null checks",
+    )
+    };
+    let statements = DFParserBuilder::new(tokens)
+        .build()
+        .and_then(|mut parser| parser.parse_statements())
+        .map_err(invalid)?;
+    let Some(Statement::Statement(ast)) = statements.front() else {
+        return Err(invalid_delete());
+    };
+    let Ast::Delete(delete) = ast.as_ref() else {
+        return Err(invalid_delete());
+    };
+    let (FromTable::WithFromKeyword(from), Some(predicate)) = (&delete.from, &delete.selection)
+    else {
+        return Err(invalid_delete());
+    };
+    let [table] = from.as_slice() else {
+        return Err(invalid_delete());
+    };
+    let TableFactor::Table { name, .. } = &table.relation else {
+        return Err(invalid_delete());
+    };
+    if statements.len() != 1 || !delete_filter(predicate) {
+        return Err(invalid_delete());
+    }
+    let predicate = predicate.to_string();
+    if DFParser::parse_sql(&format!("DELETE FROM {name} WHERE {predicate}")).map_err(invalid)?
+        != statements
+    {
+        return Err(invalid_delete());
+    }
+    Ok(Some(ScopedDelete {
+        path: lance::object_path(name).map_err(invalid)?,
+        predicate,
+    }))
+}
+
+fn delete_filter(expr: &Expr) -> bool {
+    fn is_column(expr: &Expr) -> bool {
+        match expr {
+            Expr::Identifier(_) => true,
+            Expr::Nested(inner) => is_column(inner),
+            _ => false,
+        }
+    }
+    fn is_literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::Value(val) => matches!(
+                val.value,
+                Value::Number(..) | Value::SingleQuotedString(_) | Value::Boolean(_)
+            ),
+            Expr::Nested(inner) => is_literal(inner),
+            Expr::UnaryOp {
+                op: UnaryOperator::Plus | UnaryOperator::Minus,
+                expr,
+            } => {
+                matches!(expr.as_ref(), Expr::Value(val) if matches!(val.value, Value::Number(..)))
+            }
+            _ => false,
+        }
+    }
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And | BinaryOperator::Or,
+            right,
+        } => delete_filter(left) && delete_filter(right),
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq,
+            right,
+        } => (is_column(left) && is_literal(right)) || (is_literal(left) && is_column(right)),
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: inner,
+        } => delete_filter(inner),
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => is_column(inner),
+        _ => false,
+    }
 }
 
 /// Classify scoped inserts before setting up any catalog. The SELECT branch

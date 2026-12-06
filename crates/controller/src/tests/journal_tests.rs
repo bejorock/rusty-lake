@@ -215,6 +215,196 @@ async fn scoped_restart_recognizes_only_the_bound_tables_real_append() -> anyhow
 }
 
 #[tokio::test]
+async fn scoped_delete_requires_its_own_worker_permission_and_recovers_exact_commit(
+) -> anyhow::Result<()> {
+    use datafusion::{arrow::array::UInt64Array, physical_plan::collect};
+    use lance::{ScanStorage, ScanStorageResolver};
+    use tonic::Code;
+
+    struct Worker {
+        scope: &'static str,
+        uri: String,
+        allow_delete: bool,
+    }
+    #[tonic::async_trait]
+    impl ScanStorageResolver for Worker {
+        async fn resolve(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+            (self.scope == scope && self.uri == uri).then_some(ScanStorage::Local)
+        }
+        async fn resolve_append(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+            self.resolve(scope, uri).await
+        }
+        async fn resolve_delete(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+            if self.allow_delete {
+                self.resolve(scope, uri).await
+            } else {
+                None
+            }
+        }
+    }
+    let (dir, publisher) = fixture().await;
+    let ctx = session(&publisher).await;
+    let (seed, _) = prepared(&publisher, "INSERT INTO docs VALUES (1),(2)").await;
+    ctx.execute_logical_plan(seed).await?.collect().await?;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let journal_path = dir.path().join("delete-state");
+    let open = || {
+        Journal::open_scoped(
+            &journal_path,
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let docs = ["erica", "public", "docs"].map(String::from);
+    let other = ["erica", "public", "other"].map(String::from);
+    let (plan, intent) = snapshot.prepare_delete(&docs, "id = 1").await?;
+    let (_, mut unrelated_intent) = snapshot.prepare_delete(&other, "id = 1").await?;
+    let (other_append, append_intent) = prepared(&publisher, "INSERT INTO other VALUES (1)").await;
+    // An ordinary append at the exact slot with this ID is not DELETE evidence.
+    unrelated_intent
+        .mutation_id
+        .clone_from(&append_intent.mutation_id);
+    let owner = uuid::Uuid::new_v4().to_string();
+    let request = || Some(uuid::Uuid::new_v4().to_string());
+    let journal = open()?;
+    let admitted = journal.begin_request(
+        lance::ledger_key(&docs),
+        "DELETE FROM erica.public.docs WHERE id = 1",
+        intent.clone(),
+        request(),
+        Some(owner.clone()),
+    )?;
+    let unrelated = journal.begin_request(
+        lance::ledger_key(&other),
+        "DELETE FROM erica.public.other WHERE id = 1",
+        unrelated_intent,
+        request(),
+        Some(owner),
+    )?;
+    assert_eq!(
+        journal.recover(&admitted.id).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert!(
+        lance::fence_write(&intent).await.is_err(),
+        "ambient fencing accepted scoped DELETE"
+    );
+    let LogicalPlan::Dml(plan) = codec_roundtrip(plan) else {
+        anyhow::bail!("expected a DELETE plan");
+    };
+    let physical = source_as_provider(&plan.target)?
+        .delete_from(&ctx.state(), Vec::new())
+        .await?;
+    let mut payload = Vec::new();
+    lance::physical_codec().try_encode(physical, &mut payload)?;
+    let codec = |scope, allow_delete| {
+        lance::physical_codec_for_executor(
+            None,
+            Some(Arc::new(Worker {
+                scope,
+                uri: intent.uri.clone(),
+                allow_delete,
+            })),
+        )
+    };
+    for denied in [
+        lance::physical_codec(),
+        codec("scoped", false),
+        codec("foreign", true),
+    ] {
+        let task = ctx.task_ctx();
+        let error = collect(denied.try_decode(&payload, &[], &task)?, task)
+            .await
+            .expect_err(
+                "DELETE storage authorization fell back to read, append, or ambient storage",
+            );
+        assert!(
+            error.to_string().contains("Lance delete storage denied"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        snapshot.prepare_append(&docs).await?.1.read_version,
+        intent.read_version
+    );
+    let task = ctx.task_ctx();
+    let worker = codec("scoped", true);
+    for _ in 0..2 {
+        let rows = collect(worker.try_decode(&payload, &[], &task)?, task.clone()).await?;
+        let count = rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 1);
+    }
+    ctx.execute_logical_plan(other_append)
+        .await?
+        .collect()
+        .await?;
+    let version = snapshot.prepare_append(&docs).await?.1.read_version;
+    assert_eq!(version, intent.read_version + 1);
+    assert_eq!(
+        snapshot.committed_delete(&docs, "id = 1", &intent).await?,
+        Some(1)
+    );
+    assert_eq!(
+        snapshot.committed_delete(&docs, "id = 2", &intent).await?,
+        None
+    );
+    assert_eq!(snapshot.committed_append(&docs, &intent).await?, None);
+    drop(journal);
+    let reopened = open()?;
+    reopened.reconcile(None).await?;
+    assert_eq!(reopened.recover(&admitted.id).await?.rows, Some(1));
+    assert_eq!(
+        reopened.recover(&unrelated.id).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        snapshot.prepare_append(&docs).await?.1.read_version,
+        version
+    );
+
+    // Same location, schema, and read version, but a different creation UUID.
+    // A stale worker plan must not adopt the new dataset or its result history.
+    let original = intent.uri.strip_prefix("file://").unwrap_or(&intent.uri);
+    let replacement = append_intent
+        .uri
+        .strip_prefix("file://")
+        .unwrap_or(&append_intent.uri);
+    std::fs::rename(original, dir.path().join("old-docs"))?;
+    std::fs::rename(replacement, original)?;
+    assert_eq!(
+        snapshot.prepare_append(&docs).await?.1.read_version,
+        intent.read_version
+    );
+    let error = collect(worker.try_decode(&payload, &[], &task)?, task)
+        .await
+        .expect_err("scoped DELETE accepted a replacement dataset");
+    assert!(
+        error
+            .to_string()
+            .contains("Scoped delete target was replaced"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot.committed_delete(&docs, "id = 1", &intent).await?,
+        None
+    );
+    assert_eq!(
+        snapshot.prepare_append(&docs).await?.1.read_version,
+        intent.read_version
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_manual_proof_only_records_the_requested_commit() -> anyhow::Result<()> {
     let (dir, publisher) = fixture().await;
     let catalog = Arc::new(

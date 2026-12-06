@@ -112,6 +112,7 @@ pub struct ScopedReadConfig {
     recover_write_operations: bool,
     insert_values: bool,
     insert_select: bool,
+    delete: bool,
     create_namespace: bool,
     drop_namespace: bool,
     create_table: bool,
@@ -169,6 +170,7 @@ impl ScopedReadConfig {
             recover_write_operations: false,
             insert_values: false,
             insert_select: false,
+            delete: false,
             create_namespace: false,
             drop_namespace: false,
             create_table: false,
@@ -246,6 +248,14 @@ impl ScopedReadConfig {
     /// on the destination (or ownership), and a worker resolver for both.
     pub fn with_insert_select(mut self) -> Self {
         self.insert_select = true;
+        self
+    }
+
+    /// Allow filtered DELETE against one native table in the bound warehouse.
+    /// Requires a local journal, current DELETE rights or ownership (and
+    /// ancestor USAGE), a request UUID, and separate worker delete storage.
+    pub fn with_delete(mut self) -> Self {
+        self.delete = true;
         self
     }
 
@@ -416,6 +426,10 @@ impl FrontendServer {
             "Scoped inserts require a local write journal"
         );
         ensure!(
+            !config.delete || has_journal_source,
+            "Scoped DELETE requires a local write journal"
+        );
+        ensure!(
             !config.create_namespace || has_journal_source,
             "Scoped namespace creation requires a local write journal"
         );
@@ -468,6 +482,7 @@ impl FrontendServer {
         frontend.service.scoped_recover_write_operations = config.recover_write_operations;
         frontend.service.scoped_insert_values = config.insert_values;
         frontend.service.scoped_insert_select = config.insert_select;
+        frontend.service.scoped_delete = config.delete;
         frontend.service.scoped_create_namespace = config.create_namespace;
         frontend.service.scoped_drop_namespace = config.drop_namespace;
         frontend.service.scoped_create_table = config.create_table;

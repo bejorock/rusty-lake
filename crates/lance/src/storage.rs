@@ -4,7 +4,7 @@ use datafusion::common::Result;
 use lance_sdk::dataset::builder::DatasetBuilder;
 use object_store::aws::AwsCredentialProvider;
 
-/// Worker-local configuration for an authorized dataset scan or append. This
+/// Worker-local configuration for an authorized dataset read or mutation. This
 /// value is never serialized or formatted as part of a query plan.
 pub enum ScanStorage {
     Local,
@@ -29,6 +29,11 @@ pub trait ScanStorageResolver: Send + Sync + 'static {
     /// Authorize an append independently of reads. Resolvers that only grant
     /// scans deny all appends by default.
     async fn resolve_append(&self, _scope: &str, _dataset_uri: &str) -> Option<ScanStorage> {
+        None
+    }
+
+    /// Authorize a filtered delete independently of reads and appends.
+    async fn resolve_delete(&self, _scope: &str, _dataset_uri: &str) -> Option<ScanStorage> {
         None
     }
 }
@@ -71,6 +76,10 @@ impl ScanStorageHook {
 
     pub(crate) async fn resolve_append(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
         self.0.resolve_append(scope, uri).await
+    }
+
+    pub(crate) async fn resolve_delete(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        self.0.resolve_delete(scope, uri).await
     }
 }
 
