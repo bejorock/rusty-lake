@@ -75,6 +75,10 @@ fn write_property(raw: Option<&str>, key: &str, identity: NamespaceIdentity) -> 
     serde_json::to_string(&properties).map_err(external)
 }
 
+pub(super) fn read_namespace(raw: Option<&str>) -> Result<Option<NamespaceIdentity>> {
+    read(raw, PROPERTY)
+}
+
 pub(super) fn write(raw: Option<&str>, identity: NamespaceIdentity) -> Result<String> {
     write_property(raw, PROPERTY, identity)
 }
@@ -106,7 +110,7 @@ pub(super) fn namespaces(
     for row in 0..batch.num_rows() {
         if kinds.value(row) == "namespace" {
             let path = views::namespace_path(ids.value(row));
-            let identity = read(views::text(metadata, row), PROPERTY)?;
+            let identity = read_namespace(views::text(metadata, row))?;
             if identity.is_some_and(|identity| !identities.insert(identity.id))
                 || namespaces.insert(path, identity).is_some()
             {

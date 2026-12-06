@@ -1,6 +1,7 @@
 //! One-host durable intent ledger. Atomic replacement + fsync before submission.
 //! This does not elect an owner across independent hosts. Explicit offline write
 //! recovery can occupy a worker's fixed manifest slot with a durable fence.
+use crate::{authorization::Resource, catalog::management};
 use lance::{NamespaceIdentity, ObjectPath, RelationKind};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,6 +28,8 @@ pub(crate) struct Operation {
     pub dropped_view: Option<NamespaceIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_table: Option<NamespaceIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_namespace: Option<NamespaceIdentity>,
     pub state: String,
     pub rows: Option<i64>,
 }
@@ -51,46 +54,62 @@ impl Operation {
         Ok(())
     }
 
-    fn dropped_relation(&self) -> Option<DroppedRelation> {
-        match (self.dropped_view, self.dropped_table) {
-            (Some(identity), None) => Some(DroppedRelation::View(identity)),
-            (None, Some(identity)) => Some(DroppedRelation::Table(identity)),
+    fn dropped_object(&self) -> Option<DroppedObject> {
+        match (
+            self.dropped_view,
+            self.dropped_table,
+            self.dropped_namespace,
+        ) {
+            (Some(identity), None, None) => Some(DroppedObject::View(identity)),
+            (None, Some(identity), None) => Some(DroppedObject::Table(identity)),
+            (None, None, Some(identity)) => Some(DroppedObject::Namespace(identity)),
             _ => None,
         }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum DroppedRelation {
+pub(crate) enum DroppedObject {
     View(NamespaceIdentity),
     Table(NamespaceIdentity),
+    Namespace(NamespaceIdentity),
 }
 
-impl DroppedRelation {
-    pub(crate) fn new(kind: RelationKind, identity: NamespaceIdentity) -> Self {
-        match kind {
-            RelationKind::View => Self::View(identity),
-            RelationKind::Table => Self::Table(identity),
+impl DroppedObject {
+    pub(crate) fn new(resource: Resource, identity: NamespaceIdentity) -> Self {
+        match resource {
+            Resource::Relation(RelationKind::View) => Self::View(identity),
+            Resource::Relation(RelationKind::Table) => Self::Table(identity),
+            Resource::Namespace => Self::Namespace(identity),
         }
     }
 
-    fn kind(self) -> RelationKind {
+    fn resource(self) -> Resource {
         match self {
-            Self::View(_) => RelationKind::View,
-            Self::Table(_) => RelationKind::Table,
+            Self::View(_) => Resource::Relation(RelationKind::View),
+            Self::Table(_) => Resource::Relation(RelationKind::Table),
+            Self::Namespace(_) => Resource::Namespace,
         }
     }
 
     pub(crate) fn identity(self) -> NamespaceIdentity {
         match self {
-            Self::View(identity) | Self::Table(identity) => identity,
+            Self::View(identity) | Self::Table(identity) | Self::Namespace(identity) => identity,
         }
     }
 
     fn bound_path(self, key: &Key, sql: &str) -> Option<ObjectPath> {
-        let (_, path) =
-            crate::catalog::management::drop_relation_statement(sql, |kind| kind == self.kind())
-                .ok()??;
+        let path = match self.resource() {
+            Resource::Relation(expected) => {
+                let (_, path) =
+                    management::drop_relation_statement(sql, |kind| kind == expected).ok()??;
+                path
+            }
+            Resource::Namespace => {
+                let change = management::namespace_change(sql).ok()??;
+                management::drop_namespace_path(change).ok()?
+            }
+        };
         (lance::ledger_key(&path) == *key).then_some(path)
     }
 }
@@ -307,7 +326,10 @@ impl Journal {
                     || uuid::Uuid::parse_str(&op.intent.mutation_id).is_ok(),
                 "Invalid mutation identity"
             );
-            if op.dropped_view.is_some() || op.dropped_table.is_some() {
+            if op.dropped_view.is_some()
+                || op.dropped_table.is_some()
+                || op.dropped_namespace.is_some()
+            {
                 anyhow::ensure!(
                     scoped.is_some()
                         && op.intent.kind == lance::WriteKind::Catalog
@@ -320,14 +342,14 @@ impl Journal {
                             .as_deref()
                             .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
                         && op
-                            .dropped_relation()
+                            .dropped_object()
                             .and_then(|drop| drop.bound_path(&op.key, &op.sql))
                             .is_some()
                         && matches!(
                             (op.state.as_str(), op.rows),
                             ("pending", None) | ("committed", Some(0))
                         ),
-                    "Invalid scoped relation drop record"
+                    "Invalid scoped drop record"
                 );
             }
         }
@@ -431,14 +453,14 @@ impl Journal {
         self.begin_bound_request(key, sql, intent, request_id, owner, None)
     }
 
-    pub(crate) fn begin_relation_drop(
+    pub(crate) fn begin_object_drop(
         &self,
         key: Key,
         sql: &str,
         intent: lance::WriteIntent,
         request_id: &str,
         owner: &str,
-        original: DroppedRelation,
+        original: DroppedObject,
     ) -> Result<Operation, Status> {
         if self.scoped.is_none() {
             return Err(Status::permission_denied("No bound warehouse journal"));
@@ -448,7 +470,7 @@ impl Journal {
             || uuid::Uuid::parse_str(request_id).is_err()
             || uuid::Uuid::parse_str(owner).is_err()
         {
-            return Err(error("Invalid scoped relation drop intent"));
+            return Err(error("Invalid scoped drop intent"));
         }
         self.begin_bound_request(
             key,
@@ -462,14 +484,14 @@ impl Journal {
 
     /// Check request ownership and its exact statement without reconciling or
     /// examining the current destination. Only an admitted drop can be replayed.
-    pub(crate) fn relation_drop_request(
+    pub(crate) fn object_drop_request(
         &self,
         request_id: &str,
         key: &Key,
         sql: &str,
         owner: &str,
-        kind: RelationKind,
-    ) -> Result<Option<(String, DroppedRelation)>, Status> {
+        resource: Resource,
+    ) -> Result<Option<(String, DroppedObject)>, Status> {
         if self.scoped.is_none() {
             return Err(Status::permission_denied("No bound warehouse journal"));
         }
@@ -487,11 +509,9 @@ impl Journal {
         };
         op.check_request(sql, Some(key), Some(owner))?;
         let original = op
-            .dropped_relation()
-            .filter(|drop| drop.kind() == kind)
-            .ok_or_else(|| {
-                Status::failed_precondition("Missing original relation drop identity")
-            })?;
+            .dropped_object()
+            .filter(|drop| drop.resource() == resource)
+            .ok_or_else(|| Status::failed_precondition("Missing original drop identity"))?;
         Ok(Some((op.id.clone(), original)))
     }
 
@@ -502,7 +522,7 @@ impl Journal {
         intent: lance::WriteIntent,
         request_id: Option<String>,
         owner: Option<String>,
-        dropped_relation: Option<DroppedRelation>,
+        dropped_object: Option<DroppedObject>,
     ) -> Result<Operation, Status> {
         let mut state = self.state.lock().map_err(error)?;
         if state.poisoned {
@@ -534,12 +554,16 @@ impl Journal {
             key,
             sql: sql.into(),
             intent,
-            dropped_view: match dropped_relation {
-                Some(DroppedRelation::View(identity)) => Some(identity),
+            dropped_view: match dropped_object {
+                Some(DroppedObject::View(identity)) => Some(identity),
                 _ => None,
             },
-            dropped_table: match dropped_relation {
-                Some(DroppedRelation::Table(identity)) => Some(identity),
+            dropped_table: match dropped_object {
+                Some(DroppedObject::Table(identity)) => Some(identity),
+                _ => None,
+            },
+            dropped_namespace: match dropped_object {
+                Some(DroppedObject::Namespace(identity)) => Some(identity),
                 _ => None,
             },
             state: "pending".into(),
@@ -768,17 +792,22 @@ async fn scoped_committed_rows(
     op: &Operation,
 ) -> Option<u64> {
     let [catalog, schema, table] = &op.key;
-    let outcome = if let Some(original) = op.dropped_relation() {
+    let outcome = if let Some(original) = op.dropped_object() {
         let path = original.bound_path(&op.key, &op.sql)?;
         match original {
-            DroppedRelation::View(identity) => {
+            DroppedObject::View(identity) => {
                 snapshot
                     .committed_view_drop(&path, identity, &op.intent)
                     .await
             }
-            DroppedRelation::Table(identity) => {
+            DroppedObject::Table(identity) => {
                 snapshot
                     .committed_table_drop(&path, identity, &op.intent)
+                    .await
+            }
+            DroppedObject::Namespace(identity) => {
+                snapshot
+                    .committed_namespace_drop(&path, identity, &op.intent)
                     .await
             }
         }

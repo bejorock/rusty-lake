@@ -10,10 +10,10 @@ mod ingest;
 mod insert_sources;
 mod metadata;
 mod namespace_preview;
+mod object_drop;
 #[cfg(test)]
 mod protected_recovery_tests;
 mod relation_access;
-mod relation_drop;
 mod scoped_write;
 mod session;
 mod status;
@@ -53,6 +53,7 @@ pub(crate) struct SqlService {
     pub(crate) scoped_insert_values: bool,
     pub(crate) scoped_insert_select: bool,
     pub(crate) scoped_create_namespace: bool,
+    pub(crate) scoped_drop_namespace: bool,
     pub(crate) scoped_create_table: bool,
     pub(crate) scoped_create_view: bool,
     pub(crate) scoped_drop_view: bool,
@@ -75,6 +76,7 @@ impl SqlService {
             scoped_insert_values: false,
             scoped_insert_select: false,
             scoped_create_namespace: false,
+            scoped_drop_namespace: false,
             scoped_create_table: false,
             scoped_create_view: false,
             scoped_drop_view: false,

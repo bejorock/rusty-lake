@@ -176,6 +176,32 @@ impl ScopedCatalogSnapshot {
         self.prepare_catalog_change(&change, Some(expected)).await
     }
 
+    /// Prepare deletion of exactly this owned, empty namespace. Check its
+    /// complete pinned manifest, never a caller's filtered catalog view.
+    pub async fn prepare_drop_namespace(
+        &self,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<WriteIntent> {
+        let change = self.owned_namespace_drop(path, expected)?;
+        self.prepare_catalog_change(&change, Some(expected)).await
+    }
+
+    fn owned_namespace_drop(
+        &self,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<CatalogChange> {
+        if path.is_empty() || self.ownership.namespaces.get(path) != Some(&Some(expected)) {
+            return Err(invalid("Expected the original owned namespace"));
+        }
+        Ok(CatalogChange::DropNamespace {
+            path: path.to_vec(),
+            if_exists: false,
+            database: false,
+        })
+    }
+
     fn owned_relation_drop(
         &self,
         kind: RelationKind,
@@ -316,8 +342,8 @@ impl ScopedCatalogSnapshot {
         path: &[String],
         expected: NamespaceIdentity,
     ) -> Result<u64> {
-        self.publish_relation_drop(RelationKind::View, intent, path, expected)
-            .await
+        let change = self.owned_relation_drop(RelationKind::View, path, expected)?;
+        self.publish_drop(intent, &change, expected).await
     }
 
     /// Unregister only this exact owned table in the pinned manifest slot.
@@ -328,24 +354,32 @@ impl ScopedCatalogSnapshot {
         path: &[String],
         expected: NamespaceIdentity,
     ) -> Result<u64> {
-        self.publish_relation_drop(RelationKind::Table, intent, path, expected)
-            .await
+        let change = self.owned_relation_drop(RelationKind::Table, path, expected)?;
+        self.publish_drop(intent, &change, expected).await
     }
 
-    async fn publish_relation_drop(
+    /// Remove only the original empty, owned namespace from the pinned manifest.
+    /// The snapshot and the publication slot both prevent deleting replacements.
+    pub async fn publish_drop_namespace(
         &self,
-        kind: RelationKind,
         intent: &WriteIntent,
         path: &[String],
         expected: NamespaceIdentity,
     ) -> Result<u64> {
-        let change = self.owned_relation_drop(kind, path, expected)?;
+        let change = self.owned_namespace_drop(path, expected)?;
+        self.publish_drop(intent, &change, expected).await
+    }
+
+    async fn publish_drop(
+        &self,
+        intent: &WriteIntent,
+        change: &CatalogChange,
+        expected: NamespaceIdentity,
+    ) -> Result<u64> {
         if !self.is_catalog_intent(intent) || self.version != intent.read_version {
-            return Err(invalid(
-                "Expected a relation drop for this catalog snapshot",
-            ));
+            return Err(invalid("Expected a drop for this catalog snapshot"));
         }
-        super::write::publish_scoped_relation_drop(&self.catalog, intent, &change, expected).await
+        super::write::publish_scoped_drop(&self.catalog, intent, change, expected).await
     }
 
     /// Read-only recovery of an exact tagged catalog overwrite. Never opens
@@ -410,6 +444,23 @@ impl ScopedCatalogSnapshot {
         }
         self.committed_catalog_change(ScopedCatalogOperation::TableDrop(original), table, intent)
             .await
+    }
+
+    /// Read-only proof of the original namespace drop, never inferred from
+    /// absence or from the identity currently published under the same name.
+    pub async fn committed_namespace_drop(
+        &self,
+        namespace: &[String],
+        original: NamespaceIdentity,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        super::path::validate_namespace_path(namespace)?;
+        self.committed_catalog_change(
+            ScopedCatalogOperation::NamespaceDrop(original),
+            namespace,
+            intent,
+        )
+        .await
     }
 
     async fn committed_catalog_change(

@@ -113,6 +113,7 @@ pub struct ScopedReadConfig {
     insert_values: bool,
     insert_select: bool,
     create_namespace: bool,
+    drop_namespace: bool,
     create_table: bool,
     create_view: bool,
     drop_view: bool,
@@ -169,6 +170,7 @@ impl ScopedReadConfig {
             insert_values: false,
             insert_select: false,
             create_namespace: false,
+            drop_namespace: false,
             create_table: false,
             create_view: false,
             drop_view: false,
@@ -252,6 +254,14 @@ impl ScopedReadConfig {
     /// to create within the parent namespace. Does not enable any other DDL.
     pub fn with_create_namespace(mut self) -> Self {
         self.create_namespace = true;
+        self
+    }
+
+    /// Allow plain DROP NAMESPACE of one empty, owned namespace. Requires a
+    /// bound journal, ancestor USAGE, and an `erica-request-id` UUID. Hidden
+    /// occupants also block the drop; it never cascades or deletes files.
+    pub fn with_drop_namespace(mut self) -> Self {
+        self.drop_namespace = true;
         self
     }
 
@@ -410,6 +420,10 @@ impl FrontendServer {
             "Scoped namespace creation requires a local write journal"
         );
         ensure!(
+            !config.drop_namespace || has_journal_source,
+            "Scoped namespace deletion requires a local write journal"
+        );
+        ensure!(
             !config.create_view || has_journal_source,
             "Scoped view creation requires a local write journal"
         );
@@ -455,6 +469,7 @@ impl FrontendServer {
         frontend.service.scoped_insert_values = config.insert_values;
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_create_namespace = config.create_namespace;
+        frontend.service.scoped_drop_namespace = config.drop_namespace;
         frontend.service.scoped_create_table = config.create_table;
         frontend.service.scoped_create_view = config.create_view;
         frontend.service.scoped_drop_view = config.drop_view;

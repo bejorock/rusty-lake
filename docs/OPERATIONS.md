@@ -39,7 +39,7 @@ A matching committed retry returns the recorded outcome rather than writing agai
 
 When a write returns `UNKNOWN` or the connection drops, retain the original request UUID, exact statement or Arrow payload, destination, and account. If the response supplies `erica-operation-id`, save it for the operator; `erica-write-outcome: unknown` is not evidence that the write failed. If you never supplied a request UUID, do not issue the statement again to find out what happened. Inspect the ledger or ask the warehouse operator to reconcile it.
 
-Scoped [`DROP VIEW`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-view-deletion) and [`DROP TABLE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-table-deletion) require a client request UUID. Reuse it with the exact statement in the same warehouse. A retry confirms only the original deletion; it never drops a replacement or infers success from absence. Scoped `DROP TABLE` unregisters the table without removing its data files.
+Scoped [`DROP VIEW`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-view-deletion), [`DROP TABLE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-table-deletion), and [`DROP NAMESPACE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-namespace-deletion) require a client request UUID. Reuse it with the exact statement in the same warehouse. A retry confirms only the original deletion; it never drops a replacement or infers success from absence. `DROP TABLE` leaves its data files intact. `DROP NAMESPACE` only removes an empty namespace; it never cascades.
 
 ## Recover an interrupted write
 

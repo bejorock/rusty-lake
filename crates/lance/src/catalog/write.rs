@@ -7,8 +7,7 @@ use super::{change::change_rows, options::ScopedStorage, LanceCatalog};
 use crate::{
     external, invalid,
     recovery::{resolve_scoped_catalog, ScopedCatalogOperation},
-    storage_options, NamespaceIdentity, RelationKind, WriteIntent, WriteKind, WriteOptions,
-    WriteResolution,
+    storage_options, NamespaceIdentity, WriteIntent, WriteKind, WriteOptions, WriteResolution,
 };
 use datafusion::{
     arrow::{
@@ -84,7 +83,7 @@ pub(super) async fn publish_scoped_creation(
     publish(intent, change, reader, options, None, Some(catalog), None).await
 }
 
-pub(super) async fn publish_scoped_relation_drop(
+pub(super) async fn publish_scoped_drop(
     catalog: &LanceCatalog,
     intent: &WriteIntent,
     change: &CatalogChange,
@@ -118,16 +117,11 @@ async fn publish(
         (Some(_), CatalogChange::CreateOwnedNamespace { path, .. }, false, None) => {
             Some((ScopedCatalogOperation::NamespaceCreation, path.as_slice()))
         }
-        (Some(_), change, false, Some(identity)) => {
-            let (kind, path) = change
-                .scoped_drop()
-                .ok_or_else(|| invalid("Expected a scoped owned relation drop"))?;
-            let operation = match kind {
-                RelationKind::View => ScopedCatalogOperation::ViewDrop(identity),
-                RelationKind::Table => ScopedCatalogOperation::TableDrop(identity),
-            };
-            Some((operation, path))
-        }
+        (Some(_), change, false, Some(identity)) => Some(
+            change
+                .scoped_drop(identity)
+                .ok_or_else(|| invalid("Expected a plain scoped owned drop"))?,
+        ),
         (Some(_), change, false, None) => Some((
             ScopedCatalogOperation::ViewCreation,
             change

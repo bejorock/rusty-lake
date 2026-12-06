@@ -180,7 +180,8 @@ impl SqlService {
         let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
         let can_create_table = has_journal && self.scoped_create_table;
         let can_drop_table = has_journal && self.scoped_drop_table;
-        let can_create_namespace = has_journal && self.scoped_create_namespace;
+        let can_manage_namespaces =
+            has_journal && (self.scoped_create_namespace || self.scoped_drop_namespace);
         let can_manage_views = has_journal && (self.scoped_create_view || self.scoped_drop_view);
         let can_ingest = has_journal && self.app.max_upload_bytes > 0;
         let can_manage_access = caller.warehouse.is_some() && self.warehouse_access_admin.is_some();
@@ -191,7 +192,7 @@ impl SqlService {
                 && !(can_insert
                     || can_create_table
                     || can_drop_table
-                    || can_create_namespace
+                    || can_manage_namespaces
                     || can_manage_views
                     || can_ingest
                     || can_manage_access

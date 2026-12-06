@@ -1,7 +1,7 @@
 //! Admission of catalog mutations against the pinned manifest. Absence or
 //! existence in the manifest is never recovery evidence; only the validated
 //! rows and keep set produced here are published.
-use crate::{external, invalid, WriteIntent, WriteKind};
+use crate::{external, invalid, recovery::ScopedCatalogOperation, WriteIntent, WriteKind};
 use datafusion::{
     arrow::{
         array::{Array, StringArray},
@@ -98,17 +98,24 @@ impl CatalogChange {
         }
     }
 
-    pub(super) fn scoped_drop(&self) -> Option<(ownership::RelationKind, &[String])> {
-        use ownership::RelationKind;
+    pub(super) fn scoped_drop(
+        &self,
+        expected: NamespaceIdentity,
+    ) -> Option<(ScopedCatalogOperation, &[String])> {
         match self {
             Self::DropView {
                 path,
                 if_exists: false,
-            } if path.len() > 1 => Some((RelationKind::View, path)),
+            } if path.len() > 1 => Some((ScopedCatalogOperation::ViewDrop(expected), path)),
             Self::DropTable {
                 path,
                 if_exists: false,
-            } if path.len() > 1 => Some((RelationKind::Table, path)),
+            } if path.len() > 1 => Some((ScopedCatalogOperation::TableDrop(expected), path)),
+            Self::DropNamespace {
+                path,
+                if_exists: false,
+                database: false,
+            } if !path.is_empty() => Some((ScopedCatalogOperation::NamespaceDrop(expected), path)),
             _ => None,
         }
     }
@@ -124,10 +131,15 @@ pub(super) async fn change_rows(
     expected_drop: Option<NamespaceIdentity>,
 ) -> Result<Changes> {
     match (scoped, change, expected_drop) {
-        (true, CatalogChange::DropView { .. } | CatalogChange::DropTable { .. }, Some(_))
-            if change.scoped_drop().is_some() => {}
-        (true, CatalogChange::DropView { .. } | CatalogChange::DropTable { .. }, _)
-        | (_, _, Some(_)) => return Err(invalid("Expected a scoped owned relation drop")),
+        (true, _, Some(expected)) if change.scoped_drop(expected).is_some() => {}
+        (
+            true,
+            CatalogChange::DropView { .. }
+            | CatalogChange::DropTable { .. }
+            | CatalogChange::DropNamespace { .. },
+            _,
+        )
+        | (_, _, Some(_)) => return Err(invalid("Expected a plain scoped owned drop")),
         _ => {}
     }
     if intent.kind != WriteKind::Catalog {
@@ -399,9 +411,15 @@ pub(super) async fn change_rows(
         }
     }
     if let Some(expected) = expected_drop {
-        let row = existing.ok_or_else(|| invalid("Owned table identity changed"))?;
-        if ownership::read_table(views::text(metadata, row))? != Some(expected) {
-            return Err(invalid("Owned table identity changed"));
+        let row = existing.ok_or_else(|| invalid("Owned object identity changed"))?;
+        let raw = views::text(metadata, row);
+        let identity = if namespace {
+            ownership::read_namespace(raw)?
+        } else {
+            ownership::read_table(raw)?
+        };
+        if identity != Some(expected) {
+            return Err(invalid("Owned object identity changed"));
         }
     }
     if !create

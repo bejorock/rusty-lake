@@ -8,6 +8,19 @@ pub(crate) fn is_namespace_ddl(sql: &str) -> bool {
     !matches!(parse(sql), Ok(None))
 }
 
+pub(crate) fn plain_drop_path(change: CatalogChange) -> Result<lance::ObjectPath, Status> {
+    match change {
+        CatalogChange::DropNamespace {
+            path,
+            if_exists: false,
+            database: false,
+        } => Ok(path),
+        _ => Err(super::invalid(
+            "Scoped DROP NAMESPACE requires one plain namespace path",
+        )),
+    }
+}
+
 // sqlparser does not have a CREATE/DROP NAMESPACE AST. Parse just this
 // command's small grammar using the same SQL tokenizer and identifier parser.
 pub(crate) fn parse(sql: &str) -> Result<Option<CatalogChange>, Status> {

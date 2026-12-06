@@ -75,7 +75,7 @@ Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepa
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-When opened, a journal can confirm a pending append, table/namespace/view creation, or table/view deletion by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A deletion also binds the original table or view identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
+When opened, a journal can confirm a pending append or a table, namespace, or view creation or deletion by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A deletion also binds the original object's identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
 
 ### Opt in to write-journal inspection
 
@@ -113,6 +113,12 @@ Matching `erica-request-id` retries by the same authorized principal return the 
 `config.with_create_namespace()` enables native `CREATE NAMESPACE inventory` and `CREATE NAMESPACE inventory.analytics` through Flight SQL statement updates. Each session needs a bound journal. For a root-level namespace, the host must include `ScopedReadAccess::with_create_root_namespace()` in the caller's current grants. This does not grant access to other namespaces. For a child namespace, ownership or `USAGE` is required along the parent path and ownership or `CREATE` is required on the immediate parent. The caller owns the new namespace. `IF NOT EXISTS` also requires ownership if the namespace exists.
 
 The frontend writes only the bound warehouse's manifest; there is no table or worker job to stage. A matching `erica-request-id` retry checks current creation permissions before replay. `DROP NAMESPACE`, `CREATE SCHEMA`, `CREATE DATABASE`, table creation, and ingestion are not enabled by this option.
+
+### Opt in to namespace deletion
+
+`config.with_drop_namespace()` enables plain `DROP NAMESPACE inventory.archive` as a Flight SQL statement update. It requires a bound journal, direct or role ownership of the namespace, and ownership or `USAGE` on every ancestor. A namespace must be completely empty: tables, saved views, or child namespaces block the drop, even if the caller cannot see them. The frontend removes only the namespace entry in the bound warehouse's manifest. It does not cascade, delete data files, or submit a worker job.
+
+Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). To retry, use the same UUID, exact SQL, principal, and warehouse. The frontend checks current ancestor access and ownership of the original namespace before returning the recorded or proven outcome. A retry never deletes a same-name replacement. Inconclusive evidence leaves the write barrier in place. `IF EXISTS`, multiple targets, `CASCADE`, `RESTRICT`, and prepared updates are not supported; this option does not enable other DDL.
 
 ### Opt in to table creation
 

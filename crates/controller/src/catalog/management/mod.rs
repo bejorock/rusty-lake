@@ -20,7 +20,9 @@ pub(crate) use mutation::{
     has_insert_query_source, insert_target, mutation_plan, mutation_statement,
     plan_insert_with_hidden_target, plan_mutation, scoped_insert_statement, ScopedInsertSource,
 };
-pub(crate) use namespace::{is_namespace_ddl, parse as namespace_change};
+pub(crate) use namespace::{
+    is_namespace_ddl, parse as namespace_change, plain_drop_path as drop_namespace_path,
+};
 
 use tonic::Status;
 

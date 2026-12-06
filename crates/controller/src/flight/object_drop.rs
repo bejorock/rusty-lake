@@ -1,4 +1,4 @@
-//! Metadata-only relation deletion, with replay bound to the original identity.
+//! Metadata-only catalog deletion, with replay bound to the original identity.
 use lance::{ObjectPath, RelationKind};
 use tonic::{Code, Status};
 
@@ -7,7 +7,11 @@ use super::{
     status::{operation_error, write_status},
     SqlService,
 };
-use crate::{auth::Caller, authorization::Access, control::journal::DroppedRelation};
+use crate::{
+    auth::Caller,
+    authorization::{Access, Resource},
+    control::journal::DroppedObject,
+};
 
 fn journal_error(status: Status) -> Status {
     if status.code() == Code::Internal {
@@ -18,18 +22,19 @@ fn journal_error(status: Status) -> Status {
 }
 
 impl SqlService {
-    pub(super) async fn execute_scoped_relation_drop(
+    pub(super) async fn execute_scoped_object_drop(
         &self,
         sql: &str,
         request_id: Option<String>,
         caller: Caller,
-        kind: RelationKind,
+        resource: Resource,
         path: ObjectPath,
     ) -> Result<i64, Status> {
         let write = scoped_write_state(&caller)?;
-        let command = match kind {
-            RelationKind::View => "DROP VIEW",
-            RelationKind::Table => "DROP TABLE",
+        let command = match resource {
+            Resource::Relation(RelationKind::View) => "DROP VIEW",
+            Resource::Relation(RelationKind::Table) => "DROP TABLE",
+            Resource::Namespace => "DROP NAMESPACE",
         };
         let request_id = request_id.ok_or_else(|| {
             Status::invalid_argument(format!(
@@ -50,20 +55,20 @@ impl SqlService {
         let journal = write.journal.scoped_journal()?.clone();
 
         if let Some((operation_id, dropped)) = journal
-            .relation_drop_request(&request_id, &key, sql, &owner, kind)
+            .object_drop_request(&request_id, &key, sql, &owner, resource)
             .map_err(journal_error)?
         {
             let original = dropped.identity();
-            // Do not resolve a current relation with this name, even if it has
+            // Do not resolve the current object with this name, even if it has
             // the same owner. A request ID never authorizes new publication.
-            policy.authorize_relation_drop_replay(principal, &path, original)?;
+            policy.authorize_drop_replay(principal, &path, original)?;
             let proof = tokio::time::timeout(
                 self.app.execution_timeout,
                 journal.verify_scoped_commit(&operation_id),
             )
             .await;
             let current = self.current_scoped_caller(&caller, &write).await?;
-            policy.authorize_relation_drop_replay(
+            policy.authorize_drop_replay(
                 &Self::warehouse_reader(&current)?.access.principal,
                 &path,
                 original,
@@ -81,13 +86,18 @@ impl SqlService {
             return Ok(0);
         }
 
-        let original = policy.require_drop_owner(principal, &path, kind)?;
+        let original = policy.owner(principal, &path, resource)?;
         let intent = tokio::time::timeout(self.app.execution_timeout, async {
             journal.reconcile(None).await.map_err(journal_error)?;
             journal.admit_namespace_change().map_err(journal_error)?;
-            let prepared = match kind {
-                RelationKind::View => snapshot.prepare_drop_view(&path, original).await,
-                RelationKind::Table => snapshot.prepare_drop_table(&path, original).await,
+            let prepared = match resource {
+                Resource::Relation(RelationKind::View) => {
+                    snapshot.prepare_drop_view(&path, original).await
+                }
+                Resource::Relation(RelationKind::Table) => {
+                    snapshot.prepare_drop_table(&path, original).await
+                }
+                Resource::Namespace => snapshot.prepare_drop_namespace(&path, original).await,
             };
             prepared.map_err(|_| {
                 Status::failed_precondition(format!(
@@ -100,10 +110,10 @@ impl SqlService {
             Status::deadline_exceeded(format!("Warehouse {command} validation timed out"))
         })??;
         let current = self.current_scoped_caller(&caller, &write).await?;
-        policy.require_drop_owner(
+        policy.owner(
             &Self::warehouse_reader(&current)?.access.principal,
             &path,
-            kind,
+            resource,
         )?;
 
         // Keep the warehouse write gate across both durable records and Lance
@@ -115,27 +125,32 @@ impl SqlService {
             let publish_intent = intent.clone();
             let op = tokio::task::spawn_blocking(move || {
                 store
-                    .begin_relation_drop(
+                    .begin_object_drop(
                         key,
                         &sql,
                         intent,
                         &request_id,
                         &owner,
-                        DroppedRelation::new(kind, original),
+                        DroppedObject::new(resource, original),
                     )
                     .map_err(journal_error)
             })
             .await
             .map_err(write_status)??;
-            let published = match kind {
-                RelationKind::View => {
+            let published = match resource {
+                Resource::Relation(RelationKind::View) => {
                     snapshot
                         .publish_drop_view(&publish_intent, &path, original)
                         .await
                 }
-                RelationKind::Table => {
+                Resource::Relation(RelationKind::Table) => {
                     snapshot
                         .publish_drop_table(&publish_intent, &path, original)
+                        .await
+                }
+                Resource::Namespace => {
+                    snapshot
+                        .publish_drop_namespace(&publish_intent, &path, original)
                         .await
                 }
             };

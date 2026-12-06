@@ -6,6 +6,8 @@ use datafusion::{logical_expr::LogicalPlan, prelude::SessionContext};
 use futures::StreamExt;
 use tonic::{Request, Status};
 
+use crate::{authorization::Resource, catalog::management};
+
 use super::{
     handles::ResultPlan,
     status::{client_request_id, internal, mutation_rows, operation_error, write_status},
@@ -128,6 +130,7 @@ impl SqlService {
                 || !(self.scoped_insert_values
                     || self.scoped_insert_select
                     || self.scoped_create_namespace
+                    || self.scoped_drop_namespace
                     || self.scoped_create_table
                     || self.scoped_create_view
                     || self.scoped_drop_view
@@ -190,15 +193,32 @@ impl SqlService {
                     .update_warehouse_access(caller, command, request_id.as_deref())
                     .await;
             }
-            if let Some(change) = crate::catalog::management::namespace_change(&command.query)? {
-                let lance::CatalogChange::CreateNamespace {
-                    database: false, ..
-                } = change
-                else {
-                    return Err(Status::unimplemented("Only CREATE NAMESPACE is supported"));
-                };
+            if let Some(change) = management::namespace_change(&command.query)? {
+                if matches!(
+                    change,
+                    lance::CatalogChange::CreateNamespace {
+                        database: false,
+                        ..
+                    }
+                ) {
+                    return self
+                        .execute_scoped_create_namespace(&command.query, request_id, caller, change)
+                        .await;
+                }
+                if !self.scoped_drop_namespace {
+                    return Err(Status::unimplemented(
+                        "Scoped DROP NAMESPACE is not enabled",
+                    ));
+                }
+                let path = management::drop_namespace_path(change)?;
                 return self
-                    .execute_scoped_create_namespace(&command.query, request_id, caller, change)
+                    .execute_scoped_object_drop(
+                        &command.query,
+                        request_id,
+                        caller,
+                        Resource::Namespace,
+                        path,
+                    )
                     .await;
             }
             if self.scoped_create_view {
@@ -212,19 +232,17 @@ impl SqlService {
             }
             if self.scoped_drop_view || self.scoped_drop_table {
                 let target =
-                    crate::catalog::management::drop_relation_statement(&command.query, |kind| {
-                        match kind {
-                            lance::RelationKind::View => self.scoped_drop_view,
-                            lance::RelationKind::Table => self.scoped_drop_table,
-                        }
+                    management::drop_relation_statement(&command.query, |kind| match kind {
+                        lance::RelationKind::View => self.scoped_drop_view,
+                        lance::RelationKind::Table => self.scoped_drop_table,
                     })?;
                 if let Some((kind, path)) = target {
                     return self
-                        .execute_scoped_relation_drop(
+                        .execute_scoped_object_drop(
                             &command.query,
                             request_id,
                             caller,
-                            kind,
+                            Resource::Relation(kind),
                             path,
                         )
                         .await;

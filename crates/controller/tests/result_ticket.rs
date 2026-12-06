@@ -57,6 +57,9 @@ use uuid::Uuid;
 
 type Client = FlightSqlServiceClient<Channel>;
 
+#[path = "result_ticket/namespace_drop.rs"]
+mod namespace_drop;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires openssl to generate a disposable TLS identity"]
 async fn distributed_statement_ticket_belongs_to_the_issuing_session() -> Result<()> {

@@ -174,6 +174,7 @@ impl Postgres {
             intent,
             dropped_view: None,
             dropped_table: None,
+            dropped_namespace: None,
             state: "pending".into(),
             rows: None,
         };

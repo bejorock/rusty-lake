@@ -561,7 +561,7 @@ async fn scoped_restart_recovers_only_exact_view_creation() -> anyhow::Result<()
 
 #[tokio::test]
 async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result<()> {
-    use crate::control::journal::DroppedRelation;
+    use crate::control::journal::DroppedObject;
     use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, ViewDefinition};
     use uuid::Uuid;
 
@@ -608,13 +608,13 @@ async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result
     let owner = owner.to_string();
     let request = Uuid::new_v4().to_string();
     let journal = open("scoped-state")?;
-    let operation = journal.begin_relation_drop(
+    let operation = journal.begin_object_drop(
         key.clone(),
         sql,
         intent.clone(),
         &request,
         &owner,
-        DroppedRelation::View(original),
+        DroppedObject::View(original),
     )?;
     assert!(journal.recover(&operation.id).await.is_err());
     assert!(journal.admit_namespace_change().is_err());
@@ -687,13 +687,13 @@ async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result
     drop(journal);
     // Bindings with the wrong original identity cannot clear the pending barrier.
     let journal = open("wrong-original")?;
-    let wrong = journal.begin_relation_drop(
+    let wrong = journal.begin_object_drop(
         key,
         sql,
         intent,
         &request,
         &owner,
-        DroppedRelation::View(replacement),
+        DroppedObject::View(replacement),
     )?;
     assert!(journal.recover(&wrong.id).await.is_err());
     assert!(journal.admit_namespace_change().is_err());
@@ -706,7 +706,7 @@ async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result
 
 #[tokio::test]
 async fn scoped_restart_recovers_only_the_original_table_drop() -> anyhow::Result<()> {
-    use crate::control::journal::DroppedRelation;
+    use crate::control::journal::DroppedObject;
     use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, RelationKind};
     use std::{
         collections::BTreeMap,
@@ -766,13 +766,13 @@ async fn scoped_restart_recovers_only_the_original_table_drop() -> anyhow::Resul
     let request = Uuid::new_v4().to_string();
     let owner = owner.to_string();
     let journal = open("table-drop-state")?;
-    let operation = journal.begin_relation_drop(
+    let operation = journal.begin_object_drop(
         key.clone(),
         sql,
         intent.clone(),
         &request,
         &owner,
-        DroppedRelation::Table(original),
+        DroppedObject::Table(original),
     )?;
     assert!(journal.recover(&operation.id).await.is_err());
     assert!(journal.admit_namespace_change().is_err());
@@ -849,13 +849,13 @@ async fn scoped_restart_recovers_only_the_original_table_drop() -> anyhow::Resul
     drop(journal);
 
     let journal = open("wrong-original-table")?;
-    let wrong = journal.begin_relation_drop(
+    let wrong = journal.begin_object_drop(
         key,
         sql,
         intent,
         &request,
         &owner,
-        DroppedRelation::Table(replacement),
+        DroppedObject::Table(replacement),
     )?;
     assert!(journal.recover(&wrong.id).await.is_err());
     assert!(journal.admit_namespace_change().is_err());
@@ -866,6 +866,143 @@ async fn scoped_restart_recovers_only_the_original_table_drop() -> anyhow::Resul
         (RelationKind::Table, Some(replacement))
     );
     assert_eq!(data_files(dataset_path)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_restart_recovers_only_the_original_namespace_drop() -> anyhow::Result<()> {
+    use crate::control::journal::DroppedObject;
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner};
+    use uuid::Uuid;
+
+    let (dir, seeded) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(seeded.root(), "scoped", Default::default()).await?,
+    );
+    let path = vec!["erica".into(), "public".into(), "Archive".into()];
+    let key = lance::ledger_key(&path);
+    let sql = "DROP NAMESPACE erica.public.\"Archive\"";
+    let owner = Uuid::new_v4();
+    let original = NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let replacement = NamespaceIdentity::new(original.owner);
+    let create = |identity| CatalogChange::CreateOwnedNamespace {
+        path: path.clone(),
+        if_not_exists: false,
+        identity,
+    };
+    let empty = catalog.scoped_snapshot().await?;
+    let creation_intent = empty.prepare_create_namespace(&create(original)).await?;
+    empty
+        .publish_create_namespace(&creation_intent, &create(original))
+        .await?;
+    let snapshot = catalog.scoped_snapshot().await?;
+    let open = |state: &str| {
+        Journal::open_scoped(
+            &dir.path().join(state),
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let intent = snapshot.prepare_drop_namespace(&path, original).await?;
+    let request = Uuid::new_v4().to_string();
+    let owner = owner.to_string();
+    let journal = open("namespace-drop-state")?;
+    let operation = journal.begin_object_drop(
+        key.clone(),
+        sql,
+        intent.clone(),
+        &request,
+        &owner,
+        DroppedObject::Namespace(original),
+    )?;
+    assert!(journal.recover(&operation.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    assert!(snapshot
+        .prepare_drop_namespace(&path, replacement)
+        .await
+        .is_err());
+    assert!(snapshot
+        .publish_drop_namespace(&intent, &path, replacement)
+        .await
+        .is_err());
+    assert_eq!(
+        snapshot
+            .publish_drop_namespace(&intent, &path, original)
+            .await?,
+        0
+    );
+    drop(journal); // Lance committed, but the frontend did not record completion.
+    let dropped = catalog.scoped_snapshot().await?;
+    assert_eq!(dropped.version(), snapshot.version() + 1);
+    assert!(!dropped.ownership().namespaces.contains_key(&path));
+    let next = dropped
+        .prepare_create_namespace(&create(replacement))
+        .await?;
+    dropped
+        .publish_create_namespace(&next, &create(replacement))
+        .await?;
+    let replaced = catalog.scoped_snapshot().await?;
+    assert_eq!(
+        snapshot
+            .publish_drop_namespace(&intent, &path, original)
+            .await?,
+        0
+    );
+    let mut stale = intent.clone();
+    stale.mutation_id = Uuid::new_v4().to_string();
+    assert!(snapshot
+        .publish_drop_namespace(&stale, &path, original)
+        .await
+        .is_err());
+    assert!(replaced
+        .prepare_drop_namespace(&path, original)
+        .await
+        .is_err());
+    assert_eq!(
+        replaced
+            .committed_namespace_drop(&path, original, &intent)
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        replaced
+            .committed_namespace_drop(&path, replacement, &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        replaced
+            .committed_namespace_drop(&path, original, &creation_intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        replaced
+            .committed_namespace_creation(&path, &intent)
+            .await?,
+        None
+    );
+    let journal = open("namespace-drop-state")?;
+    let recovered = journal.recover(&operation.id).await?;
+    assert_eq!(recovered.rows, Some(0));
+    assert_eq!(recovered.dropped_namespace, Some(original));
+    journal.admit_namespace_change()?;
+    drop(journal);
+    let journal = open("wrong-original-namespace")?;
+    let wrong = journal.begin_object_drop(
+        key,
+        sql,
+        intent,
+        &request,
+        &owner,
+        DroppedObject::Namespace(replacement),
+    )?;
+    assert!(journal.recover(&wrong.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    let end = catalog.scoped_snapshot().await?;
+    assert_eq!(end.version(), replaced.version());
+    assert_eq!(end.ownership().namespaces[&path], Some(replacement));
     Ok(())
 }
 
