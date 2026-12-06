@@ -70,6 +70,39 @@ struct ScopedRecovery {
     catalog: Arc<lance::LanceCatalog>,
 }
 
+/// Proof of one scoped operation's exact Lance commit. The proof carries its
+/// journal so recording it cannot be redirected to another warehouse.
+pub(crate) struct VerifiedScopedCommit {
+    journal: Arc<Journal>,
+    id: String,
+    rows: i64,
+}
+
+impl VerifiedScopedCommit {
+    pub(crate) fn record(self) -> Result<(), Status> {
+        self.journal.record_scoped_commit(&self.id, self.rows)
+    }
+}
+
+impl ScopedRecovery {
+    async fn snapshot(&self) -> Option<lance::ScopedCatalogSnapshot> {
+        // Errors and catalog replacements are not evidence of non-publication.
+        self.catalog
+            .scoped_snapshot()
+            .await
+            .ok()
+            .filter(|snapshot| snapshot.generation() == self.identity.catalog_generation)
+    }
+}
+
+fn recovery_unavailable() -> Status {
+    Status::unavailable("Write operation recovery unavailable; do not replay the write")
+}
+
+fn recovery_unresolved() -> Status {
+    Status::failed_precondition("Recovery has no conclusive evidence; barrier retained")
+}
+
 fn error(e: impl std::fmt::Display) -> Status {
     Status::internal(format!("Write journal: {e}"))
 }
@@ -342,6 +375,10 @@ impl Journal {
         if state.poisoned {
             return Err(error("journal unavailable"));
         }
+        self.mark_committed(&mut state, id, rows)
+    }
+
+    fn mark_committed(&self, state: &mut State, id: &str, rows: i64) -> Result<(), Status> {
         let op = state
             .ledger
             .operations
@@ -350,7 +387,78 @@ impl Journal {
         op.state = "committed".into();
         op.rows = Some(rows);
         state.pending.remove(id);
-        Self::persist(&self.directory, &mut state)
+        Self::persist(&self.directory, state)
+    }
+
+    fn operation(&self, id: &str) -> Result<Operation, Status> {
+        let state = self.state.lock().map_err(error)?;
+        if state.poisoned {
+            return Err(error(
+                "I/O failure: restart with the same journal before any writes",
+            ));
+        }
+        state
+            .ledger
+            .operations
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Status::not_found("Unknown write operation"))
+    }
+
+    /// Look up just this ID in the bound journal, then read exact commit
+    /// evidence without changing journal or storage. `None` means it was
+    /// already recorded as committed. A missing commit never permits fencing.
+    pub(crate) async fn verify_scoped_commit(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<Option<VerifiedScopedCommit>, Status> {
+        Ok(self
+            .scoped_commit_rows(id)
+            .await?
+            .map(|rows| VerifiedScopedCommit {
+                journal: self.clone(),
+                id: id.to_owned(),
+                rows,
+            }))
+    }
+
+    async fn scoped_commit_rows(&self, id: &str) -> Result<Option<i64>, Status> {
+        let scope = self
+            .scoped
+            .as_ref()
+            .ok_or_else(|| Status::permission_denied("No bound warehouse journal"))?;
+        let op = self.operation(id).map_err(|status| {
+            if status.code() == tonic::Code::NotFound {
+                status
+            } else {
+                recovery_unavailable()
+            }
+        })?;
+        match op.state.as_str() {
+            "committed" => return Ok(None),
+            "pending" => (),
+            _ => return Err(recovery_unresolved()),
+        }
+        let snapshot = scope.snapshot().await.ok_or_else(recovery_unresolved)?;
+        let rows = scoped_committed_rows(&snapshot, &op)
+            .await
+            .and_then(|rows| i64::try_from(rows).ok())
+            .ok_or_else(recovery_unresolved)?;
+        Ok(Some(rows))
+    }
+
+    fn record_scoped_commit(&self, id: &str, rows: i64) -> Result<(), Status> {
+        let mut state = self.state.lock().map_err(|_| recovery_unavailable())?;
+        if state.poisoned {
+            return Err(recovery_unavailable());
+        }
+        match state.ledger.operations.get(id).map(|op| op.state.as_str()) {
+            Some("pending") => self
+                .mark_committed(&mut state, id, rows)
+                .map_err(|_| recovery_unavailable()),
+            Some("committed") => Ok(()),
+            _ => Err(recovery_unresolved()),
+        }
     }
     pub(crate) async fn reconcile(&self, key: Option<&Key>) -> Result<(), Status> {
         let pending: Vec<_> = self
@@ -377,43 +485,11 @@ impl Journal {
         scope: &ScopedRecovery,
         pending: Vec<Operation>,
     ) -> Result<(), Status> {
-        // Errors and catalog replacements are not evidence of non-publication.
-        let Ok(snapshot) = scope.catalog.scoped_snapshot().await else {
+        let Some(snapshot) = scope.snapshot().await else {
             return Ok(());
         };
-        if snapshot.generation() != scope.identity.catalog_generation {
-            return Ok(());
-        }
         for op in pending {
-            let [catalog, schema, table] = &op.key;
-            let outcome = if op.intent.kind != lance::WriteKind::Catalog {
-                snapshot
-                    .committed_append(&lance::resolved_path(catalog, schema, table), &op.intent)
-                    .await
-            } else if let Ok(Some(lance::CatalogChange::CreateNamespace {
-                path,
-                database: false,
-                ..
-            })) = crate::catalog::management::namespace_change(&op.sql)
-            {
-                // The immutable SQL gives the native path. The ledger key
-                // must agree, and namespace commits have a distinct marker.
-                if lance::ledger_key(&path) != op.key {
-                    continue;
-                }
-                snapshot
-                    .committed_namespace_creation(&path, &op.intent)
-                    .await
-            } else {
-                // Existing table and Arrow entries keep their original format.
-                snapshot
-                    .committed_table_creation(
-                        &lance::resolved_path(catalog, schema, table),
-                        &op.intent,
-                    )
-                    .await
-            };
-            if let Ok(Some(rows)) = outcome {
+            if let Some(rows) = scoped_committed_rows(&snapshot, &op).await {
                 self.record_resolution(&op.id, lance::WriteResolution::Committed(rows))?;
             }
         }
@@ -448,39 +524,31 @@ impl Journal {
             lance::WriteResolution::Unresolved => Ok(()),
         }
     }
-    /// Run only while holding the exclusive journal owner lock, before serving.
-    /// Does not resubmit SQL. Legacy index intents without IDs remain blocked.
+    /// Internal recovery. The stock fencing path requires the exclusive
+    /// journal owner and quiescence; scoped recovery only reads commit evidence.
     pub(crate) async fn recover(&self, id: &str) -> Result<Operation, Status> {
-        let op = self
-            .operations()?
-            .into_iter()
-            .find(|op| op.id == id)
-            .ok_or_else(|| Status::not_found("Unknown write operation"))?;
-        if op.state == "pending" {
-            if self.scoped.is_some() {
-                // Read commit evidence only; never place the ambient stock fence.
-                self.reconcile(Some(&op.key)).await?;
-            } else {
-                if op.intent.mutation_id.is_empty() {
-                    return Err(Status::failed_precondition(
-                        "Legacy operation without commit identity cannot be fenced",
-                    ));
-                }
-                let resolution = lance::fence_write(&op.intent).await.map_err(|e| {
-                    Status::unknown(format!("Recovery unresolved; barrier retained: {e}"))
-                })?;
-                self.record_resolution(id, resolution)?;
+        if self.scoped.is_some() {
+            if let Some(rows) = self.scoped_commit_rows(id).await? {
+                self.record_scoped_commit(id, rows)?;
             }
+            return self.operation(id);
         }
-        let op = self
-            .operations()?
-            .into_iter()
-            .find(|op| op.id == id)
-            .expect("record retained");
-        if op.state == "pending" {
+        let op = self.operation(id)?;
+        if op.state != "pending" {
+            return Ok(op);
+        }
+        if op.intent.mutation_id.is_empty() {
             return Err(Status::failed_precondition(
-                "Recovery has no conclusive evidence; barrier retained",
+                "Legacy operation without commit identity cannot be fenced",
             ));
+        }
+        let resolution = lance::fence_write(&op.intent)
+            .await
+            .map_err(|e| Status::unknown(format!("Recovery unresolved; barrier retained: {e}")))?;
+        self.record_resolution(id, resolution)?;
+        let op = self.operation(id)?;
+        if op.state == "pending" {
+            return Err(recovery_unresolved());
         }
         Ok(op)
     }
@@ -513,4 +581,37 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+async fn scoped_committed_rows(
+    snapshot: &lance::ScopedCatalogSnapshot,
+    op: &Operation,
+) -> Option<u64> {
+    let [catalog, schema, table] = &op.key;
+    let outcome = if op.intent.kind != lance::WriteKind::Catalog {
+        snapshot
+            .committed_append(&lance::resolved_path(catalog, schema, table), &op.intent)
+            .await
+    } else if let Ok(Some(lance::CatalogChange::CreateNamespace {
+        path,
+        database: false,
+        ..
+    })) = crate::catalog::management::namespace_change(&op.sql)
+    {
+        // The immutable SQL gives the native path. The ledger key must agree,
+        // and namespace commits have a distinct marker.
+        if lance::ledger_key(&path) != op.key {
+            return None;
+        }
+        snapshot
+            .committed_namespace_creation(&path, &op.intent)
+            .await
+    } else {
+        // Existing table and Arrow entries keep their original format.
+        snapshot
+            .committed_table_creation(&lance::resolved_path(catalog, schema, table), &op.intent)
+            .await
+    };
+    // Unreadable evidence must never lift the barrier.
+    outcome.ok().flatten()
 }

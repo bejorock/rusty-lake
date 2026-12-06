@@ -20,6 +20,7 @@ mod user_admin;
 mod warehouse_access;
 mod write;
 mod write_inspection;
+mod write_recovery;
 
 use std::{
     collections::HashMap,
@@ -47,6 +48,7 @@ type Output = Response<<SqlService as FlightService>::DoGetStream>;
 pub(crate) struct SqlService {
     pub(super) app: App,
     pub(crate) scoped_inspect_write_operations: bool,
+    pub(crate) scoped_recover_write_operations: bool,
     pub(crate) scoped_insert_values: bool,
     pub(crate) scoped_insert_select: bool,
     pub(crate) scoped_create_namespace: bool,
@@ -65,6 +67,7 @@ impl SqlService {
         Self {
             app,
             scoped_inspect_write_operations: false,
+            scoped_recover_write_operations: false,
             scoped_insert_values: false,
             scoped_insert_select: false,
             scoped_create_namespace: false,

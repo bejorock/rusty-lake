@@ -9,6 +9,7 @@ pub struct ScopedReadAccess {
     pub(crate) principal: Principal,
     pub(super) create_root_namespace: bool,
     pub(crate) inspect_write_operations: bool,
+    pub(crate) recover_write_operations: bool,
 }
 
 impl ScopedReadAccess {
@@ -23,6 +24,7 @@ impl ScopedReadAccess {
             },
             create_root_namespace: false,
             inspect_write_operations: false,
+            recover_write_operations: false,
         }
     }
 
@@ -30,6 +32,13 @@ impl ScopedReadAccess {
     /// enabled. This grants neither table access nor write or recovery rights.
     pub fn with_inspect_write_operations(mut self) -> Self {
         self.inspect_write_operations = true;
+        self
+    }
+
+    /// Allow checking and recording an exact write commit in this warehouse,
+    /// if enabled. This does not grant inspection, data access, or SQL writes.
+    pub fn with_recover_write_operations(mut self) -> Self {
+        self.recover_write_operations = true;
         self
     }
 

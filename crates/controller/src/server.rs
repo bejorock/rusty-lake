@@ -109,6 +109,7 @@ pub struct ScopedReadConfig {
     local_journals: Vec<JournalConfig>,
     journal_directory: Option<Box<JournalDirectory>>,
     inspect_write_operations: bool,
+    recover_write_operations: bool,
     insert_values: bool,
     insert_select: bool,
     create_namespace: bool,
@@ -161,6 +162,7 @@ impl ScopedReadConfig {
             local_journals: Vec::new(),
             journal_directory: None,
             inspect_write_operations: false,
+            recover_write_operations: false,
             insert_values: false,
             insert_select: false,
             create_namespace: false,
@@ -212,6 +214,14 @@ impl ScopedReadConfig {
     /// a bound local journal. This does not enable writes or recovery.
     pub fn with_write_operation_inspection(mut self) -> Self {
         self.inspect_write_operations = true;
+        self
+    }
+
+    /// Enable `RECOVER WRITE OPERATION '<uuid>'` for explicitly authorized
+    /// sessions with a bound local journal. It records exact commit evidence
+    /// only; it never fences, replays SQL, or enables data writes or inspection.
+    pub fn with_write_operation_recovery(mut self) -> Self {
+        self.recover_write_operations = true;
         self
     }
 
@@ -357,6 +367,10 @@ impl FrontendServer {
             "Write operation inspection requires a local write journal"
         );
         ensure!(
+            !config.recover_write_operations || has_journal_source,
+            "Write operation recovery requires a local write journal"
+        );
+        ensure!(
             !(config.insert_values || config.insert_select) || has_journal_source,
             "Scoped inserts require a local write journal"
         );
@@ -394,6 +408,7 @@ impl FrontendServer {
         app.remote_session().await?;
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
         frontend.service.scoped_inspect_write_operations = config.inspect_write_operations;
+        frontend.service.scoped_recover_write_operations = config.recover_write_operations;
         frontend.service.scoped_insert_values = config.insert_values;
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_create_namespace = config.create_namespace;
@@ -443,7 +458,7 @@ impl FrontendServer {
                 )
                 .await?,
             ),
-            None => Control::Local(Journal::open(&config.state_dir, &config.catalog_root)?),
+            None => Journal::open(&config.state_dir, &config.catalog_root)?.into(),
         };
         journal.reconcile(None).await?;
         let catalog = Arc::new(LanceCatalog::open(&config.catalog_root).await?);
@@ -546,6 +561,6 @@ pub(crate) async fn open_control(
 ) -> anyhow::Result<Control> {
     Ok(match database {
         Some(database) => Control::Postgres(Postgres::open(database, root).await?),
-        None => Control::Local(Journal::open(state_dir, root)?),
+        None => Journal::open(state_dir, root)?.into(),
     })
 }

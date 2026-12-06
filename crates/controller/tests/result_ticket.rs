@@ -723,6 +723,12 @@ async fn check_scoped_write_inspection() -> Result<()> {
                 alice_a.execute(SHOW.into(), None).await,
                 Code::PermissionDenied,
             )?;
+            expect_code(
+                alice_a
+                    .execute_update(format!("RECOVER WRITE OPERATION '{A}'"), None)
+                    .await,
+                Code::PermissionDenied,
+            )?;
         } else {
             assert_eq!(
                 namespace_sql_info(&mut alice_a).await?,
@@ -811,6 +817,240 @@ async fn check_scoped_write_inspection() -> Result<()> {
         stop.send(()).ok();
         task.await??;
     }
+    services.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires openssl to generate a disposable TLS identity"]
+async fn scoped_write_recovery_requires_exact_evidence_in_the_bound_warehouse() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(45), check_scoped_write_recovery()).await?
+}
+
+async fn check_scoped_write_recovery() -> Result<()> {
+    const A: &str = "2a421147-e335-46ca-a74f-b47654f9c5de";
+    const B: &str = "1d280a87-3d01-43f0-864f-d507524d4f49";
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let tls = test_tls(root)?;
+    let ca = std::fs::read(&tls.cert)?;
+    let (mut services, scheduler) = cluster(root, ExecutionExtensions::new()).await?;
+    let catalog_a = inspection_catalog(root, "a").await?;
+    let catalog_b = inspection_catalog(root, "b").await?;
+    let change = CatalogChange::CreateOwnedNamespace {
+        path: vec!["sales".into()],
+        if_not_exists: false,
+        identity: NamespaceIdentity::new(NamespaceOwner::User(ALICE_ID)),
+    };
+    let snapshot_a = catalog_a.scoped_snapshot().await?;
+    let snapshot_b = catalog_b.scoped_snapshot().await?;
+    let intent_a = snapshot_a.prepare_create_namespace(&change).await?;
+    let journal_a = root.join("journal-a");
+    let journal_b = root.join("journal-b");
+    for (directory, warehouse, operation, catalog, snapshot, intent) in [
+        (
+            &journal_a,
+            "a",
+            A,
+            &catalog_a,
+            &snapshot_a,
+            intent_a.clone(),
+        ),
+        (
+            &journal_b,
+            "b",
+            B,
+            &catalog_b,
+            &snapshot_b,
+            snapshot_b.prepare_create_namespace(&change).await?,
+        ),
+    ] {
+        std::fs::create_dir(directory)?;
+        std::fs::write(
+            directory.join("operations.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "format": 2,
+                "root": catalog.root(),
+                "scoped": {"warehouse_id": warehouse, "catalog_generation": snapshot.generation()},
+                "operations": {(operation): {
+                    "id": operation,
+                    "owner": BOB_ID.to_string(),
+                    "key": lance::ledger_key(&["sales".into()]),
+                    "sql": "CREATE NAMESPACE sales",
+                    "intent": intent,
+                    "state": "pending",
+                    "rows": null,
+                }},
+            }))?,
+        )?;
+    }
+    let a_file = journal_a.join("operations.json");
+    let b_file = journal_b.join("operations.json");
+    let initial = (std::fs::read(&a_file)?, std::fs::read(&b_file)?);
+    // Unlimited by default. A finite number allows simulating revocation at
+    // the final recheck, after admission and evidence I/O but before recording.
+    let allowance_a = Arc::new(RwLock::new(None::<u8>));
+    let a_catalog = catalog_a.clone();
+    let b_catalog = catalog_b.clone();
+    let allowance = allowance_a.clone();
+    let mut config = ScopedReadConfig::new_with_identity_provider(tls, TestIdentity)
+        .with_local_write_journal("a", catalog_a.clone(), journal_a)
+        .with_local_write_journal("b", catalog_b.clone(), journal_b)
+        .with_write_operation_inspection()
+        .with_write_operation_recovery()
+        .with_catalog_free_sql(TestCatalogFreeSql {
+            allowed: Arc::new(AtomicBool::new(true)),
+            updates: Arc::new(AtomicU8::new(0)),
+        });
+    config.scheduler = format!("df://127.0.0.1:{scheduler}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        ExecutionExtensions::new(),
+        move |caller: ExtensionCaller, bound| {
+            let catalog = match bound.as_str() {
+                "a" | "without_journal" => Some(a_catalog.clone()),
+                "b" => Some(b_catalog.clone()),
+                _ => None,
+            };
+            std::future::ready(Ok(catalog.zip(inspection_principal(&caller))))
+        },
+        move |caller: ExtensionCaller, bound| {
+            std::future::ready(Ok(inspection_principal(&caller).map(|id| {
+                let access = ScopedReadAccess::new(id);
+                if id == BOB_ID {
+                    return access.with_inspect_write_operations();
+                }
+                let allowed = bound != "a"
+                    || allowance.write().unwrap().as_mut().is_none_or(|remaining| {
+                        let allowed = *remaining > 0;
+                        *remaining = remaining.saturating_sub(1);
+                        allowed
+                    });
+                if allowed {
+                    access.with_recover_write_operations()
+                } else {
+                    access
+                }
+            })))
+        },
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    services.spawn(frontend.serve(std::future::pending()));
+    let login = |warehouse: &'static str, user: &'static str| {
+        let endpoint = endpoint.clone();
+        async move {
+            let mut client = Client::new(endpoint.connect().await?);
+            client.set_header(WAREHOUSE_HEADER, warehouse);
+            client.handshake(user, "accepted").await?;
+            Ok::<_, anyhow::Error>(client)
+        }
+    };
+    let mut alice_a = login("a", "alias").await?;
+    let mut alice_b = login("b", "alias").await?;
+    let mut bob_a = login("a", "operator").await?;
+    let mut no_journal = login("without_journal", "alias").await?;
+    let mut platform = Client::new(endpoint.connect().await?);
+    platform.set_header(SESSION_HEADER, "catalog-free");
+    platform.handshake("operator", "accepted").await?;
+    let recover = |id: &str| format!("RECOVER WRITE OPERATION '{id}'");
+
+    assert_eq!(
+        namespace_sql_info(&mut alice_a).await?,
+        [false, false, false]
+    );
+    assert_eq!(namespace_sql_info(&mut bob_a).await?, [true, false, false]);
+    assert_eq!(
+        namespace_sql_info(&mut no_journal).await?,
+        [true, false, false]
+    );
+    let ticket = issue(&mut bob_a, "SHOW WRITE OPERATIONS").await?;
+    assert_inspection(&mut bob_a, ticket, A).await?;
+    expect_code(
+        alice_a.execute("SHOW WRITE OPERATIONS".into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    for denied in [&mut bob_a, &mut no_journal] {
+        expect_code(
+            denied.execute_update(recover(A), None).await,
+            Code::PermissionDenied,
+        )?;
+    }
+    expect_code(
+        platform.execute_update(recover(A), None).await,
+        Code::InvalidArgument,
+    )?;
+    for invalid in [
+        format!("{} IN b", recover(A)),
+        format!("{}; SELECT 1", recover(A)),
+        "RECOVER WRITE OPERATION 'invalid-id'".into(),
+    ] {
+        expect_code(
+            alice_a.execute_update(invalid, None).await,
+            Code::InvalidArgument,
+        )?;
+    }
+    let mut with_request_id = alice_a.clone();
+    with_request_id.set_header("erica-request-id", Uuid::new_v4().to_string());
+    expect_code(
+        with_request_id.execute_update(recover(A), None).await,
+        Code::InvalidArgument,
+    )?;
+    // The same authenticated principal has recovery rights in both warehouses.
+    // A late selector or an ID from the other warehouse never redirects it.
+    alice_a.set_header(WAREHOUSE_HEADER, "b");
+    expect_code(
+        alice_a.execute_update(recover(B), None).await,
+        Code::NotFound,
+    )?;
+    expect_code(
+        alice_b.execute_update(recover(A), None).await,
+        Code::NotFound,
+    )?;
+    expect_code(
+        alice_a.execute_update(recover(A), None).await,
+        Code::FailedPrecondition,
+    )?;
+    expect_code(
+        alice_b.execute_update(recover(B), None).await,
+        Code::FailedPrecondition,
+    )?;
+    *allowance_a.write().unwrap() = Some(2);
+    expect_code(
+        alice_a.execute_update(recover(A), None).await,
+        Code::PermissionDenied,
+    )?;
+    *allowance_a.write().unwrap() = None;
+    assert_eq!(std::fs::read(&a_file)?, initial.0);
+    assert_eq!(std::fs::read(&b_file)?, initial.1);
+
+    // Publish only A, simulating a worker that recorded its commit after the
+    // journal was opened. Recovery itself must not change either catalog.
+    snapshot_a
+        .publish_create_namespace(&intent_a, &change)
+        .await?;
+    let published = catalog_a.scoped_snapshot().await?.version();
+    *allowance_a.write().unwrap() = Some(2);
+    expect_code(
+        alice_a.execute_update(recover(A), None).await,
+        Code::PermissionDenied,
+    )?;
+    assert_eq!(std::fs::read(&a_file)?, initial.0);
+    *allowance_a.write().unwrap() = None;
+    assert_eq!(alice_a.execute_update(recover(A), None).await?, 0);
+    let committed = std::fs::read(&a_file)?;
+    let ledger: serde_json::Value = serde_json::from_slice(&committed)?;
+    assert_eq!(ledger["operations"][A]["state"], "committed");
+    assert_eq!(ledger["operations"][A]["rows"], 0);
+    assert_eq!(alice_a.execute_update(recover(A), None).await?, 0);
+    assert_eq!(std::fs::read(&a_file)?, committed);
+    assert_eq!(std::fs::read(&b_file)?, initial.1);
+    assert_eq!(catalog_a.scoped_snapshot().await?.version(), published);
+    assert_eq!(
+        catalog_b.scoped_snapshot().await?.version(),
+        snapshot_b.version()
+    );
     services.shutdown().await;
     Ok(())
 }

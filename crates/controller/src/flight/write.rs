@@ -9,7 +9,7 @@ use tonic::{Request, Status};
 use super::{
     handles::ResultPlan,
     status::{client_request_id, internal, mutation_rows, operation_error, write_status},
-    user_admin, write_inspection, SqlService,
+    user_admin, write_inspection, write_recovery, SqlService,
 };
 
 pub(super) struct JournaledMutation {
@@ -112,6 +112,11 @@ impl SqlService {
     ) -> Result<i64, Status> {
         let caller = crate::auth::Caller::of(&request);
         let scoped = self.app.is_scoped();
+        let recovery = if scoped && caller.catalog_free.is_none() {
+            write_recovery::parse(&command.query)?
+        } else {
+            None
+        };
         let warehouse_access =
             if scoped && caller.catalog_free.is_none() && self.warehouse_access_admin.is_some() {
                 crate::authorization::warehouse_sql::parse(&command.query)?
@@ -124,7 +129,8 @@ impl SqlService {
                     || self.scoped_insert_select
                     || self.scoped_create_namespace
                     || self.scoped_create_table
-                    || warehouse_access.is_some()))
+                    || warehouse_access.is_some()
+                    || recovery.is_some()))
         {
             self.app.fixed()?;
         }
@@ -171,6 +177,11 @@ impl SqlService {
                 .await;
         }
         if scoped {
+            if let Some(operation) = recovery {
+                return self
+                    .recover_write_operation(&caller, operation, request_id.as_deref())
+                    .await;
+            }
             if let Some(command) = warehouse_access {
                 return self
                     .update_warehouse_access(caller, command, request_id.as_deref())

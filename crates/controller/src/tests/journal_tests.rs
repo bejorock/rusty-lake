@@ -215,6 +215,76 @@ async fn scoped_restart_recognizes_only_the_bound_tables_real_append() -> anyhow
 }
 
 #[tokio::test]
+async fn scoped_manual_proof_only_records_the_requested_commit() -> anyhow::Result<()> {
+    let (dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let generation = catalog.scoped_snapshot().await?.generation().to_owned();
+    let state = dir.path().join("warehouse-journal");
+    let open =
+        || Journal::open_scoped(&state, catalog.clone(), "scoped".into(), generation.clone());
+    let journal = Arc::new(open()?);
+    let mut writes = Vec::new();
+    for (name, sql) in [
+        ("docs", "INSERT INTO docs VALUES (1),(2)"),
+        ("other", "INSERT INTO other VALUES (3)"),
+    ] {
+        let (plan, intent) = prepared(&publisher, sql).await;
+        let op = journal.begin(["erica".into(), "public".into(), name.into()], sql, intent)?;
+        writes.push((op.id, plan));
+    }
+    let ctx = session(&publisher).await;
+    for (_, plan) in &writes {
+        ctx.execute_logical_plan(codec_roundtrip(plan.clone()))
+            .await?
+            .collect()
+            .await?;
+    }
+    let [(a, _), (b, _)] = writes.as_slice() else {
+        unreachable!("two pending appends to independent tables")
+    };
+    let ledger_file = state.join("operations.json");
+    let initial = std::fs::read(&ledger_file)?;
+    let manifest = std::path::Path::new(catalog.root()).join("__manifest");
+    let hidden = dir.path().join("hidden-manifest");
+    std::fs::rename(&manifest, &hidden)?;
+    let unavailable = journal.verify_scoped_commit(a).await;
+    std::fs::rename(&hidden, &manifest)?;
+    assert_eq!(
+        unavailable.err().unwrap().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(std::fs::read(&ledger_file)?, initial);
+
+    let proof = journal.verify_scoped_commit(a).await?.unwrap();
+    assert_eq!(
+        std::fs::read(&ledger_file)?,
+        initial,
+        "checking alone is read only"
+    );
+    proof.record()?;
+    assert_eq!(journal.pending_scoped_operations()?.entries[0].id, *b);
+    let bytes = std::fs::read(&ledger_file)?;
+    drop(journal);
+    let journal = Arc::new(open()?);
+    let operations = journal.operations()?;
+    assert_eq!(
+        operations.iter().find(|op| op.id == *a).unwrap().rows,
+        Some(2)
+    );
+    assert_eq!(
+        operations.iter().find(|op| op.id == *b).unwrap().state,
+        "pending"
+    );
+    assert!(journal.verify_scoped_commit(a).await?.is_none());
+    assert_eq!(std::fs::read(&ledger_file)?, bytes);
+    assert_eq!(publisher.table("docs").await?.version(), 2);
+    assert_eq!(publisher.table("other").await?.version(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_restart_recovers_only_exact_table_creation() -> anyhow::Result<()> {
     use datafusion::arrow::{
         array::Int64Array,

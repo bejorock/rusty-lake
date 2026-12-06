@@ -1,15 +1,16 @@
 //! Common control ledger interface; local backend is retained for development.
-use super::journal::{Journal, Key, Operation, PendingOperations};
+use super::journal::{Journal, Key, Operation, PendingOperations, VerifiedScopedCommit};
 use super::postgres::{Postgres, OPAQUE_URI};
+use std::sync::Arc;
 use tonic::Status;
 
 pub(crate) enum Control {
-    Local(Journal),
+    Local(Arc<Journal>),
     Postgres(Postgres),
 }
 impl From<Journal> for Control {
     fn from(value: Journal) -> Self {
-        Self::Local(value)
+        Self::Local(Arc::new(value))
     }
 }
 impl Control {
@@ -22,6 +23,16 @@ impl Control {
     pub(crate) fn pending_scoped_operations(&self) -> Result<PendingOperations, Status> {
         match self {
             Self::Local(j) => j.pending_scoped_operations(),
+            Self::Postgres(_) => Err(Status::permission_denied("No bound warehouse journal")),
+        }
+    }
+
+    pub(crate) async fn verify_scoped_commit(
+        &self,
+        id: &str,
+    ) -> Result<Option<VerifiedScopedCommit>, Status> {
+        match self {
+            Self::Local(j) => j.verify_scoped_commit(id).await,
             Self::Postgres(_) => Err(Status::permission_denied("No bound warehouse journal")),
         }
     }

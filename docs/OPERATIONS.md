@@ -13,7 +13,7 @@ FROM system.write_operations;
 
 Protected mode does not expose this unfiltered view. A trusted operator can stop the protected server and run `server --catalog-root "$ROOT" --control-database "$CONTROL_DB" --access-inventory` against the same bound warehouse to check access and the pending-operation count. The inventory is not an end-user privilege listing.
 
-An [embedded scoped frontend](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-journal-inspection) can instead opt in to `SHOW WRITE OPERATIONS` for explicitly authorized warehouse sessions. This lists pending operation IDs from the journal selected at login; it does not verify or unblock any operation. Do not run the fixed-warehouse recovery command below on a scoped journal.
+An [embedded scoped frontend](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-journal-inspection) can instead opt in to `SHOW WRITE OPERATIONS` for explicitly authorized warehouse sessions. This lists pending operation IDs from the journal selected at login; it does not verify or unblock any operation.
 
 For an intentional retry, generate and save the UUID **before** the first attempt. The one-shot CLI uses `ERICA_REQUEST_ID`; Flight SQL clients can send the lowercase `erica-request-id` RPC header on the write. Repeat the *same* statement or ingestion payload, as the same account, to the same destination. Do not reuse an ID for another operation.
 
@@ -41,7 +41,9 @@ When a write returns `UNKNOWN` or the connection drops, retain the original requ
 
 ## Recover an interrupted write
 
-Keep the exact catalog root and journal or PostgreSQL database used by the original server. Prefer the recorded operation UUID when troubleshooting; it is not the client request UUID. With the server stopped and activity against the warehouse quiescent, use:
+For a scoped warehouse with [manual recovery enabled](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-operation-recovery), an authorized operator sends `RECOVER WRITE OPERATION '<operation-uuid>'` as a statement update on that warehouse’s connection. It only records an exact, already-published commit in the bound journal. If the evidence is inconclusive, leave the barrier in place and investigate. Do not resend the original write under a different request ID or use the fixed-warehouse recovery command on a scoped journal.
+
+For a fixed warehouse, keep the exact catalog root and journal or PostgreSQL database used by the original server. Prefer the recorded operation UUID when troubleshooting; it is not the client request UUID. With the server stopped and activity against the warehouse quiescent, use:
 
 ```sh
 ./target/debug/server --catalog-root "$ROOT" \

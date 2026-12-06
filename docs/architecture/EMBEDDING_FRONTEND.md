@@ -75,7 +75,7 @@ Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepa
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-When opened, a journal can confirm a pending append, table creation, or namespace creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials. There is no manual recovery command in this mode.
+When opened, a journal can confirm a pending append, table creation, or namespace creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
 
 ### Opt in to write-journal inspection
 
@@ -86,6 +86,16 @@ SHOW WRITE OPERATIONS;
 ```
 
 Run this as a Flight SQL query on the same connection as warehouse reads. No warehouse argument is accepted. It returns up to 100 unresolved operations, ordered by operation UUID (not time), with `operation_id`, `state` (`pending`), `write_scope` (`warehouse` or `destination`), and `more_pending` to indicate omitted rows. `destination` limits the data-write barrier; unresolved records can still block catalog changes. No SQL, table names, storage locations, request IDs, owners, or recovery evidence are returned. The query uses only the bound journal's recorded state; it neither verifies commit evidence nor clears barriers. If the journal is busy, submit a new inspection query later.
+
+### Opt in to write-operation recovery
+
+Enable `config.with_write_operation_recovery()` with a local journal source. The host must return `ScopedReadAccess::with_recover_write_operations()` for the current principal and bound warehouse. This permission is independent of data access, write-journal inspection, ownership, and role management. It is rechecked before reading evidence and again before recording an outcome.
+
+```sql
+RECOVER WRITE OPERATION '01234567-89ab-4cde-8fab-0123456789ab';
+```
+
+Send this as a Flight SQL statement update (CLI `--update`), without a transaction ID, `erica-request-id`, or warehouse argument. Use the **operation UUID**, not the original client request UUID. The frontend checks only that operation in the journal selected at login. It records a matching Lance commit without running SQL or changing catalog or table data. Success reports zero rows affected; an already recorded commit also succeeds without changing the journal. Missing, unreadable, or inconclusive evidence leaves the barrier intact. This option does not enable SQL data writes or destructive recovery.
 
 ### Opt in to inserts
 
