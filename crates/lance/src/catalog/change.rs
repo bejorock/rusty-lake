@@ -97,6 +97,21 @@ impl CatalogChange {
             _ => None,
         }
     }
+
+    pub(super) fn scoped_drop(&self) -> Option<(ownership::RelationKind, &[String])> {
+        use ownership::RelationKind;
+        match self {
+            Self::DropView {
+                path,
+                if_exists: false,
+            } if path.len() > 1 => Some((RelationKind::View, path)),
+            Self::DropTable {
+                path,
+                if_exists: false,
+            } if path.len() > 1 => Some((RelationKind::Table, path)),
+            _ => None,
+        }
+    }
 }
 
 /// Validate against the pinned manifest before admitting effects. Returns the
@@ -106,13 +121,14 @@ pub(super) async fn change_rows(
     change: &CatalogChange,
     storage: std::collections::HashMap<String, String>,
     scoped: bool,
-    expected_view: Option<NamespaceIdentity>,
+    expected_drop: Option<NamespaceIdentity>,
 ) -> Result<Changes> {
-    if expected_view.is_some()
-        && (!scoped
-            || !matches!(change, CatalogChange::DropView { path, if_exists: false } if path.len() > 1))
-    {
-        return Err(invalid("Expected a scoped owned view drop"));
+    match (scoped, change, expected_drop) {
+        (true, CatalogChange::DropView { .. } | CatalogChange::DropTable { .. }, Some(_))
+            if change.scoped_drop().is_some() => {}
+        (true, CatalogChange::DropView { .. } | CatalogChange::DropTable { .. }, _)
+        | (_, _, Some(_)) => return Err(invalid("Expected a scoped owned relation drop")),
+        _ => {}
     }
     if intent.kind != WriteKind::Catalog {
         return Err(invalid("Expected catalog write intent"));
@@ -352,7 +368,7 @@ pub(super) async fn change_rows(
                     definitions.insert(name.clone(), definition.clone());
                 }
                 CatalogChange::DropView { .. } => {
-                    if let Some(expected) = expected_view {
+                    if let Some(expected) = expected_drop {
                         if definitions.get(name).and_then(|view| view.identity) != Some(expected) {
                             return Err(invalid("Owned view identity changed"));
                         }
@@ -380,6 +396,12 @@ pub(super) async fn change_rows(
     if let Some(i) = existing {
         if kinds.value(i) != if namespace { "namespace" } else { "table" } {
             return Err(invalid("Catalog name held by another object type"));
+        }
+    }
+    if let Some(expected) = expected_drop {
+        let row = existing.ok_or_else(|| invalid("Owned table identity changed"))?;
+        if ownership::read_table(views::text(metadata, row))? != Some(expected) {
+            return Err(invalid("Owned table identity changed"));
         }
     }
     if !create

@@ -148,6 +148,7 @@ pub(crate) enum ScopedCatalogOperation {
     NamespaceCreation,
     ViewCreation,
     ViewDrop(crate::NamespaceIdentity),
+    TableDrop(crate::NamespaceIdentity),
 }
 
 impl ScopedCatalogOperation {
@@ -157,12 +158,15 @@ impl ScopedCatalogOperation {
             Self::NamespaceCreation => "erica.scoped_namespace_creation",
             Self::ViewCreation => "erica.scoped_view_creation",
             Self::ViewDrop(_) => "erica.scoped_view_drop",
+            Self::TableDrop(_) => "erica.scoped_table_drop",
         }
     }
 
     pub(crate) fn marker(self, path: &[String]) -> Result<String> {
         match self {
-            Self::ViewDrop(identity) => serde_json::to_string(&(path, identity)),
+            Self::ViewDrop(identity) | Self::TableDrop(identity) => {
+                serde_json::to_string(&(path, identity))
+            }
             _ => serde_json::to_string(path),
         }
         .map_err(external)

@@ -131,6 +131,7 @@ impl SqlService {
                     || self.scoped_create_table
                     || self.scoped_create_view
                     || self.scoped_drop_view
+                    || self.scoped_drop_table
                     || warehouse_access.is_some()
                     || recovery.is_some()))
         {
@@ -209,11 +210,23 @@ impl SqlService {
                         .await;
                 }
             }
-            if self.scoped_drop_view {
-                if let Some(path) = crate::catalog::management::drop_view_statement(&command.query)?
-                {
+            if self.scoped_drop_view || self.scoped_drop_table {
+                let target =
+                    crate::catalog::management::drop_relation_statement(&command.query, |kind| {
+                        match kind {
+                            lance::RelationKind::View => self.scoped_drop_view,
+                            lance::RelationKind::Table => self.scoped_drop_table,
+                        }
+                    })?;
+                if let Some((kind, path)) = target {
                     return self
-                        .execute_scoped_drop_view(&command.query, request_id, caller, path)
+                        .execute_scoped_relation_drop(
+                            &command.query,
+                            request_id,
+                            caller,
+                            kind,
+                            path,
+                        )
                         .await;
                 }
             }

@@ -19,7 +19,7 @@ use super::{
     options::ScopedStorage,
     ownership,
     views::{ViewDefinition, ViewPath},
-    CatalogOwnership, LanceCatalog, NamespaceIdentity, ObjectPath,
+    CatalogOwnership, LanceCatalog, NamespaceIdentity, ObjectPath, RelationKind,
 };
 use crate::{
     external, invalid,
@@ -161,30 +161,49 @@ impl ScopedCatalogSnapshot {
         path: &[String],
         expected: NamespaceIdentity,
     ) -> Result<WriteIntent> {
-        let change = self.owned_view_drop(path, expected)?;
+        let change = self.owned_relation_drop(RelationKind::View, path, expected)?;
         self.prepare_catalog_change(&change, Some(expected)).await
     }
 
-    fn owned_view_drop(
+    /// Prepare an exact manifest-only drop of an owned table. A dependency
+    /// from any saved view blocks the drop, regardless of view visibility.
+    pub async fn prepare_drop_table(
         &self,
         path: &[String],
         expected: NamespaceIdentity,
+    ) -> Result<WriteIntent> {
+        let change = self.owned_relation_drop(RelationKind::Table, path, expected)?;
+        self.prepare_catalog_change(&change, Some(expected)).await
+    }
+
+    fn owned_relation_drop(
+        &self,
+        kind: RelationKind,
+        path: &[String],
+        expected: NamespaceIdentity,
     ) -> Result<CatalogChange> {
-        if path.len() < 2 || self.views.get(path).and_then(|view| view.identity) != Some(expected) {
+        if path.len() < 2 || self.ownership.relations.get(path) != Some(&(kind, Some(expected))) {
             return Err(invalid(
-                "Expected the original owned view inside a namespace",
+                "Expected the original owned relation inside a namespace",
             ));
         }
-        Ok(CatalogChange::DropView {
-            path: path.to_vec(),
-            if_exists: false,
+        let path = path.to_vec();
+        Ok(match kind {
+            RelationKind::View => CatalogChange::DropView {
+                path,
+                if_exists: false,
+            },
+            RelationKind::Table => CatalogChange::DropTable {
+                path,
+                if_exists: false,
+            },
         })
     }
 
     async fn prepare_catalog_change(
         &self,
         change: &CatalogChange,
-        expected_view: Option<NamespaceIdentity>,
+        expected_drop: Option<NamespaceIdentity>,
     ) -> Result<WriteIntent> {
         let storage = self
             .catalog
@@ -199,7 +218,7 @@ impl ScopedCatalogSnapshot {
             creation_transaction: self.generation.clone(),
         };
         ScopedStorage::check_location(self.catalog.root(), &intent.uri).await?;
-        change_rows(&intent, change, storage.options(), true, expected_view).await?;
+        change_rows(&intent, change, storage.options(), true, expected_drop).await?;
         Ok(intent)
     }
 
@@ -297,11 +316,36 @@ impl ScopedCatalogSnapshot {
         path: &[String],
         expected: NamespaceIdentity,
     ) -> Result<u64> {
-        let change = self.owned_view_drop(path, expected)?;
+        self.publish_relation_drop(RelationKind::View, intent, path, expected)
+            .await
+    }
+
+    /// Unregister only this exact owned table in the pinned manifest slot.
+    /// The table dataset and all of its files remain untouched.
+    pub async fn publish_drop_table(
+        &self,
+        intent: &WriteIntent,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<u64> {
+        self.publish_relation_drop(RelationKind::Table, intent, path, expected)
+            .await
+    }
+
+    async fn publish_relation_drop(
+        &self,
+        kind: RelationKind,
+        intent: &WriteIntent,
+        path: &[String],
+        expected: NamespaceIdentity,
+    ) -> Result<u64> {
+        let change = self.owned_relation_drop(kind, path, expected)?;
         if !self.is_catalog_intent(intent) || self.version != intent.read_version {
-            return Err(invalid("Expected a view drop for this catalog snapshot"));
+            return Err(invalid(
+                "Expected a relation drop for this catalog snapshot",
+            ));
         }
-        super::write::publish_scoped_view_drop(&self.catalog, intent, &change, expected).await
+        super::write::publish_scoped_relation_drop(&self.catalog, intent, &change, expected).await
     }
 
     /// Read-only recovery of an exact tagged catalog overwrite. Never opens
@@ -350,6 +394,21 @@ impl ScopedCatalogSnapshot {
             return Ok(None);
         }
         self.committed_catalog_change(ScopedCatalogOperation::ViewDrop(original), view, intent)
+            .await
+    }
+
+    /// Read-only proof of the original table drop, never inferred from table
+    /// absence, the replacement's identity, or the presence of old files.
+    pub async fn committed_table_drop(
+        &self,
+        table: &[String],
+        original: NamespaceIdentity,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if table.len() < 2 {
+            return Ok(None);
+        }
+        self.committed_catalog_change(ScopedCatalogOperation::TableDrop(original), table, intent)
             .await
     }
 

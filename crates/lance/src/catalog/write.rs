@@ -7,7 +7,8 @@ use super::{change::change_rows, options::ScopedStorage, LanceCatalog};
 use crate::{
     external, invalid,
     recovery::{resolve_scoped_catalog, ScopedCatalogOperation},
-    storage_options, NamespaceIdentity, WriteIntent, WriteKind, WriteOptions, WriteResolution,
+    storage_options, NamespaceIdentity, RelationKind, WriteIntent, WriteKind, WriteOptions,
+    WriteResolution,
 };
 use datafusion::{
     arrow::{
@@ -83,7 +84,7 @@ pub(super) async fn publish_scoped_creation(
     publish(intent, change, reader, options, None, Some(catalog), None).await
 }
 
-pub(super) async fn publish_scoped_view_drop(
+pub(super) async fn publish_scoped_relation_drop(
     catalog: &LanceCatalog,
     intent: &WriteIntent,
     change: &CatalogChange,
@@ -108,24 +109,25 @@ async fn publish(
     options: WriteOptions,
     inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
     catalog: Option<&LanceCatalog>,
-    expected_view: Option<NamespaceIdentity>,
+    expected_drop: Option<NamespaceIdentity>,
 ) -> Result<u64> {
-    let scoped_operation = match (catalog, change, reader.is_some(), expected_view) {
+    let scoped_operation = match (catalog, change, reader.is_some(), expected_drop) {
         (Some(_), CatalogChange::CreateOwnedTable { path, .. }, true, None) => {
             Some((ScopedCatalogOperation::TableCreation, path.as_slice()))
         }
         (Some(_), CatalogChange::CreateOwnedNamespace { path, .. }, false, None) => {
             Some((ScopedCatalogOperation::NamespaceCreation, path.as_slice()))
         }
-        (
-            Some(_),
-            CatalogChange::DropView {
-                path,
-                if_exists: false,
-            },
-            false,
-            Some(identity),
-        ) if path.len() > 1 => Some((ScopedCatalogOperation::ViewDrop(identity), path.as_slice())),
+        (Some(_), change, false, Some(identity)) => {
+            let (kind, path) = change
+                .scoped_drop()
+                .ok_or_else(|| invalid("Expected a scoped owned relation drop"))?;
+            let operation = match kind {
+                RelationKind::View => ScopedCatalogOperation::ViewDrop(identity),
+                RelationKind::Table => ScopedCatalogOperation::TableDrop(identity),
+            };
+            Some((operation, path))
+        }
         (Some(_), change, false, None) => Some((
             ScopedCatalogOperation::ViewCreation,
             change
@@ -185,7 +187,7 @@ async fn publish(
         return Err(invalid("Catalog generation changed"));
     }
     let (batch, mut additions, keep, stage, updates, root_update) =
-        change_rows(intent, change, storage()?, catalog.is_some(), expected_view).await?;
+        change_rows(intent, change, storage()?, catalog.is_some(), expected_drop).await?;
     let mut count = 0;
     if stage {
         let root = intent

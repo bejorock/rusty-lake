@@ -2448,6 +2448,277 @@ async fn check_scoped_view_drop() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
+async fn scoped_drop_table_isolated_and_replay_never_drops_replacement() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(60), check_scoped_table_drop()).await?
+}
+
+async fn check_scoped_table_drop() -> Result<()> {
+    const DROP: &str = "DROP TABLE erica.public.orders";
+    const READ: &str = "SELECT value FROM erica.public.orders";
+    const REQUEST: &str = "617be204-d8ce-4afd-bf85-18e1b92d5868";
+    const USAGE: u8 = 1;
+    const ROLE: u8 = 2;
+    let root = tempfile::tempdir()?;
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    let (catalog_a, database, schema, orders) = seed_orders(&a, "a", 41, ALICE_ID).await?;
+    let (catalog_b, ..) = seed_orders(&b, "b", 73, BOB_ID).await?;
+    let table = lance::resolved_path("erica", "public", "orders");
+    let protected = lance::resolved_path("erica", "public", "protected_orders");
+    let role = Uuid::new_v4();
+    let owning_role = NamespaceOwner::Role(role);
+    let original = NamespaceIdentity {
+        id: orders,
+        owner: owning_role,
+    };
+    publish_catalog_fixture(
+        &catalog_a,
+        &CatalogChange::SetRelationOwner {
+            path: table.clone(),
+            kind: lance::RelationKind::Table,
+            expected: Some(NamespaceIdentity {
+                id: orders,
+                owner: NamespaceOwner::User(ALICE_ID),
+            }),
+            identity: original,
+        },
+    )
+    .await?;
+    seed_int_table_owned(&a, "protected_orders", 52, owning_role).await?;
+    let a_snapshot = catalog_a.scoped_snapshot().await?;
+    let hidden_view = CatalogChange::CreateView {
+        path: lance::resolved_path("erica", "public", "private_summary"),
+        definition: lance::ViewDefinition {
+            query: "SELECT value FROM erica.public.protected_orders".into(),
+            dependencies: [protected].into(),
+            root_resolution: true,
+            identity: Some(NamespaceIdentity::new(NamespaceOwner::User(ALICE_ID))),
+        },
+    };
+    let intent = a_snapshot.prepare_create_view(&hidden_view).await?;
+    a_snapshot
+        .publish_create_view(&intent, &hidden_view)
+        .await?;
+    let a_before = catalog_a.scoped_snapshot().await?.version();
+    let b_before = catalog_b.scoped_snapshot().await?.version();
+    let (mut services, scheduler) = cluster(
+        root.path(),
+        ExecutionExtensions::new()
+            .with_scan_storage_resolver(LocalScopes([("a", a.clone()), ("b", b)])),
+    )
+    .await?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let passwords = passwords(root.path())?;
+    let grants = Arc::new(AtomicU8::new(USAGE | ROLE));
+    let journal_a = root.path().join("table-drop-a");
+    let journal_b = root.path().join("table-drop-b");
+
+    for phase in 0..3 {
+        let mut config = ScopedReadConfig::new(
+            passwords.clone(),
+            FrontendTls {
+                cert: tls.cert.clone(),
+                key: tls.key.clone(),
+            },
+        )
+        .with_local_write_journal("a", catalog_a.clone(), &journal_a)
+        .with_local_write_journal("b", catalog_b.clone(), &journal_b);
+        let replacement = if phase == 2 {
+            Some(seed_int_table_owned(&a, "orders", 99, owning_role).await?)
+        } else {
+            None
+        };
+        if phase > 0 {
+            config = config.with_drop_table();
+        }
+        config.scheduler = format!("df://127.0.0.1:{scheduler}");
+        config.flight_bind = ([127, 0, 0, 1], 0).into();
+        config.execution_timeout = Duration::from_secs(10);
+        let (selected_a, selected_b, policy) =
+            (catalog_a.clone(), catalog_b.clone(), grants.clone());
+        let frontend = FrontendServer::start_scoped_reads(
+            config,
+            ExecutionExtensions::new(),
+            move |caller: ExtensionCaller, warehouse: String| {
+                std::future::ready(Ok(match (caller.principal(), warehouse.as_str()) {
+                    (Some("alice"), "a") => Some((selected_a.clone(), ALICE_ID)),
+                    (Some("bob"), "a") => Some((selected_a.clone(), BOB_ID)),
+                    (Some("bob"), "b" | "b-read") => Some((selected_b.clone(), BOB_ID)),
+                    _ => None,
+                }))
+            },
+            move |caller: ExtensionCaller, warehouse: String| {
+                let mut access = match caller.principal() {
+                    Some("alice") => ScopedReadAccess::new(ALICE_ID).with_select(orders),
+                    _ => ScopedReadAccess::new(BOB_ID),
+                };
+                if caller.principal() == Some("bob") && warehouse == "a" {
+                    let bits = policy.load(Ordering::SeqCst);
+                    access = access.with_select(orders);
+                    if bits & USAGE != 0 {
+                        access = access.with_usage(database).with_usage(schema);
+                    }
+                    if bits & ROLE != 0 {
+                        access = access.with_role(role);
+                    }
+                }
+                std::future::ready(Ok(Some(access)))
+            },
+        )
+        .await?;
+        let endpoint = endpoint(&frontend, ca.clone())?;
+        let (stop, closed) = tokio::sync::oneshot::channel();
+        let mut serving = tokio::task::JoinSet::new();
+        serving.spawn(frontend.serve(async {
+            let _ = closed.await;
+        }));
+        let connect = |warehouse, user, password| {
+            let endpoint = endpoint.clone();
+            async move {
+                let mut client = Client::new(endpoint.connect().await?);
+                client.set_header(WAREHOUSE_HEADER, warehouse);
+                client.handshake(user, password).await?;
+                Ok::<_, anyhow::Error>(client)
+            }
+        };
+        let mut alice = connect("a", "alice", ALICE_PASSWORD).await?;
+        let mut bob_a = connect("a", "bob", BOB_PASSWORD).await?;
+        let mut bob_b = connect("b", "bob", BOB_PASSWORD).await?;
+        bob_a.set_header(WAREHOUSE_HEADER, "b");
+        assert_eq!(
+            namespace_sql_info(&mut bob_a).await?,
+            [phase == 0, false, false]
+        );
+        if phase == 0 {
+            bob_a.set_header("erica-request-id", REQUEST);
+            expect_code(
+                bob_a.execute_update(DROP.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            assert_eq!(values_for_sql(&mut bob_a, READ).await?, [41]);
+        } else if phase == 1 {
+            expect_code(
+                bob_a.execute_update(DROP.into(), None).await,
+                Code::InvalidArgument,
+            )?;
+            bob_a.set_header("erica-request-id", REQUEST);
+            let mut unbound = connect("b-read", "bob", BOB_PASSWORD).await?;
+            unbound.set_header("erica-request-id", REQUEST);
+            expect_code(
+                unbound.execute_update(DROP.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            alice.set_header("erica-request-id", REQUEST);
+            assert_eq!(values_for_sql(&mut alice, READ).await?, [41]);
+            expect_code(
+                alice.execute_update(DROP.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            for sql in [
+                "DROP TABLE IF EXISTS erica.public.orders",
+                "DROP TABLE erica.public.orders CASCADE",
+                "DROP TABLE erica.public.orders RESTRICT",
+                "DROP TABLE erica.public.orders, erica.public.protected_orders",
+                "DROP TABLE erica.public.orders; SELECT 1",
+                "DROP TABLE erica.public.private_summary",
+                "CREATE TABLE erica.public.new_table (value BIGINT)",
+            ] {
+                assert!(
+                    bob_a.execute_update(sql.into(), None).await.is_err(),
+                    "{sql}"
+                );
+            }
+            for bits in [USAGE, ROLE] {
+                grants.store(bits, Ordering::SeqCst);
+                expect_code(
+                    bob_a.execute_update(DROP.into(), None).await,
+                    Code::PermissionDenied,
+                )?;
+            }
+            grants.store(USAGE | ROLE, Ordering::SeqCst);
+            assert!(bob_a
+                .execute(
+                    "SELECT value FROM erica.public.private_summary".into(),
+                    None
+                )
+                .await
+                .is_err());
+            let before = std::fs::read(journal_a.join("operations.json"))?;
+            expect_code(
+                bob_a
+                    .execute_update("DROP TABLE erica.public.protected_orders".into(), None)
+                    .await,
+                Code::FailedPrecondition,
+            )?;
+            assert_eq!(std::fs::read(journal_a.join("operations.json"))?, before);
+            assert_eq!(catalog_a.scoped_snapshot().await?.version(), a_before);
+            assert_eq!(
+                values_for_sql(
+                    &mut bob_a,
+                    "SELECT value FROM erica.public.protected_orders"
+                )
+                .await?,
+                [52]
+            );
+
+            let ticket = issue(&mut bob_a, READ).await?;
+            assert_eq!(bob_a.execute_update(DROP.into(), None).await?, 0);
+            rejected(&mut bob_a, &ticket, Code::PermissionDenied).await?;
+            assert!(bob_a.execute(READ.into(), None).await.is_err());
+            let dropped = catalog_a.scoped_snapshot().await?;
+            assert!(!dropped.ownership().relations.contains_key(&table));
+            assert_eq!(dropped.version(), a_before + 1);
+            assert_eq!(bob_a.execute_update(DROP.into(), None).await?, 0);
+        } else {
+            assert_ne!(replacement, Some(original.id));
+            bob_a.set_header("erica-request-id", REQUEST);
+            for bits in [USAGE, ROLE] {
+                grants.store(bits, Ordering::SeqCst);
+                expect_code(
+                    bob_a.execute_update(DROP.into(), None).await,
+                    Code::PermissionDenied,
+                )?;
+            }
+            grants.store(USAGE | ROLE, Ordering::SeqCst);
+            let before = std::fs::read(journal_a.join("operations.json"))?;
+            expect_code(
+                bob_a.execute_update(format!("{DROP};"), None).await,
+                Code::InvalidArgument,
+            )?;
+            assert_eq!(bob_a.execute_update(DROP.into(), None).await?, 0);
+            assert_eq!(std::fs::read(journal_a.join("operations.json"))?, before);
+            let snapshot = catalog_a.scoped_snapshot().await?;
+            assert_eq!(snapshot.version(), a_before + 2);
+            assert_eq!(
+                snapshot.ownership().relations[&table].1.unwrap().id,
+                replacement.unwrap()
+            );
+            assert_eq!(values_for_sql(&mut bob_a, READ).await?, [99]);
+        }
+        assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+        assert_eq!(values_for_sql(&mut bob_b, READ).await?, [73]);
+        drop((alice, bob_a, bob_b));
+        stop.send(()).ok();
+        serving.join_next().await.unwrap()??;
+    }
+    services.shutdown().await;
+    Ok(())
+}
+
+async fn publish_catalog_fixture(catalog: &LanceCatalog, change: &CatalogChange) -> Result<()> {
+    lance::publish_catalog_change(
+        &lance::prepare_catalog_write(catalog.root()).await?,
+        change,
+        None,
+        Default::default(),
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires OpenSSL and disposable loopback TLS and Ballista services"]
 async fn scoped_insert_select_checks_every_source_in_the_bound_warehouse() -> Result<()> {
@@ -2744,8 +3015,17 @@ async fn seed_orders(
 }
 
 async fn seed_int_table(root: &Path, name: &str, value: i64, owner: Uuid) -> Result<Uuid> {
+    seed_int_table_owned(root, name, value, NamespaceOwner::User(owner)).await
+}
+
+async fn seed_int_table_owned(
+    root: &Path,
+    name: &str,
+    value: i64,
+    owner: NamespaceOwner,
+) -> Result<Uuid> {
     let root = root.to_str().unwrap();
-    let table = NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let table = NamespaceIdentity::new(owner);
     let batch =
         RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![value])) as _)])?;
     let batch_schema = batch.schema();

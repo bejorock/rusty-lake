@@ -561,6 +561,7 @@ async fn scoped_restart_recovers_only_exact_view_creation() -> anyhow::Result<()
 
 #[tokio::test]
 async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result<()> {
+    use crate::control::journal::DroppedRelation;
     use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, ViewDefinition};
     use uuid::Uuid;
 
@@ -607,8 +608,14 @@ async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result
     let owner = owner.to_string();
     let request = Uuid::new_v4().to_string();
     let journal = open("scoped-state")?;
-    let operation =
-        journal.begin_view_drop(key.clone(), sql, intent.clone(), &request, &owner, original)?;
+    let operation = journal.begin_relation_drop(
+        key.clone(),
+        sql,
+        intent.clone(),
+        &request,
+        &owner,
+        DroppedRelation::View(original),
+    )?;
     assert!(journal.recover(&operation.id).await.is_err());
     assert!(journal.admit_namespace_change().is_err());
     assert!(snapshot
@@ -680,13 +687,185 @@ async fn scoped_restart_recovers_only_the_original_view_drop() -> anyhow::Result
     drop(journal);
     // Bindings with the wrong original identity cannot clear the pending barrier.
     let journal = open("wrong-original")?;
-    let wrong = journal.begin_view_drop(key, sql, intent, &request, &owner, replacement)?;
+    let wrong = journal.begin_relation_drop(
+        key,
+        sql,
+        intent,
+        &request,
+        &owner,
+        DroppedRelation::View(replacement),
+    )?;
     assert!(journal.recover(&wrong.id).await.is_err());
     assert!(journal.admit_namespace_change().is_err());
     let end = catalog.scoped_snapshot().await?;
     assert_eq!(end.version(), replaced.version());
     assert_eq!(end.views()[&path].identity, Some(replacement));
     assert_eq!(entries()?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_restart_recovers_only_the_original_table_drop() -> anyhow::Result<()> {
+    use crate::control::journal::DroppedRelation;
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, RelationKind};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+    };
+    use uuid::Uuid;
+
+    fn data_files(path: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                files.extend(data_files(&entry.path())?);
+            } else {
+                files.insert(entry.path(), fs::read(entry.path())?);
+            }
+        }
+        Ok(files)
+    }
+
+    let (dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let path = lance::resolved_path("erica", "public", "Archived");
+    let key = lance::ledger_key(&path);
+    let sql = "DROP TABLE erica.public.\"Archived\"";
+    let owner = Uuid::new_v4();
+    let original = NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let replacement = NamespaceIdentity::new(original.owner);
+    let create = |identity| CatalogChange::CreateOwnedTable {
+        path: path.clone(),
+        if_not_exists: false,
+        identity,
+    };
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let empty = catalog.scoped_snapshot().await?;
+    let creation = empty.prepare_create_table(&create(original)).await?;
+    empty
+        .publish_create_table(&creation, &create(original), schema.clone())
+        .await?;
+    let snapshot = catalog.scoped_snapshot().await?;
+    let (_, dataset) = snapshot.prepare_append(&path).await?;
+    let dataset_path = Path::new(dataset.uri.strip_prefix("file://").unwrap_or(&dataset.uri));
+    let before = data_files(dataset_path)?;
+    assert!(!before.is_empty());
+    let open = |state: &str| {
+        Journal::open_scoped(
+            &dir.path().join(state),
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let intent = snapshot.prepare_drop_table(&path, original).await?;
+    let request = Uuid::new_v4().to_string();
+    let owner = owner.to_string();
+    let journal = open("table-drop-state")?;
+    let operation = journal.begin_relation_drop(
+        key.clone(),
+        sql,
+        intent.clone(),
+        &request,
+        &owner,
+        DroppedRelation::Table(original),
+    )?;
+    assert!(journal.recover(&operation.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    assert!(snapshot
+        .prepare_drop_table(&path, replacement)
+        .await
+        .is_err());
+    assert!(snapshot
+        .publish_drop_table(&intent, &path, replacement)
+        .await
+        .is_err());
+    assert_eq!(
+        snapshot
+            .publish_drop_table(&intent, &path, original)
+            .await?,
+        0
+    );
+    assert_eq!(
+        data_files(dataset_path)?,
+        before,
+        "DROP TABLE must not change the original dataset"
+    );
+    drop(journal);
+
+    let dropped = catalog.scoped_snapshot().await?;
+    assert!(!dropped.ownership().relations.contains_key(&path));
+    assert_eq!(dropped.version(), snapshot.version() + 1);
+    let new_creation = dropped.prepare_create_table(&create(replacement)).await?;
+    dropped
+        .publish_create_table(&new_creation, &create(replacement), schema)
+        .await?;
+    let replaced = catalog.scoped_snapshot().await?;
+    assert_eq!(
+        snapshot
+            .publish_drop_table(&intent, &path, original)
+            .await?,
+        0
+    );
+    let mut stale = intent.clone();
+    stale.mutation_id = Uuid::new_v4().to_string();
+    assert!(snapshot
+        .publish_drop_table(&stale, &path, original)
+        .await
+        .is_err());
+    assert_eq!(
+        replaced
+            .committed_table_drop(&path, original, &intent)
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        replaced
+            .committed_table_drop(&path, replacement, &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        replaced
+            .committed_table_drop(&path, original, &creation)
+            .await?,
+        None
+    );
+    assert_eq!(
+        replaced
+            .committed_view_drop(&path, original, &intent)
+            .await?,
+        None
+    );
+    let journal = open("table-drop-state")?;
+    let recovered = journal.recover(&operation.id).await?;
+    assert_eq!(recovered.rows, Some(0));
+    assert_eq!(recovered.dropped_table, Some(original));
+    journal.admit_namespace_change()?;
+    drop(journal);
+
+    let journal = open("wrong-original-table")?;
+    let wrong = journal.begin_relation_drop(
+        key,
+        sql,
+        intent,
+        &request,
+        &owner,
+        DroppedRelation::Table(replacement),
+    )?;
+    assert!(journal.recover(&wrong.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    let end = catalog.scoped_snapshot().await?;
+    assert_eq!(end.version(), replaced.version());
+    assert_eq!(
+        end.ownership().relations[&path],
+        (RelationKind::Table, Some(replacement))
+    );
+    assert_eq!(data_files(dataset_path)?, before);
     Ok(())
 }
 

@@ -10,7 +10,7 @@ mod namespace;
 #[cfg(test)]
 pub(crate) use ddl::update;
 pub(crate) use ddl::{
-    catalog_change, catalog_change_in, create_view_statement, ddl_plan, drop_view_statement,
+    catalog_change, catalog_change_in, create_view_statement, ddl_plan, drop_relation_statement,
     is_catalog_ddl, is_create_table, scoped_create_table, target, write_options,
 };
 pub(crate) use ingest::decode_ingest;

@@ -116,6 +116,7 @@ pub struct ScopedReadConfig {
     create_table: bool,
     create_view: bool,
     drop_view: bool,
+    drop_table: bool,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
@@ -171,6 +172,7 @@ impl ScopedReadConfig {
             create_table: false,
             create_view: false,
             drop_view: false,
+            drop_table: false,
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
             warehouse_access_admin: None,
@@ -273,6 +275,15 @@ impl ScopedReadConfig {
     /// `erica-request-id` UUID. Replays never drop a replacement view.
     pub fn with_drop_view(mut self) -> Self {
         self.drop_view = true;
+        self
+    }
+
+    /// Allow metadata-only DROP TABLE of one owned table in an existing
+    /// namespace. Requires a bound journal, ancestor USAGE, and a stable
+    /// `erica-request-id` UUID. Saved view dependencies block the drop; the
+    /// underlying dataset stays intact. Replays never drop a replacement.
+    pub fn with_drop_table(mut self) -> Self {
+        self.drop_table = true;
         self
     }
 
@@ -406,6 +417,10 @@ impl FrontendServer {
             !config.drop_view || has_journal_source,
             "Scoped view deletion requires a local write journal"
         );
+        ensure!(
+            !config.drop_table || has_journal_source,
+            "Scoped table deletion requires a local write journal"
+        );
         if let Some(limit) = config.create_ingest_max_bytes {
             ensure!(
                 limit > 0,
@@ -443,6 +458,7 @@ impl FrontendServer {
         frontend.service.scoped_create_table = config.create_table;
         frontend.service.scoped_create_view = config.create_view;
         frontend.service.scoped_drop_view = config.drop_view;
+        frontend.service.scoped_drop_table = config.drop_table;
         frontend.service.warehouse_access_admin = config.warehouse_access_admin;
         Ok(frontend)
     }

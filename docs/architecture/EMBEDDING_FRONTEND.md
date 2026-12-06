@@ -75,7 +75,7 @@ Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepa
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-When opened, a journal can confirm a pending append, table/namespace/view creation, or view deletion by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A view deletion also binds the original view identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
+When opened, a journal can confirm a pending append, table/namespace/view creation, or table/view deletion by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. A deletion also binds the original table or view identity. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
 
 ### Opt in to write-journal inspection
 
@@ -131,6 +131,12 @@ The frontend plans the definition against authorized native base tables in the b
 `config.with_drop_view()` enables plain `DROP VIEW erica.public.order_values` as a Flight SQL statement update. It requires a bound journal, ownership of the view (directly or through a role), and ownership or `USAGE` on every ancestor namespace. Owning the namespace alone does not suffice. `SELECT` on the view or its base tables is not required. The frontend removes only the view definition from the bound warehouse's manifest; it does not modify source tables or submit a worker job.
 
 Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). To retry, use the same UUID, exact SQL, principal, and warehouse. The frontend rechecks ancestor access and ownership of the original view before reporting the recorded or proven outcome. Retry never drops a same-name replacement, even one owned by the same principal. If the original commit cannot be proven, the journal keeps its write barrier. `IF EXISTS`, multiple targets, `CASCADE`, `RESTRICT`, root-level views, and prepared updates are not supported by this option.
+
+### Opt in to table deletion
+
+`config.with_drop_table()` enables plain `DROP TABLE erica.public.orders` as a Flight SQL statement update. It requires a bound journal, direct or role ownership of the table, and ownership or `USAGE` on every ancestor namespace. An existing saved view dependency blocks the operation, even if the caller cannot see the view. The frontend only unregisters the table in the bound warehouse’s manifest; it neither removes dataset files nor submits a worker job.
+
+Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). Retry with the same UUID, exact SQL, principal, and warehouse. The frontend rechecks current ancestor access and ownership of the original table before returning the recorded or proven outcome. It never deletes a same-name replacement. Inconclusive evidence leaves the journal barrier in place. `IF EXISTS`, multiple targets, `CASCADE`, `RESTRICT`, root-level tables, and prepared updates are not supported. This option does not enable table creation, view deletion, or physical cleanup.
 
 ### Opt in to Arrow bulk ingestion
 

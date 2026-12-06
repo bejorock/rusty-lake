@@ -126,9 +126,13 @@ fn plain_view(view: &CreateView) -> Result<(lance::ViewPath, String), Status> {
     Ok((view_path(&view.name)?, query))
 }
 
-/// Extract a single unmodified DROP VIEW inside an existing namespace. The
-/// same resolved path is used at admission and when examining journal evidence.
-pub(crate) fn drop_view_statement(sql: &str) -> Result<Option<lance::ViewPath>, Status> {
+/// Extract a single unmodified DROP TABLE or DROP VIEW inside an existing
+/// namespace. Admission and journal evidence use the same resolved path.
+pub(crate) fn drop_relation_statement(
+    sql: &str,
+    allowed: impl FnOnce(lance::RelationKind) -> bool,
+) -> Result<Option<(lance::RelationKind, lance::ObjectPath)>, Status> {
+    use lance::RelationKind;
     let Ok(statements) = DFParser::parse_sql(sql) else {
         return Ok(None);
     };
@@ -136,29 +140,41 @@ pub(crate) fn drop_view_statement(sql: &str) -> Result<Option<lance::ViewPath>, 
         return Ok(None);
     };
     let Ast::Drop {
-        object_type: ObjectType::View,
-        names,
-        ..
+        object_type, names, ..
     } = ast.as_ref()
     else {
         return Ok(None);
     };
+    let (kind, keyword, noun) = match object_type {
+        ObjectType::Table => (RelationKind::Table, "TABLE", "table"),
+        ObjectType::View => (RelationKind::View, "VIEW", "view"),
+        _ => return Ok(None),
+    };
+    if !allowed(kind) {
+        return Ok(None);
+    }
     if statements.len() != 1 {
         return Err(invalid("Exactly one statement is required"));
     }
-    let plain = || Status::unimplemented("Only plain DROP VIEW of one view is supported");
+    let plain = || {
+        Status::unimplemented(format!(
+            "Only plain DROP {keyword} of one {noun} is supported"
+        ))
+    };
     let [name] = names.as_slice() else {
         return Err(plain());
     };
-    let expected = DFParser::parse_sql(&format!("DROP VIEW {name}")).map_err(invalid)?;
+    let expected = DFParser::parse_sql(&format!("DROP {keyword} {name}")).map_err(invalid)?;
     if expected.front() != Some(statement) {
         return Err(plain());
     }
-    let path = view_path(name)?;
+    let path = lance::object_path(name).map_err(invalid)?;
     if path.len() < 2 {
-        return Err(invalid("DROP VIEW requires a view inside a namespace"));
+        return Err(invalid(format!(
+            "DROP {keyword} requires a {noun} inside a namespace"
+        )));
     }
-    Ok(Some(path))
+    Ok(Some((kind, path)))
 }
 
 /// Plan only schema-only creation without ever registering or resolving tables.

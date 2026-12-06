@@ -170,17 +170,18 @@ impl Access {
         Ok(())
     }
 
-    pub(crate) fn require_view_owner(
+    pub(crate) fn require_drop_owner(
         &self,
         principal: &store::Principal,
         path: &[String],
+        kind: RelationKind,
     ) -> Result<NamespaceIdentity, Status> {
-        self.owner(principal, path, Resource::Relation(RelationKind::View))
+        self.owner(principal, path, Resource::Relation(kind))
     }
 
     /// A replay is about the old object, not whatever now has its name.
     /// The original owning role (if any) and all ancestor rights must still hold.
-    pub(crate) fn authorize_view_drop_replay(
+    pub(crate) fn authorize_relation_drop_replay(
         &self,
         principal: &store::Principal,
         path: &[String],

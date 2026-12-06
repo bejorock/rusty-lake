@@ -179,6 +179,7 @@ impl SqlService {
             .is_some_and(|reader| reader.write_state.is_some());
         let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
         let can_create_table = has_journal && self.scoped_create_table;
+        let can_drop_table = has_journal && self.scoped_drop_table;
         let can_create_namespace = has_journal && self.scoped_create_namespace;
         let can_manage_views = has_journal && (self.scoped_create_view || self.scoped_drop_view);
         let can_ingest = has_journal && self.app.max_upload_bytes > 0;
@@ -189,6 +190,7 @@ impl SqlService {
             scoped
                 && !(can_insert
                     || can_create_table
+                    || can_drop_table
                     || can_create_namespace
                     || can_manage_views
                     || can_ingest
