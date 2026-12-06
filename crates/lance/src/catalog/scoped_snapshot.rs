@@ -146,6 +146,15 @@ impl ScopedCatalogSnapshot {
         self.prepare_creation(change).await
     }
 
+    /// Prepare a journal intent for an owned view in an existing namespace.
+    /// The controller supplies a validated definition and its native dependencies.
+    pub async fn prepare_create_view(&self, change: &CatalogChange) -> Result<WriteIntent> {
+        if change.scoped_view_path().is_none() {
+            return Err(invalid("Expected an owned view inside a namespace"));
+        }
+        self.prepare_creation(change).await
+    }
+
     async fn prepare_creation(&self, change: &CatalogChange) -> Result<WriteIntent> {
         let storage = self
             .catalog
@@ -226,6 +235,30 @@ impl ScopedCatalogSnapshot {
         .await
     }
 
+    /// Publish an owned view in the pinned manifest slot without staging a table.
+    pub async fn publish_create_view(
+        &self,
+        intent: &WriteIntent,
+        change: &CatalogChange,
+    ) -> Result<u64> {
+        if change.scoped_view_path().is_none()
+            || !self.is_catalog_intent(intent)
+            || self.version != intent.read_version
+        {
+            return Err(invalid(
+                "Expected a view creation for this catalog snapshot",
+            ));
+        }
+        super::write::publish_scoped_creation(
+            &self.catalog,
+            intent,
+            change,
+            None,
+            WriteOptions::default(),
+        )
+        .await
+    }
+
     /// Read-only recovery of an exact tagged catalog overwrite. Never opens
     /// an untrusted journal URI or writes a fence to an unresolved slot.
     pub async fn committed_table_creation(
@@ -244,6 +277,19 @@ impl ScopedCatalogSnapshot {
         intent: &WriteIntent,
     ) -> Result<Option<u64>> {
         self.committed_creation(ScopedCreation::Namespace, namespace, intent)
+            .await
+    }
+
+    /// Read-only proof for an owned view creation, never a table or namespace creation.
+    pub async fn committed_view_creation(
+        &self,
+        view: &[String],
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if view.len() < 2 {
+            return Ok(None);
+        }
+        self.committed_creation(ScopedCreation::View, view, intent)
             .await
     }
 

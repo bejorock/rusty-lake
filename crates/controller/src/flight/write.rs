@@ -129,6 +129,7 @@ impl SqlService {
                     || self.scoped_insert_select
                     || self.scoped_create_namespace
                     || self.scoped_create_table
+                    || self.scoped_create_view
                     || warehouse_access.is_some()
                     || recovery.is_some()))
         {
@@ -197,6 +198,15 @@ impl SqlService {
                 return self
                     .execute_scoped_create_namespace(&command.query, request_id, caller, change)
                     .await;
+            }
+            if self.scoped_create_view {
+                if let Some((path, query)) =
+                    crate::catalog::management::create_view_statement(&command.query)?
+                {
+                    return self
+                        .execute_scoped_create_view(&command.query, request_id, caller, path, query)
+                        .await;
+                }
             }
             if crate::catalog::management::is_create_table(&command.query) {
                 return self

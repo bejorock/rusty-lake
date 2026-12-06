@@ -114,6 +114,7 @@ pub struct ScopedReadConfig {
     insert_select: bool,
     create_namespace: bool,
     create_table: bool,
+    create_view: bool,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
@@ -167,6 +168,7 @@ impl ScopedReadConfig {
             insert_select: false,
             create_namespace: false,
             create_table: false,
+            create_view: false,
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
             warehouse_access_admin: None,
@@ -253,6 +255,14 @@ impl ScopedReadConfig {
     /// bound journal and native namespace ownership or USAGE and CREATE grants.
     pub fn with_create_table(mut self) -> Self {
         self.create_table = true;
+        self
+    }
+
+    /// Allow plain CREATE VIEW in an existing namespace. Requires a bound
+    /// journal, native namespace creation rights and SELECT on each base table.
+    /// This does not enable view replacement, deletion or other DDL.
+    pub fn with_create_view(mut self) -> Self {
+        self.create_view = true;
         self
     }
 
@@ -378,6 +388,10 @@ impl FrontendServer {
             !config.create_namespace || has_journal_source,
             "Scoped namespace creation requires a local write journal"
         );
+        ensure!(
+            !config.create_view || has_journal_source,
+            "Scoped view creation requires a local write journal"
+        );
         if let Some(limit) = config.create_ingest_max_bytes {
             ensure!(
                 limit > 0,
@@ -413,6 +427,7 @@ impl FrontendServer {
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_create_namespace = config.create_namespace;
         frontend.service.scoped_create_table = config.create_table;
+        frontend.service.scoped_create_view = config.create_view;
         frontend.service.warehouse_access_admin = config.warehouse_access_admin;
         Ok(frontend)
     }

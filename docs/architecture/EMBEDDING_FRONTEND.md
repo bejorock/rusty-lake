@@ -69,13 +69,13 @@ SQL and metadata use the same native ownership rules: each ancestor namespace re
 
 Existing saved views can be queried and discovered only when the caller can read both the view and every base table it references. Definitions and ownership come from the same warehouse catalog snapshot. The server checks the view's actual dependencies against the saved list, hides its SQL text from metadata, and rechecks permissions on prepared reads and result tickets.
 
-Creating or dropping views, index discovery and administration, and managed accounts are not available in this mode. Configure [worker storage scoping](QUERY_EXTENSIONS.md#scope-lance-storage-on-workers) for each returned catalog and keep the scheduler and workers private. The stock startup APIs and clients do not need this header.
+Creating views requires the [separate opt-in below](#opt-in-to-view-creation). Dropping views, index discovery and administration, and managed accounts are not available in this mode. Configure [worker storage scoping](QUERY_EXTENSIONS.md#scope-lance-storage-on-workers) for each returned catalog and keep the scheduler and workers private. The stock startup APIs and clients do not need this header.
 
 Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepares a local journal at startup. To enroll warehouses added after startup, use `config.with_local_write_journal_resolver(|id, catalog| ...)`. The resolver runs after authorized catalog selection for an ID with no journal. It must return promptly with a stable, absolute, private directory for that ID, or `Ok(None)` to leave the session read-only. An error, an occupied directory, or an incompatible journal fails login instead of falling back. Neither option enables writes by itself.
 
 Give each warehouse a separate directory and have `select` return a clone of the same `Arc<LanceCatalog>` for an enrolled ID while the frontend is running. Across restarts the journal must reopen with the same warehouse ID, catalog root, and manifest generation. Stock startup cannot use a scoped journal. The directory lock protects against another process opening the same directory, not against owners on separate hosts.
 
-When opened, a journal can confirm a pending append, table creation, or namespace creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
+When opened, a journal can confirm a pending append or table, namespace, or view creation by reading its exact tagged Lance commit with the bound catalog’s storage credentials. Only matching operation kind, destination, and commit evidence can mark an operation committed. Missing or unreadable evidence leaves the barrier in place; scoped recovery never fences, resubmits SQL, or falls back to ambient credentials.
 
 ### Opt in to write-journal inspection
 
@@ -119,6 +119,12 @@ The frontend writes only the bound warehouse's manifest; there is no table or wo
 `config.with_create_table()` enables schema-only `CREATE TABLE erica.public.orders (value INTEGER)` through Flight SQL statement updates. The schema must already exist. The caller needs ownership or `USAGE` on each ancestor and ownership or `CREATE` (`ScopedReadAccess::with_create`) on the containing schema. New tables are owned by the caller. A bound journal is required; a matching request ID replays only after checking current creation permissions.
 
 The frontend stages the empty Lance table and publishes it to the bound catalog using that catalog’s explicit storage credentials. Publication is serialized with inserts within the warehouse. Unconfirmed publication retains its journal barrier. `CREATE TABLE AS SELECT`, drop/alter operations, schema creation, and bulk ingestion are not enabled by this option.
+
+### Opt in to view creation
+
+`config.with_create_view()` enables plain `CREATE VIEW erica.public.order_values AS SELECT value FROM erica.public.orders` through Flight SQL statement updates. The session needs a bound journal and an existing containing namespace. The caller needs ownership or `USAGE` on every ancestor, ownership or `CREATE` on the containing namespace, and ownership or `SELECT` on every referenced base table, including tables in subqueries. The new view is owned by the caller. Reading the view still requires access to both the view and its base tables.
+
+The frontend plans the definition against authorized native base tables in the bound warehouse and journals the change before publishing it. Creation writes only the warehouse manifest; it does not run the query or stage a table. A matching `erica-request-id` retry rechecks current creation and source permissions before returning the recorded result. Other saved views, external sources, search functions, `CREATE OR REPLACE VIEW`, and `DROP VIEW` are not supported by this option.
 
 ### Opt in to Arrow bulk ingestion
 

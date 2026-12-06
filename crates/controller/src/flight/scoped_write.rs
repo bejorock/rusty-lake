@@ -3,9 +3,13 @@
 use std::sync::Arc;
 
 use datafusion::{
-    arrow::record_batch::RecordBatchReader, catalog::MemoryCatalogProvider,
-    common::tree_node::TreeNodeRecursion, datasource::source_as_provider,
-    execution::context::SQLOptions, logical_expr::LogicalPlan,
+    arrow::record_batch::RecordBatchReader,
+    catalog::MemoryCatalogProvider,
+    common::tree_node::TreeNodeRecursion,
+    datasource::source_as_provider,
+    execution::context::SQLOptions,
+    logical_expr::LogicalPlan,
+    prelude::{SessionConfig, SessionContext},
 };
 use lance::CatalogChange;
 use tonic::Status;
@@ -27,10 +31,15 @@ use crate::{
 };
 
 enum CatalogCreation {
-    Namespace,
+    Namespace(CatalogChange),
     Table {
+        change: CatalogChange,
         reader: Box<dyn RecordBatchReader + Send>,
         options: lance::WriteOptions,
+    },
+    View {
+        path: lance::ViewPath,
+        query: String,
     },
 }
 
@@ -51,8 +60,24 @@ impl SqlService {
             caller,
             request_id,
             sql.to_owned(),
-            change,
-            CatalogCreation::Namespace,
+            CatalogCreation::Namespace(change),
+        )
+        .await
+    }
+
+    pub(super) async fn execute_scoped_create_view(
+        &self,
+        sql: &str,
+        request_id: Option<String>,
+        caller: Caller,
+        path: lance::ViewPath,
+        query: String,
+    ) -> Result<i64, Status> {
+        self.execute_scoped_catalog_creation(
+            caller,
+            request_id,
+            sql.to_owned(),
+            CatalogCreation::View { path, query },
         )
         .await
     }
@@ -98,8 +123,11 @@ impl SqlService {
             caller,
             request_id,
             identity,
-            change,
-            CatalogCreation::Table { reader, options },
+            CatalogCreation::Table {
+                change,
+                reader,
+                options,
+            },
         )
         .await
     }
@@ -109,7 +137,6 @@ impl SqlService {
         caller: Caller,
         request_id: Option<String>,
         identity: String,
-        change: CatalogChange,
         creation: CatalogCreation,
     ) -> Result<i64, Status> {
         let write = scoped_write_state(&caller)?;
@@ -122,25 +149,25 @@ impl SqlService {
         let (caller, snapshot) = self.current_scoped_write(&caller, &write).await?;
         let access = &Self::warehouse_reader(&caller)?.access;
         let policy = Access::for_snapshot(snapshot.ownership());
-        let (key, change) = match (&creation, change) {
-            (
-                CatalogCreation::Namespace,
-                CatalogChange::CreateNamespace {
-                    path,
-                    if_not_exists,
-                    database: false,
-                },
-            ) => (
+        let (key, change, table_input) = match creation {
+            CatalogCreation::Namespace(CatalogChange::CreateNamespace {
+                path,
+                if_not_exists,
+                database: false,
+            }) => (
                 lance::ledger_key(&path),
                 policy.bind_scoped_namespace_creation(access, path, if_not_exists)?,
+                None,
             ),
-            (
-                CatalogCreation::Table { .. },
-                CatalogChange::CreateTable {
-                    path,
-                    if_not_exists,
-                },
-            ) => (
+            CatalogCreation::Table {
+                change:
+                    CatalogChange::CreateTable {
+                        path,
+                        if_not_exists,
+                    },
+                reader,
+                options,
+            } => (
                 lance::ledger_key(&path),
                 policy.bind_catalog(
                     &access.principal,
@@ -149,27 +176,76 @@ impl SqlService {
                         if_not_exists,
                     },
                 )?,
+                Some((reader, options)),
             ),
+            CatalogCreation::View { path, query } => {
+                policy.may_create(&access.principal, &path)?;
+                // Plan only against native base tables from the authorized manifest.
+                // No saved views, external providers, or table functions are registered.
+                let definition = tokio::time::timeout(self.app.execution_timeout, async {
+                    let ctx = SessionContext::new_with_config(
+                        SessionConfig::new()
+                            .with_default_catalog_and_schema(
+                                lance::ROOT_CATALOG,
+                                lance::ROOT_SCHEMA,
+                            )
+                            .with_create_default_catalog_and_schema(false),
+                    );
+                    remove_table_functions(&ctx);
+                    snapshot
+                        .register(
+                            &ctx,
+                            policy.visible_namespaces(&access.principal),
+                            &policy.table_paths(&access.principal, Privilege::Select),
+                        )
+                        .await
+                        .map_err(|_| Status::unavailable("Warehouse source catalog unavailable"))?;
+                    crate::catalog::views::definition_in(&ctx, &path, &query).await
+                })
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded("Warehouse CREATE VIEW planning timed out")
+                })??;
+                (
+                    lance::ledger_key(&path),
+                    policy.bind_catalog(
+                        &access.principal,
+                        CatalogChange::CreateView { path, definition },
+                    )?,
+                    None,
+                )
+            }
             _ => return Err(Status::internal("Unexpected warehouse creation command")),
         };
         let owner = access.principal.id.to_string();
+        let recheck_view = || async {
+            if let CatalogChange::CreateView { path, definition } = &change {
+                let current = self.current_scoped_caller(&caller, &write).await?;
+                let reader = Self::warehouse_reader(&current)?;
+                policy.may_create_view(&reader.access.principal, path, definition)?;
+            }
+            Ok::<_, Status>(())
+        };
+        recheck_view().await?;
         if let Some(id) = request_id.as_deref() {
-            if let Some(rows) = write
+            let replay = write
                 .journal
                 .request_result(id, &identity, Some(&key), Some(&owner))
-                .await?
-            {
+                .await;
+            recheck_view().await?;
+            if let Some(rows) = replay? {
                 return Ok(rows);
             }
         }
         write.journal.reconcile(None).await?;
         write.journal.admit_namespace_change().await?;
-        let is_namespace = matches!(creation, CatalogCreation::Namespace);
         let intent = tokio::time::timeout(self.app.execution_timeout, async {
-            if is_namespace {
-                snapshot.prepare_create_namespace(&change).await
-            } else {
-                snapshot.prepare_create_table(&change).await
+            match &change {
+                CatalogChange::CreateOwnedNamespace { .. } => {
+                    snapshot.prepare_create_namespace(&change).await
+                }
+                CatalogChange::CreateView { .. } => snapshot.prepare_create_view(&change).await,
+                _ => snapshot.prepare_create_table(&change).await,
             }
         })
         .await
@@ -177,6 +253,7 @@ impl SqlService {
         .map_err(|_| {
             Status::failed_precondition("Warehouse catalog creation preconditions were not met")
         })?;
+        recheck_view().await?;
         // As with INSERT, a disconnected client cannot release the gate while
         // publication is in flight. The persisted intent precedes all staging.
         tokio::spawn(async move {
@@ -185,15 +262,19 @@ impl SqlService {
                 .journal
                 .begin_request(key, &identity, intent.clone(), request_id, Some(owner))
                 .await?;
-            let result = match creation {
-                CatalogCreation::Namespace => {
+            let result = match (&change, table_input) {
+                (CatalogChange::CreateOwnedNamespace { .. }, None) => {
                     snapshot.publish_create_namespace(&intent, &change).await
                 }
-                CatalogCreation::Table { reader, options } => {
+                (CatalogChange::CreateView { .. }, None) => {
+                    snapshot.publish_create_view(&intent, &change).await
+                }
+                (_, Some((reader, options))) => {
                     snapshot
                         .publish_create_from_reader(&intent, &change, reader, options)
                         .await
                 }
+                _ => return Err(Status::internal("Unexpected warehouse creation command")),
             };
             let rows = match result {
                 Ok(rows) => i64::try_from(rows).map_err(|e| operation_error(&op.id, e))?,
@@ -338,11 +419,11 @@ impl SqlService {
         .map_err(write_status)?
     }
 
-    async fn current_scoped_write(
+    async fn current_scoped_caller(
         &self,
         caller: &Caller,
-        write: &WarehouseWrite,
-    ) -> Result<(Caller, lance::ScopedCatalogSnapshot), Status> {
+        write: &Arc<WarehouseWrite>,
+    ) -> Result<Caller, Status> {
         let session = caller
             .session
             .ok_or_else(|| Status::unauthenticated("Session required"))?;
@@ -353,6 +434,20 @@ impl SqlService {
         // The request could have waited for its payload or a busy lane. Fetch
         // current grants before authorizing both a new write and a replay.
         let caller = auth.recheck_session(session).await?;
+        if !Arc::ptr_eq(write, &scoped_write_state(&caller)?) {
+            return Err(Status::permission_denied(
+                "Warehouse journal binding changed",
+            ));
+        }
+        Ok(caller)
+    }
+
+    async fn current_scoped_write(
+        &self,
+        caller: &Caller,
+        write: &Arc<WarehouseWrite>,
+    ) -> Result<(Caller, lance::ScopedCatalogSnapshot), Status> {
+        let caller = self.current_scoped_caller(caller, write).await?;
         let reader = Self::warehouse_reader(&caller)?;
         let snapshot =
             tokio::time::timeout(self.app.execution_timeout, reader.catalog.scoped_snapshot())

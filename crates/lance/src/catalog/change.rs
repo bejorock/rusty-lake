@@ -84,6 +84,21 @@ pub enum CatalogChange {
     },
 }
 
+impl CatalogChange {
+    pub(super) fn scoped_view_path(&self) -> Option<&[String]> {
+        match self {
+            Self::CreateView { path, definition }
+                if path.len() > 1
+                    && definition.root_resolution
+                    && definition.identity.is_some() =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Validate against the pinned manifest before admitting effects. Returns the
 /// rows to retain and new entries; absence/existence is never recovery evidence.
 pub(super) async fn change_rows(

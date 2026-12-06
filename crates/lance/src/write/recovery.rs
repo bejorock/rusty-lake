@@ -146,6 +146,7 @@ pub(crate) async fn resolve_scoped_append(
 pub(crate) enum ScopedCreation {
     Table,
     Namespace,
+    View,
 }
 
 impl ScopedCreation {
@@ -153,6 +154,7 @@ impl ScopedCreation {
         match self {
             Self::Table => "erica.scoped_creation",
             Self::Namespace => "erica.scoped_namespace_creation",
+            Self::View => "erica.scoped_view_creation",
         }
     }
 }
@@ -241,7 +243,7 @@ async fn resolve_loaded_write(
                 Evidence::Append => false,
                 Evidence::CatalogCreation(kind, path) => {
                     properties.get(kind.property()).map(String::as_str) == Some(path)
-                        && (!matches!(kind, ScopedCreation::Namespace)
+                        && (matches!(kind, ScopedCreation::Table)
                             || properties.get("erica.rows").map(String::as_str) == Some("0"))
                 }
             })

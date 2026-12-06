@@ -606,6 +606,13 @@ async fn scoped_committed_rows(
         snapshot
             .committed_namespace_creation(&path, &op.intent)
             .await
+    } else if let Some((path, _)) =
+        crate::catalog::management::create_view_statement(&op.sql).ok()?
+    {
+        if lance::ledger_key(&path) != op.key {
+            return None;
+        }
+        snapshot.committed_view_creation(&path, &op.intent).await
     } else {
         // Existing table and Arrow entries keep their original format.
         snapshot

@@ -235,12 +235,7 @@ impl Access {
                 path,
                 mut definition,
             } => {
-                self.may_create(principal, &path)?;
-                if !definition.dependencies.iter().all(|dep| {
-                    self.allows_relation(principal, dep, RelationKind::Table, Privilege::Select)
-                }) {
-                    return Err(denied());
-                }
+                self.may_create_view(principal, &path, &definition)?;
                 definition.identity = Some(NamespaceIdentity::new(owner));
                 CatalogChange::CreateView { path, definition }
             }
@@ -273,6 +268,23 @@ impl Access {
             _ => return Err(super::unavailable()),
         };
         Ok(change)
+    }
+
+    pub(crate) fn may_create_view(
+        &self,
+        principal: &store::Principal,
+        path: &[String],
+        definition: &lance::ViewDefinition,
+    ) -> Result<(), Status> {
+        self.may_create(principal, path)?;
+        if !definition
+            .dependencies
+            .iter()
+            .all(|dep| self.allows_relation(principal, dep, RelationKind::Table, Privilege::Select))
+        {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     pub(crate) fn bind_scoped_namespace_creation(

@@ -180,6 +180,7 @@ impl SqlService {
         let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
         let can_create_table = has_journal && self.scoped_create_table;
         let can_create_namespace = has_journal && self.scoped_create_namespace;
+        let can_create_view = has_journal && self.scoped_create_view;
         let can_ingest = has_journal && self.app.max_upload_bytes > 0;
         let can_manage_access = caller.warehouse.is_some() && self.warehouse_access_admin.is_some();
         let can_recover = self.write_recovery_state(caller).is_some();
@@ -189,6 +190,7 @@ impl SqlService {
                 && !(can_insert
                     || can_create_table
                     || can_create_namespace
+                    || can_create_view
                     || can_ingest
                     || can_manage_access
                     || can_recover),

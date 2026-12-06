@@ -438,6 +438,128 @@ async fn scoped_restart_recovers_only_exact_namespace_creation() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn scoped_restart_recovers_only_exact_view_creation() -> anyhow::Result<()> {
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, ViewDefinition};
+
+    let (dir, publisher) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let open = |state: &str| {
+        Journal::open_scoped(
+            &dir.path().join(state),
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let path = lance::resolved_path("erica", "public", "Summary");
+    let source = lance::resolved_path("erica", "public", "docs");
+    let key = lance::ledger_key(&path);
+    let query = "SELECT id FROM erica.public.docs";
+    let sql = format!("CREATE VIEW erica.public.\"Summary\" AS {query}");
+    let definition = ViewDefinition {
+        query: query.into(),
+        dependencies: [source.clone()].into(),
+        root_resolution: true,
+        identity: Some(NamespaceIdentity::new(NamespaceOwner::User(
+            uuid::Uuid::new_v4(),
+        ))),
+    };
+    let change = CatalogChange::CreateView {
+        path: path.clone(),
+        definition: definition.clone(),
+    };
+    let intent = snapshot.prepare_create_view(&change).await?;
+    let journal = open("scoped-state")?;
+    let op = journal.begin(key.clone(), &sql, intent.clone())?;
+    assert!(journal.recover(&op.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    let entries = || {
+        std::fs::read_dir(catalog.root())?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()
+    };
+    let before = entries()?;
+    assert_eq!(snapshot.publish_create_view(&intent, &change).await?, 0);
+    assert_eq!(entries()?, before, "view creation must not stage a dataset");
+    drop(journal); // Simulate frontend loss after publication but before recording it.
+
+    let journal = open("scoped-state")?;
+    assert_eq!(journal.recover(&op.id).await?.rows, Some(0));
+    journal.admit_namespace_change()?;
+    drop(journal);
+    let other = lance::resolved_path("erica", "public", "Other");
+    let other_key = lance::ledger_key(&other);
+    for (directory, key, identity) in [
+        (
+            "wrong-kind",
+            key.clone(),
+            "CREATE NAMESPACE erica.public.\"Summary\"",
+        ),
+        (
+            "wrong-path",
+            other_key.clone(),
+            "CREATE VIEW erica.public.\"Other\" AS SELECT 1",
+        ),
+        ("wrong-key", other_key, &sql),
+        (
+            "unsupported",
+            key.clone(),
+            "CREATE OR REPLACE VIEW erica.public.\"Summary\" AS SELECT 1",
+        ),
+    ] {
+        let journal = open(directory)?;
+        let op = journal.begin(key, identity, intent.clone())?;
+        assert!(journal.recover(&op.id).await.is_err());
+        assert!(journal.admit_namespace_change().is_err());
+    }
+    let published = catalog.scoped_snapshot().await?;
+    assert_eq!(published.version(), snapshot.version() + 1);
+    let stored = &published.views()[&path];
+    assert_eq!(stored.query, definition.query);
+    assert_eq!(stored.dependencies, definition.dependencies);
+    assert_eq!(stored.identity, definition.identity);
+    assert!(stored.root_resolution);
+    assert_eq!(
+        published
+            .committed_namespace_creation(&path, &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        published.committed_table_creation(&path, &intent).await?,
+        None
+    );
+    let mut wrong_slot = intent.clone();
+    wrong_slot.read_version += 1;
+    assert_eq!(
+        published
+            .committed_view_creation(&path, &wrong_slot)
+            .await?,
+        None
+    );
+    let mut wrong_mutation = intent.clone();
+    wrong_mutation.mutation_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        published
+            .committed_view_creation(&path, &wrong_mutation)
+            .await?,
+        None
+    );
+    let mut wrong_generation = intent;
+    wrong_generation.creation_transaction = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        published
+            .committed_view_creation(&path, &wrong_generation)
+            .await?,
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_pending_inspection_is_bounded_and_rebuilt_on_open() -> anyhow::Result<()> {
     use crate::control::journal::MAX_INSPECTED_OPERATIONS;
     use lance::{WriteIntent, WriteKind};

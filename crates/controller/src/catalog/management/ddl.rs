@@ -5,7 +5,7 @@ use datafusion::{
     prelude::SessionContext,
     sql::{
         parser::{DFParser, Statement},
-        sqlparser::ast::Statement as Ast,
+        sqlparser::ast::{CreateView, Statement as Ast},
     },
 };
 use lance::{LanceCatalog, WriteOptions};
@@ -94,6 +94,38 @@ pub(crate) fn is_create_table(sql: &str) -> bool {
     })
 }
 
+/// Extract only plain CREATE VIEW, without opening a catalog. Reuse this
+/// syntax and path binding when classifying a persisted journal entry.
+pub(crate) fn create_view_statement(
+    sql: &str,
+) -> Result<Option<(lance::ViewPath, String)>, Status> {
+    let Ok(statements) = DFParser::parse_sql(sql) else {
+        return Ok(None);
+    };
+    let Some(Statement::Statement(ast)) = statements.front() else {
+        return Ok(None);
+    };
+    let Ast::CreateView(view) = ast.as_ref() else {
+        return Ok(None);
+    };
+    if statements.len() != 1 {
+        return Err(invalid("Exactly one statement is required"));
+    }
+    plain_view(view).map(Some)
+}
+
+fn plain_view(view: &CreateView) -> Result<(lance::ViewPath, String), Status> {
+    let query = view.query.to_string();
+    let expected =
+        DFParser::parse_sql(&format!("CREATE VIEW {} AS {query}", view.name)).map_err(invalid)?;
+    if !matches!(expected.front(), Some(Statement::Statement(ast))
+        if matches!(ast.as_ref(), Ast::CreateView(plain) if plain == view))
+    {
+        return Err(unsupported());
+    }
+    Ok((view_path(&view.name)?, query))
+}
+
 /// Plan only schema-only creation without ever registering or resolving tables.
 pub(crate) async fn scoped_create_table(
     catalog: &Arc<LanceCatalog>,
@@ -136,6 +168,18 @@ async fn ddl_plan_in(
     let Statement::Statement(ast) = &statement else {
         return Err(unsupported());
     };
+    if let Ast::CreateView(view) = ast.as_ref() {
+        let (path, query) = plain_view(view)?;
+        let definition = if let Some(ctx) = scoped {
+            crate::catalog::views::definition_in(ctx, &path, &query).await?
+        } else {
+            crate::catalog::views::definition(catalog, &path, &query).await?
+        };
+        return Ok(DdlPlan::Catalog(lance::CatalogChange::CreateView {
+            path,
+            definition,
+        }));
+    }
     let supported = match ast.as_ref() {
         Ast::CreateDatabase {
             db_name,
@@ -146,7 +190,6 @@ async fn ddl_plan_in(
             if *if_not_exists { "IF NOT EXISTS " } else { "" },
             db_name
         ),
-        Ast::CreateView(view) => format!("CREATE VIEW {} AS {}", view.name, view.query),
         Ast::CreateTable(create) if create.query.is_none() && !create.columns.is_empty() => {
             format!(
                 "CREATE TABLE {}{} ({})",
@@ -197,19 +240,6 @@ async fn ddl_plan_in(
     let expected = DFParser::parse_sql(&supported).map_err(invalid)?;
     if expected.front() != Some(&statement) {
         return Err(unsupported());
-    }
-    if let Ast::CreateView(view) = ast.as_ref() {
-        let path = view_path(&view.name)?;
-        let query = view.query.to_string();
-        let definition = if let Some(ctx) = scoped {
-            crate::catalog::views::definition_in(ctx, &path, &query).await?
-        } else {
-            crate::catalog::views::definition(catalog, &path, &query).await?
-        };
-        return Ok(DdlPlan::Catalog(lance::CatalogChange::CreateView {
-            path,
-            definition,
-        }));
     }
     if let Ast::Drop {
         object_type: datafusion::sql::sqlparser::ast::ObjectType::View,

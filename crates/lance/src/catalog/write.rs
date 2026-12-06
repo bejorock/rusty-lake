@@ -98,6 +98,12 @@ async fn publish(
         (Some(_), CatalogChange::CreateOwnedNamespace { path, .. }, false) => {
             Some((ScopedCreation::Namespace, path.as_slice()))
         }
+        (Some(_), change, false) => Some((
+            ScopedCreation::View,
+            change
+                .scoped_view_path()
+                .ok_or_else(|| invalid("Expected scoped owned creation"))?,
+        )),
         (Some(_), _, _) => return Err(invalid("Expected scoped owned creation")),
         (None, _, _) => None,
     };
