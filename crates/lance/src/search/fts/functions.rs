@@ -1,18 +1,27 @@
 #[allow(unused_imports)]
 use super::*;
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
+enum QueryMode {
+    Search,
+    List,
+    ListScopedInverted,
+    ListVector,
+}
+
+#[derive(Clone, Debug)]
 struct FtsFunction {
     defaults: (String, String),
     tables: HashMap<String, Arc<LanceTable>>,
-    list: bool,
+    mode: QueryMode,
 }
 impl TableFunctionImpl for FtsFunction {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let exprs = args.exprs();
-        if !(if self.list {
-            exprs.len() == 1
-        } else {
+        let search = matches!(self.mode, QueryMode::Search);
+        if !(if search {
             matches!(exprs.len(), 3 | 4)
+        } else {
+            exprs.len() == 1
         }) {
             return Err(invalid(
                 "Use fts_search('table','column','query'[, fuzziness]) or fts_indexes('table')",
@@ -30,7 +39,7 @@ impl TableFunctionImpl for FtsFunction {
         };
         let values = exprs
             .iter()
-            .take(if self.list { 1 } else { 3 })
+            .take(if search { 3 } else { 1 })
             .map(|e| match e {
                 Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => {
                     Ok(s.clone())
@@ -43,14 +52,15 @@ impl TableFunctionImpl for FtsFunction {
             .tables
             .get(&crate::quoted_path(&key))
             .ok_or_else(|| invalid("FTS table does not exist"))?;
-        let operation = if self.list {
-            Operation::List
-        } else {
-            Operation::Search {
+        let operation = match self.mode {
+            QueryMode::Search => Operation::Search {
                 column: values[1].clone(),
                 query: values[2].clone(),
                 fuzziness,
-            }
+            },
+            QueryMode::List => Operation::List,
+            QueryMode::ListScopedInverted => Operation::ListScopedInverted,
+            QueryMode::ListVector => Operation::ListVector,
         };
         let table = FtsTable::new(source.snapshot.clone(), operation)?
             .with_scan_scope(source.scan_scope.clone())?;
@@ -61,60 +71,54 @@ impl TableFunctionImpl for FtsFunction {
         }
     }
 }
-#[derive(Debug)]
-struct VectorIndexes {
-    defaults: (String, String),
-    tables: HashMap<String, Arc<LanceTable>>,
-}
-impl TableFunctionImpl for VectorIndexes {
-    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
-        let base = FtsFunction {
-            defaults: self.defaults.clone(),
-            tables: self.tables.clone(),
-            list: true,
-        }
-        .call_with_args(args)?;
-        let table = base
-            .downcast_ref::<FtsTable>()
-            .ok_or_else(|| invalid("Invalid vector index provider"))?;
-        Ok(Arc::new(FtsTable::new(
-            table.snapshot.clone(),
-            Operation::ListVector,
-        )?))
-    }
-}
-fn search_function(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) -> FtsFunction {
+fn function(
+    ctx: &SessionContext,
+    tables: Vec<(String, Arc<LanceTable>)>,
+    mode: QueryMode,
+) -> FtsFunction {
     FtsFunction {
         defaults: crate::catalog::search_defaults(ctx),
         tables: tables
             .into_iter()
             .map(|(name, table)| (crate::catalog::search_registration_key(&name), table))
             .collect(),
-        list: false,
+        mode,
     }
 }
 
 /// Register only `fts_search` over already admitted table snapshots.
 pub fn register_fts_search(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
-    ctx.register_udtf("fts_search", Arc::new(search_function(ctx, tables)));
+    ctx.register_udtf(
+        "fts_search",
+        Arc::new(function(ctx, tables, QueryMode::Search)),
+    );
+}
+
+/// Register `fts_indexes` for inverted indexes over already admitted scoped tables.
+/// Execution requires a read resolver for the table's bound storage scope.
+pub fn register_scoped_fts_indexes(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
+    ctx.register_udtf(
+        "fts_indexes",
+        Arc::new(function(ctx, tables, QueryMode::ListScopedInverted)),
+    );
 }
 
 /// Register query-only functions over this session's pinned catalog snapshots.
 pub fn register_fts(ctx: &SessionContext, tables: Vec<(String, Arc<LanceTable>)>) {
-    let search = search_function(ctx, tables);
-    let defaults = search.defaults.clone();
-    let tables = search.tables.clone();
-    ctx.register_udtf("fts_search", Arc::new(search));
+    let search = function(ctx, tables, QueryMode::Search);
     ctx.register_udtf(
         "fts_indexes",
         Arc::new(FtsFunction {
-            defaults: defaults.clone(),
-            tables: tables.clone(),
-            list: true,
+            mode: QueryMode::List,
+            ..search.clone()
         }),
     );
     ctx.register_udtf(
         "vector_indexes",
-        Arc::new(VectorIndexes { tables, defaults }),
+        Arc::new(FtsFunction {
+            mode: QueryMode::ListVector,
+            ..search.clone()
+        }),
     );
+    ctx.register_udtf("fts_search", Arc::new(search));
 }

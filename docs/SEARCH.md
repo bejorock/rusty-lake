@@ -21,7 +21,7 @@ CALL optimize_fts_index('articles', 'articles_body_fts');
 
 `_score` is a BM25 score; higher is better. Search takes one text column and a nonempty literal query. The optional fourth argument is fuzziness (`0`, `1`, or `2`; default `0`). Exact matching can include appended rows not yet indexed; fuzzy matching requires full inverted-index coverage on the queried snapshot. After appends, inspect coverage, optimize the index, then issue a new query (or reprepare). SQL filters and limits operate on the scored matches; a SQL filter does not change the corpus used to score them. Fresh queries respect deletions. Remove the index with `CALL drop_fts_index('articles', 'articles_body_fts')`. This interface does not expose phrase, boolean-query, or analyzer configuration options.
 
-Scoped frontends can opt in to [inverted index creation](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-creation). In that mode, index creation needs a request UUID; the inspection, optimization, and deletion examples above remain stock-only.
+In a scoped warehouse, `fts_indexes('articles')` lists inverted-index coverage only for a table you can read. It is a read query and does not require a journal or write opt-in. Scoped frontends can separately opt in to [inverted index creation](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-creation), which needs a request UUID. Optimization and deletion remain stock-only.
 
 ## Exact vector search
 
@@ -67,7 +67,7 @@ The five-argument form requires a local `ORDER BY _distance ASC NULLS LAST` and 
 
 ### Check and maintain coverage
 
-`fts_indexes('table')` lists index metadata and coverage; use `vector_indexes('table')` for vector indexes only. `table_version` identifies the inspected snapshot. `indexed_rows` and `unindexed_rows` count live rows in covered and uncovered fragments, not postings or non-NULL vectors. The fragment counts describe the same coverage at fragment granularity. An append can increase the uncovered count; an optimize can bring it back to zero. There is no background index creation or optimization. To switch the metric for an ANN column, drop the old vector index and create a new one. For relevance or recall checks, compare ANN results with exact search at the same metric on unchanged data.
+In stock mode, `fts_indexes('table')` lists index metadata and coverage, and `vector_indexes('table')` lists vector indexes only. Scoped sessions expose inverted indexes through `fts_indexes('table')`, not `vector_indexes`. `table_version` identifies the inspected snapshot. `indexed_rows` and `unindexed_rows` count live rows in covered and uncovered fragments, not postings or non-NULL vectors. The fragment counts describe the same coverage at fragment granularity. An append can increase the uncovered count; an optimize can bring it back to zero. There is no background index creation or optimization. To switch the metric for an ANN column, drop the old vector index and create a new one. For relevance or recall checks, compare ANN results with exact search at the same metric on unchanged data.
 
 ### Existing fixed-k applications
 

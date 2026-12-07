@@ -19,7 +19,7 @@ use datafusion_proto::bytes::{
 };
 use lance_index::{scalar::InvertedIndexParams, IndexType};
 use lance_sdk::{
-    dataset::{builder::DatasetBuilder, WriteParams},
+    dataset::{builder::DatasetBuilder, WriteMode, WriteParams},
     index::{vector::VectorIndexParams, DatasetIndexExt},
     io::{ObjectStoreParams, StorageOptionsAccessor},
 };
@@ -328,6 +328,97 @@ async fn stock_worker_codec_never_falls_back_for_scoped_fts() {
     assert!(
         error.to_string().contains("Lance scan storage denied"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_fts_inspection_uses_read_storage_and_pins_coverage() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("docs");
+    let path = path.to_str().unwrap();
+    let batch = fts_batch([41, 42]);
+    let reader = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut indexed = lance_sdk::Dataset::write(reader(), path, None)
+        .await
+        .unwrap();
+    indexed
+        .create_index_builder(
+            &["body"],
+            IndexType::Inverted,
+            &InvertedIndexParams::default(),
+        )
+        .name("body_index".into())
+        .await
+        .unwrap();
+    let latest = lance_sdk::Dataset::write(
+        reader(),
+        path,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let ctx = SessionContext::new();
+    let task = ctx.task_ctx();
+    let resolver = Arc::new(FixtureScopes([
+        ("tenant_a".into(), indexed.uri().into()),
+        (
+            "tenant_b".into(),
+            root.path().join("other").to_str().unwrap().into(),
+        ),
+    ]));
+    let scoped = lance::physical_codec_for_executor(None, Some(resolver));
+    let stock = lance::physical_codec();
+    for (dataset, scope, expected) in [
+        (&indexed, "tenant_a", [indexed.version_id(), 2, 0, 1, 0]),
+        (&latest, "tenant_a", [latest.version_id(), 2, 2, 1, 1]),
+        (&latest, "tenant_b", [0; 5]),
+    ] {
+        let table = lance::LanceTable::from_open_dataset(dataset)
+            .unwrap()
+            .with_scan_storage_scope(scope)
+            .unwrap();
+        lance::register_scoped_fts_indexes(
+            &ctx,
+            vec![("erica.public.docs".into(), Arc::new(table))],
+        );
+        let plan = ctx.sql("SELECT table_version,indexed_rows,unindexed_rows,indexed_fragments,unindexed_fragments FROM fts_indexes('docs')")
+            .await.unwrap().create_physical_plan().await.unwrap();
+        let bytes = physical_plan_to_bytes_with_extension_codec(plan, stock.as_ref()).unwrap();
+        for codec in [&stock, &scoped] {
+            let decoded =
+                physical_plan_from_bytes_with_extension_codec(&bytes, &task, codec.as_ref())
+                    .unwrap();
+            let result = collect(decoded, task.clone()).await;
+            if Arc::ptr_eq(codec, &stock) || scope == "tenant_b" {
+                let error =
+                    result.expect_err("scoped inspection must not fall back to ambient storage");
+                assert!(
+                    error.to_string().contains("Lance scan storage denied"),
+                    "{error}"
+                );
+                continue;
+            }
+            let batches = result.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+            for (col, expected) in batch.columns().iter().zip(expected) {
+                assert_eq!(
+                    col.as_any().downcast_ref::<UInt64Array>().unwrap().value(0),
+                    expected
+                );
+            }
+        }
+    }
+    assert_eq!(
+        DatasetBuilder::from_uri(path)
+            .load()
+            .await
+            .unwrap()
+            .version_id(),
+        latest.version_id()
     );
 }
 

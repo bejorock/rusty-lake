@@ -219,10 +219,11 @@ impl SqlService {
     ) -> Result<(), Status> {
         use crate::catalog::names::uses_table_function;
         let fts = uses_table_function(statement, "fts_search");
+        let fts_indexes = uses_table_function(statement, "fts_indexes");
         let vector = ["vector_search", "vector_search_ann"]
             .iter()
             .any(|name| uses_table_function(statement, name));
-        if !fts && !vector {
+        if !fts && !fts_indexes && !vector {
             return Ok(());
         }
         let tables = tokio::time::timeout(
@@ -232,14 +233,14 @@ impl SqlService {
         .await
         .map_err(|_| Status::deadline_exceeded("Warehouse search setup timed out"))?
         .map_err(|_| Status::unavailable("Warehouse search sources unavailable"))?;
-        match (fts, vector) {
-            (true, true) => {
-                lance::register_fts_search(ctx, tables.clone());
-                lance::register_vector(ctx, tables);
-            }
-            (true, false) => lance::register_fts_search(ctx, tables),
-            (false, true) => lance::register_vector(ctx, tables),
-            (false, false) => {}
+        if fts {
+            lance::register_fts_search(ctx, tables.clone());
+        }
+        if vector {
+            lance::register_vector(ctx, tables.clone());
+        }
+        if fts_indexes {
+            lance::register_scoped_fts_indexes(ctx, tables);
         }
         Ok(())
     }

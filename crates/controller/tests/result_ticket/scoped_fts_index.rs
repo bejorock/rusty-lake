@@ -4,6 +4,9 @@ const CREATE: &str = "CREATE INDEX orders_body ON erica.public.orders USING INVE
 const EXACT: &str = "SELECT value FROM fts_search('erica.public.orders','body','burger')";
 const TYPO: &str = "SELECT value FROM fts_search('erica.public.orders','body','brger')";
 const FUZZY: &str = "SELECT value FROM fts_search('erica.public.orders','body','brger',1)";
+const LIST: &str = "SELECT index_name FROM fts_indexes('erica.public.orders')";
+const COVERAGE: &str =
+    "SELECT CAST(indexed_rows AS BIGINT) FROM fts_indexes('erica.public.orders')";
 const REQUEST: &str = "348132ff-b162-4bfd-a963-31023ef2a2eb";
 
 struct IndexWorker(LocalScopes);
@@ -210,9 +213,21 @@ async fn check_index_creation() -> Result<()> {
             assert_eq!(values_for_sql(&mut bob_a, EXACT).await?, [41]);
             assert!(values_for_sql(&mut bob_a, TYPO).await?.is_empty());
             assert_eq!(values_for_sql(&mut bob_a, FUZZY).await?, [41]);
+            let ticket = issue(&mut bob_a, LIST).await?;
+            assert_eq!(text_column(&mut bob_a, ticket, 0).await?, ["orders_body"]);
+            assert_eq!(values_for_sql(&mut bob_a, COVERAGE).await?, [1]);
+            if phase == 2 {
+                let mut without_journal = connect("a-read", "alice", ALICE_PASSWORD).await?;
+                assert_eq!(values_for_sql(&mut without_journal, COVERAGE).await?, [1]);
+            }
             assert_eq!(version(catalog_a.clone()).await?, before_a + 1);
+        } else {
+            let ticket = issue(&mut bob_a, LIST).await?;
+            assert!(text_column(&mut bob_a, ticket, 0).await?.is_empty());
         }
         assert_eq!(values_for_sql(&mut bob_b, EXACT).await?, [73]);
+        let isolated = issue(&mut bob_b, LIST).await?;
+        assert!(text_column(&mut bob_b, isolated, 0).await?.is_empty());
         assert_eq!(version(catalog_b.clone()).await?, before_b);
         assert_eq!(ledger(&journal_b)?, initial_b);
         drop((alice, bob_a, bob_b));

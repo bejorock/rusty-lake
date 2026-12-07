@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-use super::*;
+use super::{index::IndexCoverage, *};
 use crate::storage::ScanStorageHook;
 
 #[derive(Debug)]
@@ -98,7 +98,7 @@ impl FtsExec {
             let writing = table.is_write();
             let builder = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version);
             let mut builder = match (table.scan_scope.as_deref(), &storage) {
-                (Some(scope), Some(storage)) if table.is_search() => storage.configure(builder, scope, &snapshot.uri).await?,
+                (Some(scope), Some(storage)) if table.supports_read_scope() => storage.configure(builder, scope, &snapshot.uri).await?,
                 (None, None) => builder.with_storage_options(storage_options()),
                 _ => Err(invalid("Lance scan storage denied"))?,
             };
@@ -164,8 +164,13 @@ impl FtsExec {
                         yield if let Some(p) = &projection { batch.project(p)? } else { batch };
                     }
                 }
-                Operation::List | Operation::ListVector => {
-                    let batch = super::index::index_coverage(&ds, table.schema(), matches!(table.operation, Operation::ListVector)).await?;
+                Operation::List | Operation::ListScopedInverted | Operation::ListVector => {
+                    let kind = match table.operation {
+                        Operation::ListScopedInverted => IndexCoverage::Inverted,
+                        Operation::ListVector => IndexCoverage::Vector,
+                        _ => IndexCoverage::All,
+                    };
+                    let batch = super::index::index_coverage(&ds, table.schema(), kind).await?;
                     rows = batch.num_rows(); yield if let Some(p) = &projection { batch.project(p)? } else { batch };
                 }
                 op => {

@@ -35,7 +35,7 @@ use datafusion::{
 pub use descriptor::FtsTable;
 pub(crate) use descriptor::Operation;
 pub(crate) use execution::FtsExec;
-pub use functions::{register_fts, register_fts_search};
+pub use functions::{register_fts, register_fts_search, register_scoped_fts_indexes};
 use lance_index::{
     optimize::OptimizeOptions,
     scalar::{inverted::query::MatchQuery, FullTextSearchQuery, InvertedIndexParams},

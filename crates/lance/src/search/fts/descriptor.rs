@@ -9,6 +9,7 @@ pub(crate) enum Operation {
         fuzziness: u32,
     },
     List,
+    ListScopedInverted,
     ListVector,
     Compact {
         target_rows: u64,
@@ -134,7 +135,7 @@ impl FtsTable {
                     ));
                 }
             }
-            Operation::List | Operation::ListVector => {}
+            Operation::List | Operation::ListScopedInverted | Operation::ListVector => {}
         }
         let mut snapshot = snapshot;
         if !snapshot.fixed_mutation_id {
@@ -149,16 +150,23 @@ impl FtsTable {
     }
 
     pub(crate) fn with_scan_scope(mut self, scope: Option<String>) -> Result<Self> {
-        if let Some(scope) = &scope {
-            if !self.is_search() {
-                return Err(invalid(
-                    "Scoped Lance storage does not support index administration",
-                ));
-            }
-            crate::storage::validate_scan_scope(scope)?;
-        }
+        self.validate_read_scope(scope.as_deref())?;
         self.scan_scope = scope;
         Ok(self)
+    }
+
+    fn validate_read_scope(&self, scope: Option<&str>) -> Result<()> {
+        match scope {
+            Some(scope) if self.supports_read_scope() => crate::storage::validate_scan_scope(scope),
+            None if !matches!(
+                self.operation,
+                Operation::ListScopedInverted | Operation::CreateScoped { .. }
+            ) =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid("FTS operation and storage binding do not match")),
+        }
     }
 
     pub(crate) fn with_index_scope(mut self, scope: String) -> Result<Self> {
@@ -322,6 +330,10 @@ impl FtsTable {
         matches!(self.operation, Operation::Search { .. })
     }
 
+    pub(super) fn supports_read_scope(&self) -> bool {
+        self.is_search() || matches!(self.operation, Operation::ListScopedInverted)
+    }
+
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self.operation,
@@ -338,14 +350,15 @@ impl FtsTable {
     }
     pub(crate) fn validate(&self) -> Result<()> {
         Self::new(self.snapshot.clone(), self.operation.clone())?;
-        match self.scan_scope.as_deref() {
-            Some(scope) if self.is_scoped_index_create() => {
-                self.index_intent()?;
-                crate::storage::validate_scan_scope(scope)
-            }
-            Some(scope) if self.is_search() => crate::storage::validate_scan_scope(scope),
-            None if !self.is_scoped_index_create() => Ok(()),
-            _ => Err(invalid("FTS operation and storage binding do not match")),
+        if self.is_scoped_index_create() {
+            self.index_intent()?;
+            let scope = self
+                .scan_scope
+                .as_deref()
+                .ok_or_else(|| invalid("FTS operation and storage binding do not match"))?;
+            crate::storage::validate_scan_scope(scope)
+        } else {
+            self.validate_read_scope(self.scan_scope.as_deref())
         }
     }
 }
@@ -358,15 +371,17 @@ impl TableProvider for FtsTable {
                 fields.push(Arc::new(Field::new("_score", DataType::Float32, true)));
                 Schema::new(fields)
             }
-            Operation::List | Operation::ListVector => Schema::new(vec![
-                Field::new("index_name", DataType::Utf8, false),
-                Field::new("columns", DataType::Utf8, false),
-                Field::new("table_version", DataType::UInt64, false),
-                Field::new("indexed_rows", DataType::UInt64, false),
-                Field::new("unindexed_rows", DataType::UInt64, false),
-                Field::new("indexed_fragments", DataType::UInt64, false),
-                Field::new("unindexed_fragments", DataType::UInt64, false),
-            ]),
+            Operation::List | Operation::ListScopedInverted | Operation::ListVector => {
+                Schema::new(vec![
+                    Field::new("index_name", DataType::Utf8, false),
+                    Field::new("columns", DataType::Utf8, false),
+                    Field::new("table_version", DataType::UInt64, false),
+                    Field::new("indexed_rows", DataType::UInt64, false),
+                    Field::new("unindexed_rows", DataType::UInt64, false),
+                    Field::new("indexed_fragments", DataType::UInt64, false),
+                    Field::new("unindexed_fragments", DataType::UInt64, false),
+                ])
+            }
             _ => Schema::new(vec![Field::new("count", DataType::UInt64, false)]),
         })
     }

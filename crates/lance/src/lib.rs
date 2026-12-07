@@ -40,7 +40,7 @@ pub use codec::{
     logical_codec, physical_codec, physical_codec_for_executor, physical_codec_with_embedding,
 };
 pub use compat::{scheduler_session_state, SerializableMemoryProjection};
-pub use fts::{register_fts, register_fts_search, FtsTable};
+pub use fts::{register_fts, register_fts_search, register_scoped_fts_indexes, FtsTable};
 pub use outcome::WriteFailure;
 pub use provider::LanceTable;
 pub use recovery::{

@@ -3433,6 +3433,7 @@ async fn check_scoped_fts(
     payroll_grant: &AtomicBool,
 ) -> Result<()> {
     let payroll = "SELECT value FROM fts_search('erica.public.payroll','body','salary')";
+    let list = "SELECT index_name FROM fts_indexes('erica.public.payroll')";
     assert_eq!(values_for_sql(alice, payroll).await?, [41]);
     let nested = format!("WITH hits AS ({payroll}) SELECT value FROM hits");
     assert_eq!(values_for_sql(alice, &nested).await?, [41]);
@@ -3444,15 +3445,15 @@ async fn check_scoped_fts(
         bob_b.execute(payroll.into(), None).await,
         Code::InvalidArgument,
     )?;
-    expect_code(
-        alice
-            .execute(
-                "SELECT * FROM fts_indexes('erica.public.payroll')".into(),
-                None,
-            )
-            .await,
-        Code::InvalidArgument,
-    )?;
+    let list_ticket = issue(alice, list).await?;
+    // Payroll has an existing vector index, but no inverted index.
+    assert!(text_column(alice, list_ticket, 0).await?.is_empty());
+    for denied in [&mut *bob_a, &mut *bob_b] {
+        expect_code(
+            denied.execute(list.into(), None).await,
+            Code::InvalidArgument,
+        )?;
+    }
 
     let orders = "SELECT value FROM fts_search('erica.public.orders','body','salary')";
     assert_eq!(values_for_sql(alice, orders).await?, [41]);
@@ -3460,6 +3461,12 @@ async fn check_scoped_fts(
 
     payroll_grant.store(true, Ordering::SeqCst);
     assert_eq!(values_for_sql(bob_a, payroll).await?, [41]);
+    let granted_list = issue(bob_a, list).await?;
+    assert!(text_column(bob_a, granted_list, 0).await?.is_empty());
+    let unused_list = issue(bob_a, list).await?;
+    rejected(bob_b, &unused_list, Code::NotFound).await?;
+    let mut prepared_list = bob_a.prepare(list.into(), None).await?;
+    assert!(prepared_list.execute().await.is_ok());
     let ticket = issue(bob_a, payroll).await?;
     let mut prepared = bob_a.prepare(payroll.into(), None).await?;
     let info = prepared.execute().await?;
@@ -3469,7 +3476,13 @@ async fn check_scoped_fts(
     );
     payroll_grant.store(false, Ordering::SeqCst);
     rejected(bob_a, &ticket, Code::PermissionDenied).await?;
+    rejected(bob_a, &unused_list, Code::PermissionDenied).await?;
+    expect_code(prepared_list.execute().await, Code::PermissionDenied)?;
     expect_code(prepared.execute().await, Code::PermissionDenied)?;
+    expect_code(
+        bob_a.execute(list.into(), None).await,
+        Code::InvalidArgument,
+    )?;
     assert_eq!(values_for_sql(alice, payroll).await?, [41]);
     Ok(())
 }

@@ -1,21 +1,33 @@
 #[allow(unused_imports)]
 use super::*;
+
+pub(super) enum IndexCoverage {
+    All,
+    Inverted,
+    Vector,
+}
+
+impl IndexCoverage {
+    fn matches(&self, type_url: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Inverted => type_url.is_some_and(|url| url.ends_with(".InvertedIndexDetails")),
+            Self::Vector => type_url.is_some_and(|url| url.ends_with("VectorIndexDetails")),
+        }
+    }
+}
+
 /// Snapshot-local, read-only coverage. Union segment bitmaps so optimized/delta
 /// indexes produce one row per logical name and never count a fragment twice.
 /// Avoid index_statistics: its legacy-metadata fallback can commit a migration.
 pub(super) async fn index_coverage(
     ds: &lance_sdk::Dataset,
     schema: SchemaRef,
-    vector_only: bool,
+    kind: IndexCoverage,
 ) -> Result<RecordBatch> {
     let mut indices = BTreeMap::<String, (BTreeSet<String>, BTreeSet<u32>)>::new();
     for index in ds.load_indices().await.map_err(external)?.iter() {
-        if vector_only
-            && !index
-                .index_details
-                .as_ref()
-                .is_some_and(|d| d.type_url.ends_with("VectorIndexDetails"))
-        {
+        if !kind.matches(index.index_details.as_ref().map(|d| d.type_url.as_str())) {
             continue;
         }
         let (columns, covered) = indices.entry(index.name.clone()).or_default();
