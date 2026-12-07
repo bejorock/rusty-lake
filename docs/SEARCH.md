@@ -21,7 +21,7 @@ CALL optimize_fts_index('articles', 'articles_body_fts');
 
 `_score` is a BM25 score; higher is better. Search takes one text column and a nonempty literal query. The optional fourth argument is fuzziness (`0`, `1`, or `2`; default `0`). Exact matching can include appended rows not yet indexed; fuzzy matching requires full inverted-index coverage on the queried snapshot. After appends, inspect coverage, optimize the index, then issue a new query (or reprepare). SQL filters and limits operate on the scored matches; a SQL filter does not change the corpus used to score them. Fresh queries respect deletions. Remove the index with `CALL drop_fts_index('articles', 'articles_body_fts')`. This interface does not expose phrase, boolean-query, or analyzer configuration options.
 
-In a scoped warehouse, `fts_indexes('articles')` lists inverted-index coverage only for a table you can read. It is a read query and does not require a journal or write opt-in. Scoped frontends can separately opt in to [inverted index creation](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-creation), which needs a request UUID. Optimization and deletion remain stock-only.
+In a scoped warehouse, `fts_indexes('articles')` lists inverted-index coverage only for a table you can read. It is a read query and does not require a journal or write opt-in. Scoped frontends can opt in separately to [inverted index creation](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-creation) and [optimization](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-optimization); both require a request UUID. Index deletion and vector index administration remain stock-only.
 
 ## Exact vector search
 
