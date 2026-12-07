@@ -41,6 +41,8 @@ When a write returns `UNKNOWN` or the connection drops, retain the original requ
 
 Scoped [`DELETE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-filtered-row-deletion), [`DROP VIEW`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-view-deletion), [`DROP TABLE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-table-deletion), and [`DROP NAMESPACE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-namespace-deletion) require a client request UUID. Reuse it with the exact statement in the same warehouse. A `DELETE` retry does not evaluate the predicate again, even if rows were added later. A drop retry confirms only the original drop; it never drops a replacement or infers success from absence. `DROP TABLE` leaves its data files intact. `DROP NAMESPACE` only removes an empty namespace; it never cascades.
 
+Scoped [table ownership transfer](architecture/EMBEDDING_FRONTEND.md#opt-in-to-table-ownership-transfer) also requires a client request UUID. An authorized retry of the exact statement retrieves only the original transfer receipt. It never changes the current owner or re-resolves the target user.
+
 ## Recover an interrupted write
 
 For a scoped warehouse with [manual recovery enabled](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-operation-recovery), an authorized operator sends `RECOVER WRITE OPERATION '<operation-uuid>'` as a statement update on that warehouse’s connection. It only records an exact, already-published commit in the bound journal. If the evidence is inconclusive, leave the barrier in place and investigate. Do not resend the original write under a different request ID or use the fixed-warehouse recovery command on a scoped journal.

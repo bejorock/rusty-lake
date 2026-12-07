@@ -6,7 +6,9 @@ mod read_policy;
 mod store;
 pub(crate) mod warehouse_sql;
 
-pub(crate) use command::{parse, Change, Grantee, Privilege, Resource, RoleChange};
+pub(crate) use command::{
+    parse, table_owner_statement, Change, Grantee, Privilege, Resource, RoleChange,
+};
 pub(crate) use policy::{drop_user, role_change, Access};
 mod scoped;
 pub use read_policy::{WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind};

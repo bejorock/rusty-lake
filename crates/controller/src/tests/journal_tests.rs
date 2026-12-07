@@ -1060,6 +1060,156 @@ async fn scoped_restart_recovers_only_the_original_table_drop() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn scoped_restart_requires_exact_table_owner_transfer_evidence() -> anyhow::Result<()> {
+    use crate::control::journal::TableOwnerTransfer;
+    use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner, RelationKind};
+    use uuid::Uuid;
+
+    let (dir, seeded) = fixture().await;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(seeded.root(), "scoped", Default::default()).await?,
+    );
+    let path = lance::resolved_path("erica", "public", "handoff");
+    let key = lance::ledger_key(&path);
+    let sql = "ALTER TABLE erica.public.handoff OWNER TO USER bob";
+    let owner = Uuid::new_v4();
+    let original = NamespaceIdentity::new(NamespaceOwner::User(owner));
+    let recipient = Uuid::new_v4();
+    let transfer = TableOwnerTransfer {
+        original,
+        recipient,
+    };
+    let new_owner = NamespaceIdentity {
+        owner: NamespaceOwner::User(recipient),
+        ..original
+    };
+    let create = CatalogChange::CreateOwnedTable {
+        path: path.clone(),
+        if_not_exists: false,
+        identity: original,
+    };
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let empty = catalog.scoped_snapshot().await?;
+    let creation = empty.prepare_create_table(&create).await?;
+    empty
+        .publish_create_table(&creation, &create, schema)
+        .await?;
+    let before = catalog.scoped_snapshot().await?;
+    let (_, data_before) = before.prepare_append(&path).await?;
+    let intent = before
+        .prepare_table_owner_transfer(&path, original, recipient)
+        .await?;
+    let open = |state: &str| {
+        Journal::open_scoped(
+            &dir.path().join(state),
+            catalog.clone(),
+            "scoped".into(),
+            before.generation().into(),
+        )
+    };
+    let request = Uuid::new_v4().to_string();
+    let journal = open("transfer-state")?;
+    let operation = journal.begin_table_owner_transfer(
+        key.clone(),
+        sql,
+        intent.clone(),
+        &request,
+        &owner.to_string(),
+        transfer,
+    )?;
+    assert!(journal.recover(&operation.id).await.is_err());
+    assert!(journal.admit_namespace_change().is_err());
+    assert!(before
+        .prepare_table_owner_transfer(&path, new_owner, recipient)
+        .await
+        .is_err());
+    assert_eq!(
+        before
+            .publish_table_owner_transfer(&intent, &path, original, recipient)
+            .await?,
+        0
+    );
+    drop(journal);
+
+    let after = catalog.scoped_snapshot().await?;
+    assert_eq!(after.version(), before.version() + 1);
+    assert_eq!(
+        after.ownership().relations[&path],
+        (RelationKind::Table, Some(new_owner))
+    );
+    let (_, data_after) = after.prepare_append(&path).await?;
+    assert_eq!(data_before.uri, data_after.uri);
+    assert_eq!(data_before.read_version, data_after.read_version);
+    assert_eq!(
+        data_before.creation_transaction,
+        data_after.creation_transaction
+    );
+    let wrong = Uuid::new_v4();
+    assert_eq!(
+        after
+            .committed_table_owner_transfer(&path, original, wrong, &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        after
+            .committed_table_owner_transfer(&path, original, recipient, &creation)
+            .await?,
+        None
+    );
+    assert_eq!(
+        after.committed_table_drop(&path, original, &intent).await?,
+        None
+    );
+
+    // Later ownership changes cannot be undone by a stale writer or journal recovery.
+    let later = after
+        .prepare_table_owner_transfer(&path, new_owner, owner)
+        .await?;
+    after
+        .publish_table_owner_transfer(&later, &path, new_owner, owner)
+        .await?;
+    assert_eq!(
+        before
+            .publish_table_owner_transfer(&intent, &path, original, recipient)
+            .await?,
+        0
+    );
+    let mut stale = intent.clone();
+    stale.mutation_id = Uuid::new_v4().to_string();
+    assert!(before
+        .publish_table_owner_transfer(&stale, &path, original, wrong)
+        .await
+        .is_err());
+    let journal = open("transfer-state")?;
+    let recovered = journal.recover(&operation.id).await?;
+    assert_eq!(recovered.rows, Some(0));
+    assert_eq!(recovered.table_owner_transfer, Some(transfer));
+    journal.admit_namespace_change()?;
+    let wrong_journal = open("wrong-recipient")?;
+    let wrong_op = wrong_journal.begin_table_owner_transfer(
+        key,
+        sql,
+        intent,
+        &request,
+        &owner.to_string(),
+        TableOwnerTransfer {
+            recipient: wrong,
+            ..transfer
+        },
+    )?;
+    assert!(wrong_journal.recover(&wrong_op.id).await.is_err());
+    assert!(wrong_journal.admit_namespace_change().is_err());
+    let end = catalog.scoped_snapshot().await?;
+    assert_eq!(end.version(), after.version() + 1);
+    assert_eq!(
+        end.ownership().relations[&path],
+        (RelationKind::Table, Some(original))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_restart_recovers_only_the_original_namespace_drop() -> anyhow::Result<()> {
     use crate::control::journal::DroppedObject;
     use lance::{CatalogChange, NamespaceIdentity, NamespaceOwner};

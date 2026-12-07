@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use super::{
     ownership,
     views::{self, ViewDefinition},
-    NamespaceIdentity,
+    NamespaceIdentity, NamespaceOwner,
 };
 
 type Changes = (
@@ -98,11 +98,34 @@ impl CatalogChange {
         }
     }
 
-    pub(super) fn scoped_drop(
+    pub(super) fn scoped_owned_change(
         &self,
         expected: NamespaceIdentity,
     ) -> Option<(ScopedCatalogOperation, &[String])> {
         match self {
+            Self::SetRelationOwner {
+                path,
+                kind: ownership::RelationKind::Table,
+                expected: Some(previous),
+                identity:
+                    NamespaceIdentity {
+                        id,
+                        owner: NamespaceOwner::User(recipient),
+                    },
+            } if path.len() > 1
+                && *previous == expected
+                && *id == expected.id
+                && !recipient.is_nil()
+                && NamespaceOwner::User(*recipient) != expected.owner =>
+            {
+                Some((
+                    ScopedCatalogOperation::TableOwnerTransfer {
+                        original: expected,
+                        recipient: *recipient,
+                    },
+                    path,
+                ))
+            }
             Self::DropView {
                 path,
                 if_exists: false,
@@ -128,18 +151,24 @@ pub(super) async fn change_rows(
     change: &CatalogChange,
     storage: std::collections::HashMap<String, String>,
     scoped: bool,
-    expected_drop: Option<NamespaceIdentity>,
+    expected_owner: Option<NamespaceIdentity>,
 ) -> Result<Changes> {
-    match (scoped, change, expected_drop) {
-        (true, _, Some(expected)) if change.scoped_drop(expected).is_some() => {}
+    match (scoped, change, expected_owner) {
+        (true, _, Some(expected)) if change.scoped_owned_change(expected).is_some() => {}
         (
             true,
             CatalogChange::DropView { .. }
             | CatalogChange::DropTable { .. }
-            | CatalogChange::DropNamespace { .. },
+            | CatalogChange::DropNamespace { .. }
+            | CatalogChange::SetRelationOwner { .. }
+            | CatalogChange::SetNamespaceOwner { .. },
             _,
         )
-        | (_, _, Some(_)) => return Err(invalid("Expected a plain scoped owned drop")),
+        | (_, _, Some(_)) => {
+            return Err(invalid(
+                "Expected a supported scoped change to an owned object",
+            ))
+        }
         _ => {}
     }
     if intent.kind != WriteKind::Catalog {
@@ -380,7 +409,7 @@ pub(super) async fn change_rows(
                     definitions.insert(name.clone(), definition.clone());
                 }
                 CatalogChange::DropView { .. } => {
-                    if let Some(expected) = expected_drop {
+                    if let Some(expected) = expected_owner {
                         if definitions.get(name).and_then(|view| view.identity) != Some(expected) {
                             return Err(invalid("Owned view identity changed"));
                         }
@@ -410,7 +439,7 @@ pub(super) async fn change_rows(
             return Err(invalid("Catalog name held by another object type"));
         }
     }
-    if let Some(expected) = expected_drop {
+    if let Some(expected) = expected_owner {
         let row = existing.ok_or_else(|| invalid("Owned object identity changed"))?;
         let raw = views::text(metadata, row);
         let identity = if namespace {

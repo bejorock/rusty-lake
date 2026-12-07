@@ -119,12 +119,21 @@ impl SqlService {
         } else {
             None
         };
-        let warehouse_access =
-            if scoped && caller.catalog_free.is_none() && self.warehouse_access_admin.is_some() {
-                crate::authorization::warehouse_sql::parse(&command.query, self.warehouse_grants)?
+        let table_owner =
+            if scoped && caller.catalog_free.is_none() && self.table_owner_resolver.is_some() {
+                crate::authorization::table_owner_statement(&command.query)?
             } else {
                 None
             };
+        let warehouse_access = if scoped
+            && caller.catalog_free.is_none()
+            && table_owner.is_none()
+            && self.warehouse_access_admin.is_some()
+        {
+            crate::authorization::warehouse_sql::parse(&command.query, self.warehouse_grants)?
+        } else {
+            None
+        };
         if caller.catalog_free.is_none()
             && (!scoped
                 || !(self.scoped_insert_values
@@ -136,6 +145,7 @@ impl SqlService {
                     || self.scoped_create_view
                     || self.scoped_drop_view
                     || self.scoped_drop_table
+                    || table_owner.is_some()
                     || warehouse_access.is_some()
                     || recovery.is_some()))
         {
@@ -184,6 +194,11 @@ impl SqlService {
                 .await;
         }
         if scoped {
+            if let Some((path, login)) = table_owner {
+                return self
+                    .transfer_table_owner(&command.query, request_id, caller, path, login)
+                    .await;
+            }
             if let Some(operation) = recovery {
                 return self
                     .recover_write_operation(&caller, operation, request_id.as_deref())

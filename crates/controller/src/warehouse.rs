@@ -30,6 +30,10 @@ type Callback<T> = dyn Fn(ExtensionCaller, String) -> Pin<Box<dyn Future<Output 
     + Send
     + Sync;
 
+pub(crate) type TableOwnerResolver = dyn Fn(String, String) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<Uuid>>> + Send>>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 pub(crate) struct WarehouseBinding {
     id: Arc<str>,

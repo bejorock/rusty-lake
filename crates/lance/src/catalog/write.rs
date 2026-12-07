@@ -83,7 +83,7 @@ pub(super) async fn publish_scoped_creation(
     publish(intent, change, reader, options, None, Some(catalog), None).await
 }
 
-pub(super) async fn publish_scoped_drop(
+pub(super) async fn publish_scoped_owned_change(
     catalog: &LanceCatalog,
     intent: &WriteIntent,
     change: &CatalogChange,
@@ -108,9 +108,9 @@ async fn publish(
     options: WriteOptions,
     inner: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
     catalog: Option<&LanceCatalog>,
-    expected_drop: Option<NamespaceIdentity>,
+    expected_owner: Option<NamespaceIdentity>,
 ) -> Result<u64> {
-    let scoped_operation = match (catalog, change, reader.is_some(), expected_drop) {
+    let scoped_operation = match (catalog, change, reader.is_some(), expected_owner) {
         (Some(_), CatalogChange::CreateOwnedTable { path, .. }, true, None) => {
             Some((ScopedCatalogOperation::TableCreation, path.as_slice()))
         }
@@ -119,8 +119,8 @@ async fn publish(
         }
         (Some(_), change, false, Some(identity)) => Some(
             change
-                .scoped_drop(identity)
-                .ok_or_else(|| invalid("Expected a plain scoped owned drop"))?,
+                .scoped_owned_change(identity)
+                .ok_or_else(|| invalid("Expected a supported scoped change to an owned object"))?,
         ),
         (Some(_), change, false, None) => Some((
             ScopedCatalogOperation::ViewCreation,
@@ -180,8 +180,14 @@ async fn publish(
     {
         return Err(invalid("Catalog generation changed"));
     }
-    let (batch, mut additions, keep, stage, updates, root_update) =
-        change_rows(intent, change, storage()?, catalog.is_some(), expected_drop).await?;
+    let (batch, mut additions, keep, stage, updates, root_update) = change_rows(
+        intent,
+        change,
+        storage()?,
+        catalog.is_some(),
+        expected_owner,
+    )
+    .await?;
     let mut count = 0;
     if stage {
         let root = intent

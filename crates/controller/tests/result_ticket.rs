@@ -65,6 +65,8 @@ mod scoped_delete;
 mod scoped_delete_grants;
 #[path = "result_ticket/scoped_insert_grants.rs"]
 mod scoped_insert_grants;
+#[path = "result_ticket/table_owner_transfer.rs"]
+mod table_owner_transfer;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires openssl to generate a disposable TLS identity"]

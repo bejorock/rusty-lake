@@ -152,6 +152,12 @@ Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-
 
 Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). Retry with the same UUID, exact SQL, principal, and warehouse. The frontend rechecks current ancestor access and ownership of the original table before returning the recorded or proven outcome. It never deletes a same-name replacement. Inconclusive evidence leaves the journal barrier in place. `IF EXISTS`, multiple targets, `CASCADE`, `RESTRICT`, root-level tables, and prepared updates are not supported. This option does not enable table creation, view deletion, or physical cleanup.
 
+### Opt in to table ownership transfer
+
+`config.with_table_owner_transfer(resolve)` enables plain `ALTER TABLE erica.public.orders OWNER TO USER bob` as a Flight SQL statement update. The caller must currently own the native table and have `USAGE` (or ownership) on every ancestor. After checking ownership, the frontend asks the host to resolve the login in the warehouse bound to the session. Return the stable UUID of another active member or deny the transfer. A bound local journal is required. This changes only the owner in the manifest: the table ID, data, and explicit grants remain unchanged. The new owner still needs ancestor access to use the table. Transfers to roles and changes to view or namespace owners are not supported.
+
+Supply an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). The same original principal, warehouse, UUID, and exact SQL can only retrieve a receipt for the original transfer, subject to current ancestor access and, if applicable, original owning-role membership. Retry neither resolves the login again nor changes a later owner. If the original commit cannot be proven, the journal keeps its write barrier.
+
 ### Opt in to Arrow bulk ingestion
 
 `config.with_create_ingest(max_upload_bytes)` enables the standard Flight SQL Arrow upload command with a positive per-upload byte limit. It requires a bound journal and the same namespace permissions as `CREATE TABLE`, but does not require `with_create_table()`. Use `if_exists=FAIL` and `if_not_exist=CREATE`; uploading into an existing table, temporary tables, and transaction IDs are unsupported.

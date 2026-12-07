@@ -1,8 +1,11 @@
 //! One-host durable intent ledger. Atomic replacement + fsync before submission.
 //! This does not elect an owner across independent hosts. Explicit offline write
 //! recovery can occupy a worker's fixed manifest slot with a durable fence.
-use crate::{authorization::Resource, catalog::management};
-use lance::{NamespaceIdentity, ObjectPath, RelationKind};
+use crate::{
+    authorization::{table_owner_statement, Resource},
+    catalog::management,
+};
+use lance::{NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +33,8 @@ pub(crate) struct Operation {
     pub dropped_table: Option<NamespaceIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_namespace: Option<NamespaceIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_owner_transfer: Option<TableOwnerTransfer>,
     pub state: String,
     pub rows: Option<i64>,
 }
@@ -112,6 +117,44 @@ impl DroppedObject {
         };
         (lance::ledger_key(&path) == *key).then_some(path)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TableOwnerTransfer {
+    pub(crate) original: NamespaceIdentity,
+    pub(crate) recipient: uuid::Uuid,
+}
+
+impl TableOwnerTransfer {
+    fn bound_path(self, key: &Key, sql: &str) -> Option<ObjectPath> {
+        let (path, _) = table_owner_statement(sql).ok()??;
+        (lance::ledger_key(&path) == *key).then_some(path)
+    }
+
+    fn valid(
+        self,
+        key: &Key,
+        sql: &str,
+        intent: &lance::WriteIntent,
+        request_id: Option<&str>,
+        owner: Option<&str>,
+    ) -> bool {
+        let uuid = |value: &str| uuid::Uuid::parse_str(value).ok();
+        intent.kind == lance::WriteKind::Catalog
+            && uuid(&intent.mutation_id).is_some()
+            && uuid(&intent.creation_transaction).is_some()
+            && request_id.and_then(uuid).is_some()
+            && owner.and_then(uuid).is_some_and(|id| id != self.recipient)
+            && !self.recipient.is_nil()
+            && self.original.owner != NamespaceOwner::User(self.recipient)
+            && self.bound_path(key, sql).is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoundCatalogEffect {
+    Drop(DroppedObject),
+    Transfer(TableOwnerTransfer),
 }
 
 pub(crate) const MAX_INSPECTED_OPERATIONS: usize = 100;
@@ -386,6 +429,26 @@ impl Journal {
                     "Invalid scoped drop record"
                 );
             }
+            if let Some(transfer) = op.table_owner_transfer {
+                anyhow::ensure!(
+                    scoped.is_some()
+                        && op.dropped_view.is_none()
+                        && op.dropped_table.is_none()
+                        && op.dropped_namespace.is_none()
+                        && transfer.valid(
+                            &op.key,
+                            &op.sql,
+                            &op.intent,
+                            op.request_id.as_deref(),
+                            op.owner.as_deref()
+                        )
+                        && matches!(
+                            (op.state.as_str(), op.rows),
+                            ("pending", None) | ("committed", Some(0))
+                        ),
+                    "Invalid scoped table ownership transfer record"
+                );
+            }
         }
         let pending = ledger
             .operations
@@ -512,8 +575,50 @@ impl Journal {
             intent,
             Some(request_id.into()),
             Some(owner.into()),
-            Some(original),
+            Some(BoundCatalogEffect::Drop(original)),
         )
+    }
+
+    pub(crate) fn begin_table_owner_transfer(
+        &self,
+        key: Key,
+        sql: &str,
+        intent: lance::WriteIntent,
+        request_id: &str,
+        owner: &str,
+        transfer: TableOwnerTransfer,
+    ) -> Result<Operation, Status> {
+        if !self.is_scoped() {
+            return Err(Status::permission_denied("No bound warehouse journal"));
+        }
+        if !transfer.valid(&key, sql, &intent, Some(request_id), Some(owner)) {
+            return Err(error("Invalid scoped table ownership transfer intent"));
+        }
+        self.begin_bound_request(
+            key,
+            sql,
+            intent,
+            Some(request_id.into()),
+            Some(owner.into()),
+            Some(BoundCatalogEffect::Transfer(transfer)),
+        )
+    }
+
+    pub(crate) fn table_owner_transfer_request(
+        &self,
+        request_id: &str,
+        key: &Key,
+        sql: &str,
+        owner: &str,
+    ) -> Result<Option<(String, TableOwnerTransfer)>, Status> {
+        self.scoped_request(request_id, key, sql, owner)?
+            .map(|op| {
+                let transfer = op.table_owner_transfer.ok_or_else(|| {
+                    Status::failed_precondition("Missing original table ownership transfer")
+                })?;
+                Ok((op.id, transfer))
+            })
+            .transpose()
     }
 
     /// Check request ownership and its exact statement without reconciling or
@@ -526,6 +631,24 @@ impl Journal {
         owner: &str,
         resource: Resource,
     ) -> Result<Option<(String, DroppedObject)>, Status> {
+        self.scoped_request(request_id, key, sql, owner)?
+            .map(|op| {
+                let original = op
+                    .dropped_object()
+                    .filter(|drop| drop.resource() == resource)
+                    .ok_or_else(|| Status::failed_precondition("Missing original drop identity"))?;
+                Ok((op.id, original))
+            })
+            .transpose()
+    }
+
+    fn scoped_request(
+        &self,
+        request_id: &str,
+        key: &Key,
+        sql: &str,
+        owner: &str,
+    ) -> Result<Option<Operation>, Status> {
         if self.scoped.is_none() {
             return Err(Status::permission_denied("No bound warehouse journal"));
         }
@@ -533,20 +656,16 @@ impl Journal {
         if state.poisoned {
             return Err(error("journal unavailable"));
         }
-        let Some(op) = state
+        state
             .ledger
             .operations
             .values()
             .find(|op| op.request_id.as_deref() == Some(request_id))
-        else {
-            return Ok(None);
-        };
-        op.check_request(sql, Some(key), Some(owner))?;
-        let original = op
-            .dropped_object()
-            .filter(|drop| drop.resource() == resource)
-            .ok_or_else(|| Status::failed_precondition("Missing original drop identity"))?;
-        Ok(Some((op.id.clone(), original)))
+            .map(|op| {
+                op.check_request(sql, Some(key), Some(owner))?;
+                Ok(op.clone())
+            })
+            .transpose()
     }
 
     fn begin_bound_request(
@@ -556,11 +675,11 @@ impl Journal {
         intent: lance::WriteIntent,
         request_id: Option<String>,
         owner: Option<String>,
-        dropped_object: Option<DroppedObject>,
+        effect: Option<BoundCatalogEffect>,
     ) -> Result<Operation, Status> {
         if intent.kind == lance::WriteKind::ScopedDelete
             && (self.scoped.is_none()
-                || dropped_object.is_some()
+                || effect.is_some()
                 || !valid_scoped_delete_request(
                     &key,
                     sql,
@@ -601,16 +720,22 @@ impl Journal {
             key,
             sql: sql.into(),
             intent,
-            dropped_view: match dropped_object {
-                Some(DroppedObject::View(identity)) => Some(identity),
+            dropped_view: match effect {
+                Some(BoundCatalogEffect::Drop(DroppedObject::View(identity))) => Some(identity),
                 _ => None,
             },
-            dropped_table: match dropped_object {
-                Some(DroppedObject::Table(identity)) => Some(identity),
+            dropped_table: match effect {
+                Some(BoundCatalogEffect::Drop(DroppedObject::Table(identity))) => Some(identity),
                 _ => None,
             },
-            dropped_namespace: match dropped_object {
-                Some(DroppedObject::Namespace(identity)) => Some(identity),
+            dropped_namespace: match effect {
+                Some(BoundCatalogEffect::Drop(DroppedObject::Namespace(identity))) => {
+                    Some(identity)
+                }
+                _ => None,
+            },
+            table_owner_transfer: match effect {
+                Some(BoundCatalogEffect::Transfer(transfer)) => Some(transfer),
                 _ => None,
             },
             state: "pending".into(),
@@ -839,7 +964,17 @@ async fn scoped_committed_rows(
     op: &Operation,
 ) -> Option<u64> {
     let [catalog, schema, table] = &op.key;
-    let outcome = if let Some(original) = op.dropped_object() {
+    let outcome = if let Some(transfer) = op.table_owner_transfer {
+        let path = transfer.bound_path(&op.key, &op.sql)?;
+        snapshot
+            .committed_table_owner_transfer(
+                &path,
+                transfer.original,
+                transfer.recipient,
+                &op.intent,
+            )
+            .await
+    } else if let Some(original) = op.dropped_object() {
         let path = original.bound_path(&op.key, &op.sql)?;
         match original {
             DroppedObject::View(identity) => {

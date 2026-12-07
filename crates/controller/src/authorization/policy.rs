@@ -170,9 +170,9 @@ impl Access {
         Ok(())
     }
 
-    /// A replay is about the old object, not whatever now has its name.
+    /// A receipt is about the original object, not whatever now has its name.
     /// The original owning role (if any) and all ancestor rights must still hold.
-    pub(crate) fn authorize_drop_replay(
+    pub(crate) fn authorize_owned_replay(
         &self,
         principal: &store::Principal,
         path: &[String],

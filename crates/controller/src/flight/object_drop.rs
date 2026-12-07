@@ -13,7 +13,7 @@ use crate::{
     control::journal::DroppedObject,
 };
 
-fn journal_error(status: Status) -> Status {
+pub(super) fn journal_error(status: Status) -> Status {
     if status.code() == Code::Internal {
         Status::unavailable("Warehouse journal unavailable")
     } else {
@@ -61,14 +61,14 @@ impl SqlService {
             let original = dropped.identity();
             // Do not resolve the current object with this name, even if it has
             // the same owner. A request ID never authorizes new publication.
-            policy.authorize_drop_replay(principal, &path, original)?;
+            policy.authorize_owned_replay(principal, &path, original)?;
             let proof = tokio::time::timeout(
                 self.app.execution_timeout,
                 journal.verify_scoped_commit(&operation_id),
             )
             .await;
             let current = self.current_scoped_caller(&caller, &write).await?;
-            policy.authorize_drop_replay(
+            policy.authorize_owned_replay(
                 &Self::warehouse_reader(&current)?.access.principal,
                 &path,
                 original,

@@ -181,6 +181,7 @@ impl SqlService {
         let can_delete = has_journal && self.scoped_delete;
         let can_create_table = has_journal && self.scoped_create_table;
         let can_drop_table = has_journal && self.scoped_drop_table;
+        let can_transfer_table = has_journal && self.table_owner_resolver.is_some();
         let can_manage_namespaces =
             has_journal && (self.scoped_create_namespace || self.scoped_drop_namespace);
         let can_manage_views = has_journal && (self.scoped_create_view || self.scoped_drop_view);
@@ -194,6 +195,7 @@ impl SqlService {
                     || can_delete
                     || can_create_table
                     || can_drop_table
+                    || can_transfer_table
                     || can_manage_namespaces
                     || can_manage_views
                     || can_ingest

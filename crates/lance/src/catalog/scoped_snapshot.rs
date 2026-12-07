@@ -24,7 +24,7 @@ use super::{
     options::ScopedStorage,
     ownership,
     views::{ViewDefinition, ViewPath},
-    CatalogOwnership, LanceCatalog, NamespaceIdentity, ObjectPath, RelationKind,
+    CatalogOwnership, LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind,
 };
 use crate::{
     external, invalid,
@@ -235,10 +235,42 @@ impl ScopedCatalogSnapshot {
         })
     }
 
+    /// Prepare a metadata-only change of owner of the exact native table.
+    /// The caller binds and authorizes both identities before publication.
+    pub async fn prepare_table_owner_transfer(
+        &self,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+    ) -> Result<WriteIntent> {
+        let change = self.owned_table_transfer(path, original, recipient)?;
+        self.prepare_catalog_change(&change, Some(original)).await
+    }
+
+    fn owned_table_transfer(
+        &self,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+    ) -> Result<CatalogChange> {
+        if self.ownership.relations.get(path) != Some(&(RelationKind::Table, Some(original))) {
+            return Err(invalid("Expected the original owned table"));
+        }
+        Ok(CatalogChange::SetRelationOwner {
+            path: path.to_vec(),
+            kind: RelationKind::Table,
+            expected: Some(original),
+            identity: NamespaceIdentity {
+                owner: NamespaceOwner::User(recipient),
+                ..original
+            },
+        })
+    }
+
     async fn prepare_catalog_change(
         &self,
         change: &CatalogChange,
-        expected_drop: Option<NamespaceIdentity>,
+        expected_owner: Option<NamespaceIdentity>,
     ) -> Result<WriteIntent> {
         let storage = self
             .catalog
@@ -253,7 +285,7 @@ impl ScopedCatalogSnapshot {
             creation_transaction: self.generation.clone(),
         };
         ScopedStorage::check_location(self.catalog.root(), &intent.uri).await?;
-        change_rows(&intent, change, storage.options(), true, expected_drop).await?;
+        change_rows(&intent, change, storage.options(), true, expected_owner).await?;
         Ok(intent)
     }
 
@@ -352,7 +384,7 @@ impl ScopedCatalogSnapshot {
         expected: NamespaceIdentity,
     ) -> Result<u64> {
         let change = self.owned_relation_drop(RelationKind::View, path, expected)?;
-        self.publish_drop(intent, &change, expected).await
+        self.publish_owned_change(intent, &change, expected).await
     }
 
     /// Unregister only this exact owned table in the pinned manifest slot.
@@ -364,7 +396,7 @@ impl ScopedCatalogSnapshot {
         expected: NamespaceIdentity,
     ) -> Result<u64> {
         let change = self.owned_relation_drop(RelationKind::Table, path, expected)?;
-        self.publish_drop(intent, &change, expected).await
+        self.publish_owned_change(intent, &change, expected).await
     }
 
     /// Remove only the original empty, owned namespace from the pinned manifest.
@@ -376,19 +408,34 @@ impl ScopedCatalogSnapshot {
         expected: NamespaceIdentity,
     ) -> Result<u64> {
         let change = self.owned_namespace_drop(path, expected)?;
-        self.publish_drop(intent, &change, expected).await
+        self.publish_owned_change(intent, &change, expected).await
     }
 
-    async fn publish_drop(
+    /// Change only the table's owner, preserving its resource ID and dataset.
+    /// A stale intent can only return its own previously committed outcome.
+    pub async fn publish_table_owner_transfer(
+        &self,
+        intent: &WriteIntent,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+    ) -> Result<u64> {
+        let change = self.owned_table_transfer(path, original, recipient)?;
+        self.publish_owned_change(intent, &change, original).await
+    }
+
+    async fn publish_owned_change(
         &self,
         intent: &WriteIntent,
         change: &CatalogChange,
         expected: NamespaceIdentity,
     ) -> Result<u64> {
         if !self.is_catalog_intent(intent) || self.version != intent.read_version {
-            return Err(invalid("Expected a drop for this catalog snapshot"));
+            return Err(invalid(
+                "Expected an owned change for this catalog snapshot",
+            ));
         }
-        super::write::publish_scoped_drop(&self.catalog, intent, change, expected).await
+        super::write::publish_scoped_owned_change(&self.catalog, intent, change, expected).await
     }
 
     /// Read-only recovery of an exact tagged catalog overwrite. Never opens
@@ -467,6 +514,30 @@ impl ScopedCatalogSnapshot {
         self.committed_catalog_change(
             ScopedCatalogOperation::NamespaceDrop(original),
             namespace,
+            intent,
+        )
+        .await
+    }
+
+    /// Read-only proof for one original table and exact destination user.
+    /// The current owner or a reused name is never proof of an earlier write.
+    pub async fn committed_table_owner_transfer(
+        &self,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if path.len() < 2 || recipient.is_nil() || original.owner == NamespaceOwner::User(recipient)
+        {
+            return Ok(None);
+        }
+        self.committed_catalog_change(
+            ScopedCatalogOperation::TableOwnerTransfer {
+                original,
+                recipient,
+            },
+            path,
             intent,
         )
         .await

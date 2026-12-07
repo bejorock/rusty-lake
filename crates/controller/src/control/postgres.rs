@@ -175,6 +175,7 @@ impl Postgres {
             dropped_view: None,
             dropped_table: None,
             dropped_namespace: None,
+            table_owner_transfer: None,
             state: "pending".into(),
             rows: None,
         };

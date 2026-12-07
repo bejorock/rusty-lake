@@ -166,6 +166,10 @@ pub(crate) enum ScopedCatalogOperation {
     ViewDrop(crate::NamespaceIdentity),
     TableDrop(crate::NamespaceIdentity),
     NamespaceDrop(crate::NamespaceIdentity),
+    TableOwnerTransfer {
+        original: crate::NamespaceIdentity,
+        recipient: uuid::Uuid,
+    },
 }
 
 impl ScopedCatalogOperation {
@@ -177,6 +181,7 @@ impl ScopedCatalogOperation {
             Self::ViewDrop(_) => "erica.scoped_view_drop",
             Self::TableDrop(_) => "erica.scoped_table_drop",
             Self::NamespaceDrop(_) => "erica.scoped_namespace_drop",
+            Self::TableOwnerTransfer { .. } => "erica.scoped_table_owner_transfer",
         }
     }
 
@@ -185,6 +190,10 @@ impl ScopedCatalogOperation {
             Self::ViewDrop(identity)
             | Self::TableDrop(identity)
             | Self::NamespaceDrop(identity) => serde_json::to_string(&(path, identity)),
+            Self::TableOwnerTransfer {
+                original,
+                recipient,
+            } => serde_json::to_string(&(path, original, recipient)),
             _ => serde_json::to_string(path),
         }
         .map_err(external)

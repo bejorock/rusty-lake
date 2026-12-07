@@ -153,6 +153,50 @@ fn privilege(token: &Token) -> Option<Privilege> {
     }
 }
 
+fn owner_change(
+    p: &mut Parser<'_>,
+    resource: Resource,
+) -> Result<(lance::ObjectPath, Grantee), Status> {
+    let path = path(p, resource)?;
+    expect(p, "OWNER")?;
+    expect(p, "TO")?;
+    Ok((path, grantee(p)?))
+}
+
+/// Only a single native table owner statement, with an explicit user target.
+pub(crate) fn table_owner_statement(
+    sql: &str,
+) -> Result<Option<(lance::ObjectPath, String)>, Status> {
+    if sql.len() > 4096 {
+        return Ok(None);
+    }
+    let mut p = Parser::new(&GenericDialect {})
+        .try_with_sql(sql)
+        .map_err(|_| invalid())?;
+    let [first, second] = p.peek_tokens_ref::<2>();
+    if !word(&first.token, "ALTER") || !word(&second.token, "TABLE") {
+        return Ok(None);
+    }
+    p.next_token();
+    p.next_token();
+    let (path, target) = owner_change(&mut p, Resource::Relation(RelationKind::Table))?;
+    finish(&mut p)?;
+    match target {
+        Grantee::User(login) => Ok(Some((path, login))),
+        Grantee::Role(_) => Err(Status::unimplemented(
+            "Scoped table ownership transfer requires a USER target",
+        )),
+    }
+}
+
+fn finish(p: &mut Parser<'_>) -> Result<(), Status> {
+    let _ = p.consume_token(&Token::SemiColon);
+    if p.peek_token().token != Token::EOF {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Bounded frontend grammar: explicit USER/ROLE targets avoid ambiguous
 /// namespaces between existing login names and the new ordinary role names.
 pub(crate) fn parse(sql: &str) -> Result<Option<Change>, Status> {
@@ -182,13 +226,11 @@ pub(crate) fn parse(sql: &str) -> Result<Option<Change>, Status> {
         })
     } else if let Some(resource) = owner {
         p.next_token();
-        let path = path(&mut p, resource)?;
-        expect(&mut p, "OWNER")?;
-        expect(&mut p, "TO")?;
+        let (path, owner) = owner_change(&mut p, resource)?;
         Change::Owner {
             resource,
             path,
-            owner: grantee(&mut p)?,
+            owner,
         }
     } else {
         let to = if grant { "TO" } else { "FROM" };
@@ -231,10 +273,7 @@ pub(crate) fn parse(sql: &str) -> Result<Option<Change>, Status> {
             })
         }
     };
-    let _ = p.consume_token(&Token::SemiColon);
-    if p.peek_token().token != Token::EOF {
-        return Err(invalid());
-    }
+    finish(&mut p)?;
     Ok(Some(change))
 }
 

@@ -18,6 +18,7 @@ mod scoped_delete;
 mod scoped_write;
 mod session;
 mod status;
+mod table_owner;
 mod user_admin;
 mod warehouse_access;
 mod write;
@@ -40,6 +41,7 @@ use crate::{
     auth::{Auth, Caller},
     authorization::warehouse_sql::WarehouseGrantOptions,
     configuration::App,
+    warehouse::TableOwnerResolver,
 };
 use handles::Handle;
 
@@ -61,6 +63,7 @@ pub(crate) struct SqlService {
     pub(crate) scoped_create_view: bool,
     pub(crate) scoped_drop_view: bool,
     pub(crate) scoped_drop_table: bool,
+    pub(crate) table_owner_resolver: Option<Arc<TableOwnerResolver>>,
     pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     pub(crate) warehouse_grants: WarehouseGrantOptions,
     auth: Option<Arc<Auth>>,
@@ -86,6 +89,7 @@ impl SqlService {
             scoped_create_view: false,
             scoped_drop_view: false,
             scoped_drop_table: false,
+            table_owner_resolver: None,
             warehouse_access_admin: None,
             warehouse_grants: WarehouseGrantOptions::default(),
             auth: None,

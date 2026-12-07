@@ -15,7 +15,7 @@ use crate::{
     flight::SqlService,
     warehouse::{
         journals::{JournalConfig, JournalDirectory, LocalWriteJournals},
-        ScopedWarehouses,
+        ScopedWarehouses, TableOwnerResolver,
     },
     ExtensionCaller, IdentityProvider, QueryExtensions, ScopedReadAccess,
     VersionedIdentityProvider,
@@ -120,6 +120,7 @@ pub struct ScopedReadConfig {
     create_view: bool,
     drop_view: bool,
     drop_table: bool,
+    table_owner_resolver: Option<Arc<TableOwnerResolver>>,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
@@ -179,6 +180,7 @@ impl ScopedReadConfig {
             create_view: false,
             drop_view: false,
             drop_table: false,
+            table_owner_resolver: None,
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
             warehouse_access_admin: None,
@@ -307,6 +309,22 @@ impl ScopedReadConfig {
     /// underlying dataset stays intact. Replays never drop a replacement.
     pub fn with_drop_table(mut self) -> Self {
         self.drop_table = true;
+        self
+    }
+
+    /// Allow `ALTER TABLE … OWNER TO USER …` for a current table owner with
+    /// ancestor USAGE, a bound journal and a request UUID. After the ownership
+    /// check, the host resolves `(bound warehouse ID, login)` to the stable ID
+    /// of an active member of that warehouse, or returns `None` to deny. This
+    /// changes neither table data nor grants and enables no other DDL.
+    pub fn with_table_owner_transfer<F, Fut>(mut self, resolve: F) -> Self
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Option<uuid::Uuid>>> + Send + 'static,
+    {
+        self.table_owner_resolver = Some(Arc::new(move |warehouse, login| {
+            Box::pin(resolve(warehouse, login))
+        }));
         self
     }
 
@@ -476,6 +494,10 @@ impl FrontendServer {
             !config.drop_table || has_journal_source,
             "Scoped table deletion requires a local write journal"
         );
+        ensure!(
+            config.table_owner_resolver.is_none() || has_journal_source,
+            "Table ownership transfer requires a local write journal"
+        );
         if let Some(limit) = config.create_ingest_max_bytes {
             ensure!(
                 limit > 0,
@@ -516,6 +538,7 @@ impl FrontendServer {
         frontend.service.scoped_create_view = config.create_view;
         frontend.service.scoped_drop_view = config.drop_view;
         frontend.service.scoped_drop_table = config.drop_table;
+        frontend.service.table_owner_resolver = config.table_owner_resolver;
         frontend.service.warehouse_access_admin = config.warehouse_access_admin;
         frontend.service.warehouse_grants = config.warehouse_grants;
         Ok(frontend)
