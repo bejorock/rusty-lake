@@ -38,6 +38,7 @@ use tonic::{Request, Response, Status};
 
 use crate::{
     auth::{Auth, Caller},
+    authorization::warehouse_sql::WarehouseGrantOptions,
     configuration::App,
 };
 use handles::Handle;
@@ -61,7 +62,7 @@ pub(crate) struct SqlService {
     pub(crate) scoped_drop_view: bool,
     pub(crate) scoped_drop_table: bool,
     pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
-    pub(crate) warehouse_insert_grants: bool,
+    pub(crate) warehouse_grants: WarehouseGrantOptions,
     auth: Option<Arc<Auth>>,
     namespace_preview: bool,
     pub(super) tickets: Arc<Mutex<HashMap<String, Handle>>>,
@@ -86,7 +87,7 @@ impl SqlService {
             scoped_drop_view: false,
             scoped_drop_table: false,
             warehouse_access_admin: None,
-            warehouse_insert_grants: false,
+            warehouse_grants: WarehouseGrantOptions::default(),
             auth: None,
             namespace_preview: false,
             tickets: Default::default(),

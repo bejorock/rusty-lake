@@ -21,8 +21,8 @@ mod warehouse;
 
 pub use auth::{IdentityProvider, VerifiedIdentity, VersionedIdentityProvider};
 pub use authorization::warehouse_sql::{
-    WarehouseAccessAdmin, WarehouseAccessCommand, WarehouseAccessContext, WarehouseInsertGrant,
-    WarehouseReadGrant, WarehouseReadPrivilege,
+    WarehouseAccessAdmin, WarehouseAccessCommand, WarehouseAccessContext, WarehouseDeleteGrant,
+    WarehouseInsertGrant, WarehouseReadGrant, WarehouseReadPrivilege,
 };
 pub use authorization::{
     ScopedReadAccess, WarehouseReadPolicy, WarehouseReadRelation, WarehouseRelationKind,

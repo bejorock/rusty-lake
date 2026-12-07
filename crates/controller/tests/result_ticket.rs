@@ -61,6 +61,8 @@ type Client = FlightSqlServiceClient<Channel>;
 mod namespace_drop;
 #[path = "result_ticket/scoped_delete.rs"]
 mod scoped_delete;
+#[path = "result_ticket/scoped_delete_grants.rs"]
+mod scoped_delete_grants;
 #[path = "result_ticket/scoped_insert_grants.rs"]
 mod scoped_insert_grants;
 

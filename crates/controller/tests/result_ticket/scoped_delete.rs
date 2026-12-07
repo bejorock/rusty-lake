@@ -14,7 +14,7 @@ async fn scoped_filtered_delete_isolated_and_replays_after_restart() -> Result<(
     tokio::time::timeout(Duration::from_secs(90), check_filtered_delete()).await?
 }
 
-struct LocalDeleteScopes(LocalScopes);
+pub(super) struct LocalDeleteScopes(pub(super) LocalScopes);
 
 #[tonic::async_trait]
 impl ScanStorageResolver for LocalDeleteScopes {

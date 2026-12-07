@@ -121,10 +121,7 @@ impl SqlService {
         };
         let warehouse_access =
             if scoped && caller.catalog_free.is_none() && self.warehouse_access_admin.is_some() {
-                crate::authorization::warehouse_sql::parse(
-                    &command.query,
-                    self.warehouse_insert_grants,
-                )?
+                crate::authorization::warehouse_sql::parse(&command.query, self.warehouse_grants)?
             } else {
                 None
             };

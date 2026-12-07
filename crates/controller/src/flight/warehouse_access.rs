@@ -55,6 +55,9 @@ impl SqlService {
                 WarehouseAccessUpdate::InsertGrant(grant) => {
                     handler.apply_insert_grant(context, grant).await?
                 }
+                WarehouseAccessUpdate::DeleteGrant(grant) => {
+                    handler.apply_delete_grant(context, grant).await?
+                }
             }
             Ok(0) // Registry administration does not return a data row count.
         })
