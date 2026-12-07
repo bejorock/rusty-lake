@@ -31,9 +31,9 @@ use crate::{
     mutation::ScopedDelete,
     recovery::{
         resolve_scoped_append, resolve_scoped_catalog, resolve_scoped_delete,
-        ScopedCatalogOperation,
+        resolve_scoped_fts_index, ScopedCatalogOperation,
     },
-    LanceTable, WriteIntent, WriteKind, WriteOptions,
+    FtsTable, LanceTable, WriteIntent, WriteKind, WriteOptions,
 };
 
 #[cfg(test)]
@@ -619,6 +619,29 @@ impl ScopedCatalogSnapshot {
         Ok((plan, intent))
     }
 
+    /// Prepare a named inverted index on one text column of a registered table.
+    /// The caller must authorize table ownership; executors must independently
+    /// resolve storage for index creation. No credentials enter the provider.
+    pub async fn prepare_create_fts_index(
+        &self,
+        table: &[String],
+        column: &str,
+        name: &str,
+    ) -> Result<(FtsTable, WriteIntent)> {
+        let dataset = self.load_registered_table(table).await?;
+        let (provider, intent) = self
+            .prepare_table_write(&dataset, WriteKind::ScopedFtsIndex)
+            .await?;
+        let index = FtsTable::create_scoped(
+            provider,
+            column.to_owned(),
+            name.to_owned(),
+            intent.creation_transaction.clone(),
+        )?;
+        crate::fts::require_new_index(&dataset, name).await?;
+        Ok((index, intent))
+    }
+
     async fn prepare_table_write(
         &self,
         dataset: &lance_sdk::Dataset,
@@ -689,6 +712,23 @@ impl ScopedCatalogSnapshot {
             return Ok(None);
         };
         resolve_scoped_delete(&dataset, intent, predicate).await
+    }
+
+    /// Read positive evidence of an exact scoped inverted index creation.
+    pub async fn committed_fts_index(
+        &self,
+        table: &[String],
+        column: &str,
+        name: &str,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if intent.kind != WriteKind::ScopedFtsIndex || intent.mutation_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(dataset) = self.load_commit_target(table, intent).await? else {
+            return Ok(None);
+        };
+        resolve_scoped_fts_index(&dataset, intent, column, name).await
     }
 
     async fn load_commit_target(

@@ -6,8 +6,8 @@ use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    decode, encode, encode_vector, vector_payload, FTS_MAGIC, GUARDED_APPEND_MAGIC,
-    GUARDED_DELETE_MAGIC, MAGIC, MUTATION_MAGIC, SCOPED_APPEND_MAGIC, SCOPED_FTS_MAGIC,
+    bind_fts, decode, encode, encode_vector, fts_payload_tag, fts_tag, vector_payload, FTS_MAGIC,
+    GUARDED_APPEND_MAGIC, GUARDED_DELETE_MAGIC, MAGIC, MUTATION_MAGIC, SCOPED_APPEND_MAGIC,
     SCOPED_MAGIC,
 };
 use crate::{
@@ -79,17 +79,18 @@ impl PhysicalExtensionCodec for PhysicalCodec {
                     .with_storage(self.scan_storage.clone()),
             ));
         }
-        if buf.starts_with(FTS_MAGIC) || buf.starts_with(SCOPED_FTS_MAGIC) {
+        if let Some(tag) = fts_payload_tag(buf) {
             if !inputs.is_empty() {
                 return Err(invalid("FTS scan cannot have inputs"));
             }
-            let (table, projection) = if buf.starts_with(SCOPED_FTS_MAGIC) {
-                let (table, projection, scope): (crate::FtsTable, Option<Vec<usize>>, String) =
-                    decode(SCOPED_FTS_MAGIC, buf)?;
-                (table.with_scan_scope(Some(scope))?, projection)
+            let (table, projection, scope) = if tag == FTS_MAGIC {
+                let (table, projection) = decode(tag, buf)?;
+                (table, projection, None)
             } else {
-                decode(FTS_MAGIC, buf)?
+                let (table, projection, scope) = decode(tag, buf)?;
+                (table, projection, Some(scope))
             };
+            let table = bind_fts(table, tag, scope)?;
             return Ok(Arc::new(
                 crate::fts::FtsExec::new(table, projection)?
                     .with_storage(self.scan_storage.clone()),
@@ -166,9 +167,10 @@ impl PhysicalExtensionCodec for PhysicalCodec {
         if let Some(vector) = node.downcast_ref::<crate::vector::VectorExec>() {
             encode_vector(&vector.table, &(&vector.table, &vector.projection), buf)
         } else if let Some(fts) = node.downcast_ref::<crate::fts::FtsExec>() {
+            let tag = fts_tag(&fts.table)?;
             match &fts.table.scan_scope {
-                Some(scope) => encode(SCOPED_FTS_MAGIC, &(&fts.table, &fts.projection, scope), buf),
-                None => encode(FTS_MAGIC, &(&fts.table, &fts.projection), buf),
+                Some(scope) => encode(tag, &(&fts.table, &fts.projection, scope), buf),
+                None => encode(tag, &(&fts.table, &fts.projection), buf),
             }
         } else if let Some(mutation) = node.downcast_ref::<LanceMutation>() {
             use datafusion_proto::bytes::Serializeable;

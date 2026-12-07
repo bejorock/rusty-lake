@@ -27,6 +27,10 @@ pub(crate) enum Operation {
         column: String,
         name: String,
     },
+    CreateScoped {
+        column: String,
+        name: String,
+    },
     DropVector {
         name: String,
     },
@@ -97,7 +101,7 @@ impl FtsTable {
                     return Err(invalid("IVF_FLAT requires num_partitions from 1 to 65536 and metric l2, cosine or dot"));
                 }
             }
-            Operation::Create { column, name } => {
+            Operation::Create { column, name } | Operation::CreateScoped { column, name } => {
                 Self::text_column(&snapshot, column)?;
                 Self::index_name(name)?;
             }
@@ -155,6 +159,56 @@ impl FtsTable {
         }
         self.scan_scope = scope;
         Ok(self)
+    }
+
+    pub(crate) fn with_index_scope(mut self, scope: String) -> Result<Self> {
+        self.index_intent()?;
+        crate::storage::validate_scan_scope(&scope)?;
+        self.scan_scope = Some(scope);
+        Ok(self)
+    }
+
+    pub(crate) fn is_scoped_index_create(&self) -> bool {
+        matches!(self.operation, Operation::CreateScoped { .. })
+    }
+
+    pub(super) fn index_intent(&self) -> Result<crate::WriteIntent> {
+        let valid_id = |id: &str| uuid::Uuid::parse_str(id).is_ok();
+        let creation_transaction = self
+            .creation_transaction
+            .as_ref()
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| invalid("Scoped FTS index requires a dataset identity"))?;
+        if !self.is_scoped_index_create()
+            || !self.snapshot.fixed_mutation_id
+            || !valid_id(&self.snapshot.mutation_id)
+            || self.snapshot.append_creation.is_some()
+            || self.snapshot.version == 0
+            || self.snapshot.version == u64::MAX
+        {
+            return Err(invalid("Invalid scoped FTS index target"));
+        }
+        Ok(crate::WriteIntent {
+            kind: crate::WriteKind::ScopedFtsIndex,
+            uri: self.snapshot.uri.clone(),
+            read_version: self.snapshot.version,
+            mutation_id: self.snapshot.mutation_id.clone(),
+            creation_transaction: creation_transaction.clone(),
+        })
+    }
+
+    pub(crate) fn create_scoped(
+        table: LanceTable,
+        column: String,
+        name: String,
+        creation: String,
+    ) -> Result<Self> {
+        let scope = table
+            .scan_scope
+            .ok_or_else(|| invalid("Expected scoped table"))?;
+        let mut index = Self::new(table.snapshot, Operation::CreateScoped { column, name })?;
+        index.creation_transaction = Some(creation);
+        index.with_index_scope(scope)
     }
 
     fn require_unscoped(table: &LanceTable) -> Result<()> {
@@ -274,6 +328,7 @@ impl FtsTable {
             Operation::Compact { .. }
                 | Operation::SortedRewrite { .. }
                 | Operation::Create { .. }
+                | Operation::CreateScoped { .. }
                 | Operation::CreateVector { .. }
                 | Operation::Drop { .. }
                 | Operation::Optimize { .. }
@@ -282,7 +337,16 @@ impl FtsTable {
         )
     }
     pub(crate) fn validate(&self) -> Result<()> {
-        Self::new(self.snapshot.clone(), self.operation.clone()).map(|_| ())
+        Self::new(self.snapshot.clone(), self.operation.clone())?;
+        match self.scan_scope.as_deref() {
+            Some(scope) if self.is_scoped_index_create() => {
+                self.index_intent()?;
+                crate::storage::validate_scan_scope(scope)
+            }
+            Some(scope) if self.is_search() => crate::storage::validate_scan_scope(scope),
+            None if !self.is_scoped_index_create() => Ok(()),
+            _ => Err(invalid("FTS operation and storage binding do not match")),
+        }
     }
 }
 #[async_trait]

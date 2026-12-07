@@ -10,8 +10,8 @@ use datafusion::{
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 
 use super::{
-    decode, encode, encode_vector, vector_payload, FTS_MAGIC, GUARDED_APPEND_MAGIC,
-    GUARDED_DELETE_MAGIC, MAGIC, SCOPED_FTS_MAGIC, SCOPED_MAGIC,
+    bind_fts, decode, encode, encode_vector, fts_payload_tag, fts_tag, vector_payload, FTS_MAGIC,
+    GUARDED_APPEND_MAGIC, GUARDED_DELETE_MAGIC, MAGIC, SCOPED_MAGIC,
 };
 use crate::{invalid, mutation::ScopedDelete, LanceTable, Snapshot};
 
@@ -70,14 +70,14 @@ impl LogicalExtensionCodec for LogicalCodec {
             }
             return Ok(Arc::new(crate::LanceProvider::vector(table)));
         }
-        if buf.starts_with(FTS_MAGIC) || buf.starts_with(SCOPED_FTS_MAGIC) {
-            let table: crate::FtsTable = if buf.starts_with(SCOPED_FTS_MAGIC) {
-                let (table, scope): (crate::FtsTable, String) = decode(SCOPED_FTS_MAGIC, buf)?;
-                table.with_scan_scope(Some(scope))?
+        if let Some(tag) = fts_payload_tag(buf) {
+            let (table, scope) = if tag == FTS_MAGIC {
+                (decode(tag, buf)?, None)
             } else {
-                decode(FTS_MAGIC, buf)?
+                let (table, scope) = decode(tag, buf)?;
+                (table, Some(scope))
             };
-            table.validate()?;
+            let table = bind_fts(table, tag, scope)?;
             if table.schema() != schema {
                 return Err(invalid("FTS provider schema mismatch"));
             }
@@ -171,9 +171,10 @@ impl LogicalExtensionCodec for LogicalCodec {
 }
 
 fn encode_fts(table: &crate::FtsTable, buf: &mut Vec<u8>) -> Result<()> {
+    let tag = fts_tag(table)?;
     match &table.scan_scope {
-        Some(scope) => encode(SCOPED_FTS_MAGIC, &(table, scope), buf),
-        None => encode(FTS_MAGIC, table, buf),
+        Some(scope) => encode(tag, &(table, scope), buf),
+        None => encode(tag, table, buf),
     }
 }
 

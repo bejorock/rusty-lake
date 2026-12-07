@@ -88,6 +88,13 @@ impl FtsExec {
         let storage = self.storage.clone();
         let stream = async_stream::try_stream! {
             let snapshot = &table.snapshot;
+            if let Operation::CreateScoped { column, name } = &table.operation {
+                super::scoped_create::execute(&table, storage.as_ref(), column, name, handler).await?;
+                eprintln!("LANCE_FTS_SCOPED_CREATE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name}));
+                let batch = RecordBatch::try_new(table.schema(), vec![Arc::new(UInt64Array::from(vec![0]))])?;
+                yield if let Some(p) = &projection { batch.project(p)? } else { batch };
+                return;
+            }
             let writing = table.is_write();
             let builder = DatasetBuilder::from_uri(&snapshot.uri).with_version(snapshot.version);
             let mut builder = match (table.scan_scope.as_deref(), &storage) {

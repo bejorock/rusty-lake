@@ -63,6 +63,8 @@ mod namespace_drop;
 mod scoped_delete;
 #[path = "result_ticket/scoped_delete_grants.rs"]
 mod scoped_delete_grants;
+#[path = "result_ticket/scoped_fts_index.rs"]
+mod scoped_fts_index;
 #[path = "result_ticket/scoped_insert_grants.rs"]
 mod scoped_insert_grants;
 #[path = "result_ticket/table_owner_transfer.rs"]
@@ -3666,6 +3668,17 @@ async fn seed(
     value: i64,
     owner: Uuid,
 ) -> Result<(Arc<LanceCatalog>, [Uuid; 5])> {
+    seed_with_text(root, scope, exclusive, value, owner, "salary statement").await
+}
+
+async fn seed_with_text(
+    root: &Path,
+    scope: &str,
+    exclusive: &str,
+    value: i64,
+    owner: Uuid,
+    body: &str,
+) -> Result<(Arc<LanceCatalog>, [Uuid; 5])> {
     std::fs::create_dir(root)?;
     let root = root.to_str().unwrap();
     let catalog = Arc::new(LanceCatalog::open_scoped(root, scope, Default::default()).await?);
@@ -3706,7 +3719,7 @@ async fn seed(
             schema.clone(),
             vec![
                 Arc::new(Int64Array::from(vec![value])),
-                Arc::new(StringArray::from(vec!["salary statement"])),
+                Arc::new(StringArray::from(vec![body])),
                 Arc::new(embedding),
             ],
         )?;

@@ -36,6 +36,15 @@ pub trait ScanStorageResolver: Send + Sync + 'static {
     async fn resolve_delete(&self, _scope: &str, _dataset_uri: &str) -> Option<ScanStorage> {
         None
     }
+
+    /// Authorize creation of an inverted index independently of other operations.
+    async fn resolve_fts_index_create(
+        &self,
+        _scope: &str,
+        _dataset_uri: &str,
+    ) -> Option<ScanStorage> {
+        None
+    }
 }
 
 pub(crate) fn validate_scan_scope(scope: &str) -> Result<()> {
@@ -80,6 +89,14 @@ impl ScanStorageHook {
 
     pub(crate) async fn resolve_delete(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
         self.0.resolve_delete(scope, uri).await
+    }
+
+    pub(crate) async fn resolve_fts_index_create(
+        &self,
+        scope: &str,
+        uri: &str,
+    ) -> Option<ScanStorage> {
+        self.0.resolve_fts_index_create(scope, uri).await
     }
 }
 

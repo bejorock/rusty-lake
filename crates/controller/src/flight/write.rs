@@ -139,6 +139,7 @@ impl SqlService {
                 || !(self.scoped_insert_values
                     || self.scoped_insert_select
                     || self.scoped_delete
+                    || self.scoped_create_fts_index
                     || self.scoped_create_namespace
                     || self.scoped_drop_namespace
                     || self.scoped_create_table
@@ -213,6 +214,15 @@ impl SqlService {
                 if let Some(delete) = management::scoped_delete_statement(&command.query)? {
                     return self
                         .execute_scoped_delete(&command.query, request_id, caller, delete)
+                        .await;
+                }
+            }
+            if self.scoped_create_fts_index {
+                if let Some(index) =
+                    crate::catalog::indexes::scoped_fts_index_statement(&command.query)?
+                {
+                    return self
+                        .execute_scoped_fts_index(&command.query, request_id, caller, index)
                         .await;
                 }
             }
@@ -498,9 +508,22 @@ impl SqlService {
                 "Scheduler/execution deadline exceeded; {action}"
             )))
         });
-        if scoped && operation.intent.kind == lance::WriteKind::ScopedDelete {
-            // The exact delete commit, including a zero-row result, is the
-            // authority even if the worker reply is lost or incomplete.
+        let scoped_evidence = if scoped {
+            match operation.intent.kind {
+                lance::WriteKind::ScopedDelete => {
+                    Some("Warehouse DELETE publication could not be confirmed")
+                }
+                lance::WriteKind::ScopedFtsIndex => {
+                    Some("Warehouse FTS index publication could not be confirmed")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(unconfirmed) = scoped_evidence {
+            // The exact commit is the authority even if the worker reply is lost
+            // or incomplete. A worker result alone does not lift the barrier.
             let verified =
                 tokio::time::timeout(self.app.execution_timeout, journal.recover(&operation.id))
                     .await;
@@ -508,10 +531,7 @@ impl SqlService {
                 Ok(Ok(record)) if record.state == "committed" => {
                     Ok(record.rows.expect("committed result"))
                 }
-                _ => Err(operation_error(
-                    &operation.id,
-                    "Warehouse DELETE publication could not be confirmed",
-                )),
+                _ => Err(operation_error(&operation.id, unconfirmed)),
             };
         }
         match result {

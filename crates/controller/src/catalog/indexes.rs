@@ -64,12 +64,49 @@ pub(crate) fn protected(sql: &str) -> Result<Option<IndexStatement>, Status> {
     }
 }
 
+pub(crate) struct ScopedFtsIndex {
+    pub path: lance::ObjectPath,
+    pub column: String,
+    pub name: String,
+}
+
+/// Scoped mode accepts only the stock plain INVERTED creation form.
+pub(crate) fn scoped_fts_index_statement(sql: &str) -> Result<Option<ScopedFtsIndex>, Status> {
+    let Ok(mut parsed) = DFParser::parse_sql(sql) else {
+        return Ok(None);
+    };
+    if !parsed.iter().any(
+        |s| matches!(s, Statement::Statement(ast) if matches!(ast.as_ref(), Ast::CreateIndex(_))),
+    ) {
+        return Ok(None);
+    }
+    if parsed.len() != 1 {
+        return Err(invalid("Exactly one statement is required"));
+    }
+    let index = parse_statement(parsed.pop_front().unwrap())?;
+    if index.vector.is_some() {
+        return Err(invalid(
+            "Scoped mode supports only CREATE INDEX … USING INVERTED",
+        ));
+    }
+    Ok(Some(ScopedFtsIndex {
+        path: lance::parse_path(&index.table_name).map_err(invalid)?,
+        column: index
+            .column
+            .ok_or_else(|| invalid("Index requires one column name"))?,
+        name: index.name,
+    }))
+}
+
 fn parse(sql: &str) -> Result<IndexStatement, Status> {
     let mut parsed = DFParser::parse_sql(sql).map_err(invalid)?;
     if parsed.len() != 1 {
         return Err(invalid("Exactly one statement is required"));
     }
-    let statement = parsed.pop_front().unwrap();
+    parse_statement(parsed.pop_front().unwrap())
+}
+
+fn parse_statement(statement: Statement) -> Result<IndexStatement, Status> {
     let Statement::Statement(ast) = &statement else {
         return Err(invalid("Unsupported index statement"));
     };

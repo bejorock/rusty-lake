@@ -1,0 +1,208 @@
+use super::*;
+use datafusion::{
+    arrow::{array::StringArray, record_batch::RecordBatch},
+    physical_plan::collect,
+};
+use lance::{FtsTable, ScanStorage, ScanStorageResolver};
+use tonic::Code;
+use uuid::Uuid;
+
+struct Worker {
+    scope: &'static str,
+    uri: String,
+    allow_index: bool,
+}
+
+#[tonic::async_trait]
+impl ScanStorageResolver for Worker {
+    async fn resolve(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        (self.scope == scope && self.uri == uri).then_some(ScanStorage::Local)
+    }
+    async fn resolve_append(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        self.resolve(scope, uri).await
+    }
+    async fn resolve_delete(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        self.resolve(scope, uri).await
+    }
+    async fn resolve_fts_index_create(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        if self.allow_index {
+            self.resolve(scope, uri).await
+        } else {
+            None
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoped_fts_index_requires_own_worker_permission_and_exact_commit_evidence(
+) -> anyhow::Result<()> {
+    let (dir, publisher) = fixture().await;
+    for name in ["articles", "other_articles"] {
+        let batch = RecordBatch::try_from_iter([(
+            "body",
+            Arc::new(StringArray::from(vec!["database", "engine"])) as _,
+        )])?;
+        publisher
+            .create_from_reader(
+                name,
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                Default::default(),
+            )
+            .await?;
+    }
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let articles = ["erica", "public", "articles"].map(String::from);
+    let other = ["erica", "public", "other_articles"].map(String::from);
+    let create = "CREATE INDEX text_idx ON erica.public.articles USING INVERTED (body)";
+    let other_sql = "CREATE INDEX text_idx ON erica.public.other_articles USING INVERTED (body)";
+    let (index, intent) = snapshot
+        .prepare_create_fts_index(&articles, "body", "text_idx")
+        .await?;
+    let (_, mut unrelated_intent) = snapshot
+        .prepare_create_fts_index(&other, "body", "text_idx")
+        .await?;
+    let ctx = session(&publisher).await;
+    let old = FtsTable::create(
+        &publisher.table("other_articles").await?,
+        "body".into(),
+        "text_idx".into(),
+    )?;
+    let (stock_plan, stock_intent) =
+        lance::prepare_write(ctx.read_table(Arc::new(old))?.into_unoptimized_plan()).await?;
+    // A legacy CREATE INDEX at the exact slot and with the same ID is not scoped evidence.
+    unrelated_intent.mutation_id = stock_intent.unwrap().mutation_id;
+    let journal_path = dir.path().join("index-state");
+    let open = || {
+        Journal::open_scoped(
+            &journal_path,
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let journal = open()?;
+    let owner = Uuid::new_v4().to_string();
+    let id = || Some(Uuid::new_v4().to_string());
+    let accepted = journal.begin_request(
+        lance::ledger_key(&articles),
+        create,
+        intent.clone(),
+        id(),
+        Some(owner.clone()),
+    )?;
+    let unrelated = journal.begin_request(
+        lance::ledger_key(&other),
+        other_sql,
+        unrelated_intent,
+        id(),
+        Some(owner),
+    )?;
+    assert_eq!(
+        journal.recover(&accepted.id).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert!(lance::fence_write(&intent).await.is_err());
+    let logical = lance::logical_codec();
+    let reference = lance::table_reference(&articles);
+    let task = ctx.task_ctx();
+    let index: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(index);
+    let mut payload = vec![];
+    logical.try_encode_table_provider(&reference, index.clone(), &mut payload)?;
+    let decoded = logical.try_decode_table_provider(&payload, &reference, index.schema(), &task)?;
+    let physical = decoded.scan(&ctx.state(), None, &[], None).await?;
+    let mut payload = vec![];
+    lance::physical_codec().try_encode(physical, &mut payload)?;
+    let codec = |scope, allow_index| {
+        lance::physical_codec_for_executor(
+            None,
+            Some(Arc::new(Worker {
+                scope,
+                uri: intent.uri.clone(),
+                allow_index,
+            })),
+        )
+    };
+    for denied in [
+        lance::physical_codec(),
+        codec("scoped", false),
+        codec("foreign", true),
+    ] {
+        let error = collect(denied.try_decode(&payload, &[], &task)?, task.clone())
+            .await
+            .expect_err("scoped index fell back to ambient, read, append or DELETE credentials");
+        assert!(
+            error
+                .to_string()
+                .contains("Lance FTS index creation storage denied"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        publisher.table("articles").await?.version(),
+        intent.read_version
+    );
+    let worker = codec("scoped", true);
+    for _ in 0..2 {
+        collect(worker.try_decode(&payload, &[], &task)?, task.clone()).await?;
+    }
+    let version = publisher.table("articles").await?.version();
+    assert_eq!(version, intent.read_version + 1);
+    assert_eq!(
+        snapshot
+            .committed_fts_index(&articles, "body", "text_idx", &intent)
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_index(&articles, "body", "wrong_idx", &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_index(&other, "body", "text_idx", &intent)
+            .await?,
+        None
+    );
+    ctx.execute_logical_plan(stock_plan)
+        .await?
+        .collect()
+        .await?;
+    drop(journal); // Simulate frontend loss before the worker result is recorded.
+    let reopened = open()?;
+    reopened.reconcile(None).await?;
+    assert_eq!(reopened.recover(&accepted.id).await?.rows, Some(0));
+    assert_eq!(
+        reopened.recover(&unrelated.id).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(publisher.table("articles").await?.version(), version);
+    let old_path = intent.uri.strip_prefix("file://").unwrap_or(&intent.uri);
+    let replacement = snapshot.prepare_append(&other).await?.1.uri;
+    std::fs::rename(old_path, dir.path().join("previous-articles"))?;
+    std::fs::rename(
+        replacement.strip_prefix("file://").unwrap_or(&replacement),
+        old_path,
+    )?;
+    let error = collect(worker.try_decode(&payload, &[], &task)?, task)
+        .await
+        .expect_err("stale index plan opened the replacement table");
+    assert!(
+        error
+            .to_string()
+            .contains("Scoped FTS index target was replaced"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_index(&articles, "body", "text_idx", &intent)
+            .await?,
+        None
+    );
+    assert_eq!(publisher.table("articles").await?.version(), version);
+    Ok(())
+}

@@ -15,6 +15,7 @@ mod object_drop;
 mod protected_recovery_tests;
 mod relation_access;
 mod scoped_delete;
+mod scoped_fts_index;
 mod scoped_write;
 mod session;
 mod status;
@@ -57,6 +58,7 @@ pub(crate) struct SqlService {
     pub(crate) scoped_insert_values: bool,
     pub(crate) scoped_insert_select: bool,
     pub(crate) scoped_delete: bool,
+    pub(crate) scoped_create_fts_index: bool,
     pub(crate) scoped_create_namespace: bool,
     pub(crate) scoped_drop_namespace: bool,
     pub(crate) scoped_create_table: bool,
@@ -83,6 +85,7 @@ impl SqlService {
             scoped_insert_values: false,
             scoped_insert_select: false,
             scoped_delete: false,
+            scoped_create_fts_index: false,
             scoped_create_namespace: false,
             scoped_drop_namespace: false,
             scoped_create_table: false,

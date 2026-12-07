@@ -3,7 +3,7 @@
 //! recovery can occupy a worker's fixed manifest slot with a durable fence.
 use crate::{
     authorization::{table_owner_statement, Resource},
-    catalog::management,
+    catalog::{indexes, management},
 };
 use lance::{NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind};
 use serde::{Deserialize, Serialize};
@@ -231,7 +231,12 @@ fn scoped_delete_target(key: &Key, sql: &str) -> Option<management::ScopedDelete
     (lance::ledger_key(&target.path) == *key).then_some(target)
 }
 
-fn valid_scoped_delete_request(
+fn scoped_index_target(key: &Key, sql: &str) -> Option<indexes::ScopedFtsIndex> {
+    let target = indexes::scoped_fts_index_statement(sql).ok()??;
+    (lance::ledger_key(&target.path) == *key).then_some(target)
+}
+
+fn valid_scoped_dataset_request(
     key: &Key,
     sql: &str,
     intent: &lance::WriteIntent,
@@ -243,7 +248,11 @@ fn valid_scoped_delete_request(
         && owner.is_some_and(uuid)
         && uuid(&intent.creation_transaction)
         && uuid(&intent.mutation_id)
-        && scoped_delete_target(key, sql).is_some()
+        && match intent.kind {
+            lance::WriteKind::ScopedDelete => scoped_delete_target(key, sql).is_some(),
+            lance::WriteKind::ScopedFtsIndex => scoped_index_target(key, sql).is_some(),
+            _ => false,
+        }
 }
 
 fn recovery_unavailable() -> Status {
@@ -389,18 +398,23 @@ impl Journal {
                     || uuid::Uuid::parse_str(&op.intent.mutation_id).is_ok(),
                 "Invalid mutation identity"
             );
-            if op.intent.kind == lance::WriteKind::ScopedDelete {
+            if matches!(
+                op.intent.kind,
+                lance::WriteKind::ScopedDelete | lance::WriteKind::ScopedFtsIndex
+            ) {
                 anyhow::ensure!(
                     scoped.is_some()
                         && op.state != "fenced"
-                        && valid_scoped_delete_request(
+                        && (op.intent.kind != lance::WriteKind::ScopedFtsIndex
+                            || op.rows.unwrap_or(0) == 0)
+                        && valid_scoped_dataset_request(
                             &op.key,
                             &op.sql,
                             &op.intent,
                             op.request_id.as_deref(),
                             op.owner.as_deref(),
                         ),
-                    "Invalid scoped DELETE record"
+                    "Invalid scoped dataset mutation record"
                 );
             }
             if op.dropped_view.is_some()
@@ -677,18 +691,20 @@ impl Journal {
         owner: Option<String>,
         effect: Option<BoundCatalogEffect>,
     ) -> Result<Operation, Status> {
-        if intent.kind == lance::WriteKind::ScopedDelete
-            && (self.scoped.is_none()
-                || effect.is_some()
-                || !valid_scoped_delete_request(
-                    &key,
-                    sql,
-                    &intent,
-                    request_id.as_deref(),
-                    owner.as_deref(),
-                ))
+        if matches!(
+            intent.kind,
+            lance::WriteKind::ScopedDelete | lance::WriteKind::ScopedFtsIndex
+        ) && (self.scoped.is_none()
+            || effect.is_some()
+            || !valid_scoped_dataset_request(
+                &key,
+                sql,
+                &intent,
+                request_id.as_deref(),
+                owner.as_deref(),
+            ))
         {
-            return Err(error("Invalid scoped DELETE intent"));
+            return Err(error("Invalid scoped dataset mutation intent"));
         }
         let mut state = self.state.lock().map_err(error)?;
         if state.poisoned {
@@ -997,6 +1013,11 @@ async fn scoped_committed_rows(
         let target = scoped_delete_target(&op.key, &op.sql)?;
         snapshot
             .committed_delete(&target.path, &target.predicate, &op.intent)
+            .await
+    } else if op.intent.kind == lance::WriteKind::ScopedFtsIndex {
+        let target = scoped_index_target(&op.key, &op.sql)?;
+        snapshot
+            .committed_fts_index(&target.path, &target.column, &target.name, &op.intent)
             .await
     } else if op.intent.kind != lance::WriteKind::Catalog {
         snapshot

@@ -19,6 +19,8 @@ pub enum WriteKind {
     Compaction,
     /// Filtered delete with explicit warehouse storage and a typed commit marker.
     ScopedDelete,
+    /// Inverted index creation with scoped storage and a typed commit marker.
+    ScopedFtsIndex,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -43,6 +45,11 @@ pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option
             if let Some(fts) = provider.downcast_ref::<crate::FtsTable>() {
                 if !fts.is_write() {
                     return Ok((plan, None));
+                }
+                if fts.is_scoped_index_create() {
+                    return Err(invalid(
+                        "Prepared scoped FTS index cannot use ambient storage",
+                    ));
                 }
                 let mut fts = fts.clone();
                 fts.snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
@@ -126,8 +133,16 @@ pub enum WriteResolution {
 /// Positive proof only; foreign commits, missing history and replacement tables
 /// do not authorize a new write. Fences use a separate property, never a result ID.
 pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
-    if intent.kind == WriteKind::ScopedDelete {
-        return Err(invalid("Scoped DELETE requires bound warehouse recovery"));
+    match intent.kind {
+        WriteKind::ScopedDelete => {
+            return Err(invalid("Scoped DELETE requires bound warehouse recovery"));
+        }
+        WriteKind::ScopedFtsIndex => {
+            return Err(invalid(
+                "Scoped FTS index requires bound warehouse recovery",
+            ));
+        }
+        _ => {}
     }
     crate::validate_uri(&intent.uri)?;
     // Legacy index actions had no identity; never invent recovery evidence.
@@ -156,6 +171,34 @@ pub(crate) async fn resolve_scoped_delete(
     predicate: &str,
 ) -> Result<Option<u64>> {
     scoped_commit(ds, intent, Evidence::Delete(predicate)).await
+}
+
+pub(crate) const SCOPED_FTS_INDEX_PROPERTY: &str = "erica.scoped_fts_index_create";
+
+pub(crate) fn scoped_fts_index_marker(id: &str, column: &str, name: &str) -> Result<String> {
+    serde_json::to_string(&(id, column, name)).map_err(external)
+}
+
+pub(crate) async fn resolve_scoped_fts_index(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    column: &str,
+    name: &str,
+) -> Result<Option<u64>> {
+    let Some(field) = ds.schema().field(column) else {
+        return Ok(None);
+    };
+    let marker = scoped_fts_index_marker(&intent.mutation_id, column, name)?;
+    scoped_commit(
+        ds,
+        intent,
+        Evidence::FtsIndex {
+            field: field.id,
+            name,
+            marker: &marker,
+        },
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +274,11 @@ enum Evidence<'a> {
     Stock,
     Append,
     Delete(&'a str),
+    FtsIndex {
+        field: i32,
+        name: &'a str,
+        marker: &'a str,
+    },
     Catalog(ScopedCatalogOperation, &'a str),
 }
 
@@ -273,6 +321,22 @@ async fn resolve_loaded_write(
                     .map(String::as_str)
                     == Some(predicate)
         }
+        Evidence::FtsIndex {
+            field,
+            name,
+            marker,
+        } => {
+            matches!(&tx.operation, Operation::CreateIndex { new_indices, removed_indices }
+                if removed_indices.is_empty() && matches!(new_indices.as_slice(), [idx]
+                    if idx.name == name && idx.fields.as_slice() == [field]
+                        && idx.dataset_version == intent.read_version
+                        && idx.index_details.as_ref().is_some_and(|d| d.type_url.ends_with(".InvertedIndexDetails"))))
+                && properties
+                    .get(SCOPED_FTS_INDEX_PROPERTY)
+                    .map(String::as_str)
+                    == Some(marker)
+                && properties.get("erica.rows").map(String::as_str) == Some("0")
+        }
         _ => true,
     };
     if tx.read_version != intent.read_version || !matches_operation {
@@ -283,11 +347,18 @@ async fn resolve_loaded_write(
     {
         return Ok(WriteResolution::Fenced);
     }
+    if intent.kind == WriteKind::ScopedFtsIndex {
+        return Ok(if matches!(evidence, Evidence::FtsIndex { .. }) {
+            WriteResolution::Committed(0)
+        } else {
+            WriteResolution::Unresolved
+        });
+    }
     if intent.kind == WriteKind::Catalog {
         let catalog_operation = (matches!(&tx.operation, Operation::Overwrite { .. })
             && match evidence {
                 Evidence::Stock => true,
-                Evidence::Append | Evidence::Delete(_) => false,
+                Evidence::Append | Evidence::Delete(_) | Evidence::FtsIndex { .. } => false,
                 Evidence::Catalog(operation, marker) => {
                     properties.get(operation.property()).map(String::as_str) == Some(marker)
                         && (matches!(operation, ScopedCatalogOperation::TableCreation)
