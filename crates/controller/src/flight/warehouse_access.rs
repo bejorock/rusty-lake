@@ -3,13 +3,15 @@ use std::sync::Arc;
 use tonic::Status;
 
 use super::SqlService;
-use crate::{auth::Caller, WarehouseAccessCommand, WarehouseAccessContext};
+use crate::{
+    auth::Caller, authorization::warehouse_sql::WarehouseAccessUpdate, WarehouseAccessContext,
+};
 
 impl SqlService {
     pub(super) async fn update_warehouse_access(
         &self,
         caller: Caller,
-        command: WarehouseAccessCommand,
+        command: WarehouseAccessUpdate,
         request_id: Option<&str>,
     ) -> Result<i64, Status> {
         if request_id.is_some() {
@@ -46,7 +48,14 @@ impl SqlService {
                 reader.access.principal.id,
                 snapshot.ownership(),
             );
-            handler.apply(context, command).await?;
+            match command {
+                WarehouseAccessUpdate::RoleOrRead(command) => {
+                    handler.apply(context, command).await?
+                }
+                WarehouseAccessUpdate::InsertGrant(grant) => {
+                    handler.apply_insert_grant(context, grant).await?
+                }
+            }
             Ok(0) // Registry administration does not return a data row count.
         })
         .await

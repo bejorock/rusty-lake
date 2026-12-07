@@ -61,6 +61,8 @@ type Client = FlightSqlServiceClient<Channel>;
 mod namespace_drop;
 #[path = "result_ticket/scoped_delete.rs"]
 mod scoped_delete;
+#[path = "result_ticket/scoped_insert_grants.rs"]
+mod scoped_insert_grants;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires openssl to generate a disposable TLS identity"]
@@ -1292,6 +1294,15 @@ async fn check_catalog_free_sql() -> Result<()> {
     assert_eq!(role_updates.load(Ordering::SeqCst), 0);
     warehouse.set_header(WAREHOUSE_HEADER, "other");
     assert_eq!(warehouse.execute_update(create_role.into(), None).await?, 0);
+    expect_code(
+        warehouse
+            .execute_update(
+                "GRANT INSERT ON TABLE erica.public.orders TO ROLE readers".into(),
+                None,
+            )
+            .await,
+        Code::Unimplemented,
+    )?;
     expect_code(
         warehouse
             .execute_update("INSERT INTO orders VALUES (42)".into(), None)

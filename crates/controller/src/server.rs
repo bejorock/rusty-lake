@@ -122,6 +122,7 @@ pub struct ScopedReadConfig {
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
+    warehouse_insert_grants: bool,
     login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
@@ -180,6 +181,7 @@ impl ScopedReadConfig {
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
             warehouse_access_admin: None,
+            warehouse_insert_grants: false,
             login,
             tls,
             scheduler: defaults.scheduler,
@@ -330,6 +332,14 @@ impl ScopedReadConfig {
         self.warehouse_access_admin = Some(Arc::new(handler));
         self
     }
+
+    /// Also dispatch GRANT and REVOKE INSERT on one native table to or from
+    /// an ordinary role. Requires a warehouse access admin that implements
+    /// `WarehouseAccessAdmin::apply_insert_grant`. Does not enable data writes.
+    pub fn with_warehouse_insert_grants(mut self) -> Self {
+        self.warehouse_insert_grants = true;
+        self
+    }
 }
 
 /// A bound Flight SQL server. A fixed warehouse holds a write-control owner.
@@ -411,6 +421,10 @@ impl FrontendServer {
             config.catalog_free_sql.is_none() || matches!(&config.login, ScopedLogin::Delegated(_)),
             "Catalog-free SQL requires a delegated identity provider"
         );
+        ensure!(
+            !config.warehouse_insert_grants || config.warehouse_access_admin.is_some(),
+            "Warehouse INSERT grants require an access administration handler"
+        );
         let has_journal_source =
             !config.local_journals.is_empty() || config.journal_directory.is_some();
         ensure!(
@@ -490,6 +504,7 @@ impl FrontendServer {
         frontend.service.scoped_drop_view = config.drop_view;
         frontend.service.scoped_drop_table = config.drop_table;
         frontend.service.warehouse_access_admin = config.warehouse_access_admin;
+        frontend.service.warehouse_insert_grants = config.warehouse_insert_grants;
         Ok(frontend)
     }
 

@@ -1,13 +1,13 @@
 //! Optional native SQL authorization commands for a host-owned warehouse registry.
 use std::sync::Arc;
 
-use lance::{CatalogOwnership, NamespaceOwner};
+use lance::{CatalogOwnership, NamespaceOwner, RelationKind};
 use tonic::Status;
 use uuid::Uuid;
 
 use super::{Access, Change, Grantee, Privilege, Resource, RoleChange, ScopedReadAccess};
 
-/// Persist native role changes and read grants for one authenticated warehouse.
+/// Persist native role changes and scoped grants for one authenticated warehouse.
 /// Hosts must check current role-management privileges and target membership in
 /// their registry. For grants, use the context to authorize the current actor
 /// and bind the grant to a native resource ID before persisting it.
@@ -18,6 +18,19 @@ pub trait WarehouseAccessAdmin: Send + Sync + 'static {
         context: WarehouseAccessContext,
         command: WarehouseAccessCommand,
     ) -> Result<(), Status>;
+
+    /// Persist a single native table's INSERT grant for an ordinary role.
+    /// Call `authorize_insert_grant` with the actor's current access before
+    /// persisting the returned resource ID in the bound warehouse's registry.
+    async fn apply_insert_grant(
+        &self,
+        _context: WarehouseAccessContext,
+        _grant: WarehouseInsertGrant,
+    ) -> Result<(), Status> {
+        Err(Status::unimplemented(
+            "Warehouse INSERT grants are not enabled",
+        ))
+    }
 }
 
 /// The immutable session binding and ownership snapshot of a warehouse update.
@@ -56,15 +69,36 @@ impl WarehouseAccessContext {
         grant: &WarehouseReadGrant,
         current: &ScopedReadAccess,
     ) -> Result<Uuid, Status> {
+        self.authorize_grant(&grant.path, grant.resource, current)
+    }
+
+    /// Bind INSERT grant/revoke to an owned native table's UUID. Ancestor
+    /// USAGE is required; holding INSERT or managing roles is not ownership.
+    /// Supply the actor's current access from the grant change transaction.
+    pub fn authorize_insert_grant(
+        &self,
+        grant: &WarehouseInsertGrant,
+        current: &ScopedReadAccess,
+    ) -> Result<Uuid, Status> {
+        self.authorize_grant(
+            &grant.path,
+            Resource::Relation(RelationKind::Table),
+            current,
+        )
+    }
+
+    fn authorize_grant(
+        &self,
+        path: &[String],
+        resource: Resource,
+        current: &ScopedReadAccess,
+    ) -> Result<Uuid, Status> {
         if current.principal.id != self.principal_id {
             return Err(Status::permission_denied(
                 "Insufficient warehouse privileges",
             ));
         }
-        Ok(self
-            .policy
-            .owner(&current.principal, &grant.path, grant.resource)?
-            .id)
+        Ok(self.policy.owner(&current.principal, path, resource)?.id)
     }
 
     /// Fail if dropping or delegating this role would affect native ownership.
@@ -76,8 +110,7 @@ impl WarehouseAccessContext {
     }
 }
 
-/// Only ordinary roles and read grants are dispatched; no ownership transfer,
-/// delegation options, or write grants are supported on this path.
+/// Ordinary roles and read grants, separate from the opt-in INSERT grant hook.
 pub enum WarehouseAccessCommand {
     CreateRole(String),
     DropRole(String),
@@ -103,7 +136,22 @@ pub enum WarehouseReadPrivilege {
     Select,
 }
 
-pub(crate) fn parse(sql: &str) -> Result<Option<WarehouseAccessCommand>, Status> {
+/// A grant or revoke of INSERT on one native table to or from an ordinary role.
+pub struct WarehouseInsertGrant {
+    pub grant: bool,
+    pub role: String,
+    path: Vec<String>,
+}
+
+pub(crate) enum WarehouseAccessUpdate {
+    RoleOrRead(WarehouseAccessCommand),
+    InsertGrant(WarehouseInsertGrant),
+}
+
+pub(crate) fn parse(
+    sql: &str,
+    insert_grants: bool,
+) -> Result<Option<WarehouseAccessUpdate>, Status> {
     let Some(command) = super::parse(sql)? else {
         return Ok(None);
     };
@@ -113,7 +161,7 @@ pub(crate) fn parse(sql: &str) -> Result<Option<WarehouseAccessCommand>, Status>
         ));
     }
     use WarehouseAccessCommand as Command;
-    Ok(Some(match command {
+    let read_or_role = match command {
         Change::Role(RoleChange::Create(role)) if !role.eq_ignore_ascii_case(super::ADMIN) => {
             Command::CreateRole(role)
         }
@@ -139,7 +187,12 @@ pub(crate) fn parse(sql: &str) -> Result<Option<WarehouseAccessCommand>, Status>
             let privilege = match privileges.as_slice() {
                 [Privilege::Usage] => WarehouseReadPrivilege::Usage,
                 [Privilege::Select] => WarehouseReadPrivilege::Select,
-                _ => return Err(unsupported()),
+                [Privilege::Insert] if insert_grants => {
+                    return Ok(Some(WarehouseAccessUpdate::InsertGrant(
+                        WarehouseInsertGrant { grant, role, path },
+                    )));
+                }
+                _ => return Err(unsupported(insert_grants)),
             };
             Command::ReadGrant(WarehouseReadGrant {
                 grant,
@@ -149,12 +202,18 @@ pub(crate) fn parse(sql: &str) -> Result<Option<WarehouseAccessCommand>, Status>
                 path,
             })
         }
-        _ => return Err(unsupported()),
-    }))
+        _ => return Err(unsupported(insert_grants)),
+    };
+    Ok(Some(WarehouseAccessUpdate::RoleOrRead(read_or_role)))
 }
 
-fn unsupported() -> Status {
-    Status::unimplemented("Only ordinary roles and read grants to roles are supported")
+fn unsupported(insert_grants: bool) -> Status {
+    let message = if insert_grants {
+        "Only ordinary roles and USAGE, SELECT, or INSERT grants to roles are supported"
+    } else {
+        "Only ordinary roles and read grants to roles are supported"
+    };
+    Status::unimplemented(message)
 }
 
 #[cfg(test)]
@@ -167,13 +226,15 @@ mod tests {
     #[test]
     fn scoped_role_sql_allows_only_ordinary_roles_and_read_grants() {
         assert!(matches!(
-            parse("GRANT ROLE Readers TO USER alice").unwrap(),
-            Some(WarehouseAccessCommand::RoleMembership { grant: true, role, login })
+            parse("GRANT ROLE Readers TO USER alice", false).unwrap(),
+            Some(WarehouseAccessUpdate::RoleOrRead(WarehouseAccessCommand::RoleMembership {
+                grant: true, role, login
+            }))
                 if role == "readers" && login == "alice"
         ));
         assert!(matches!(
-            parse("REVOKE USAGE ON NAMESPACE inventory FROM ROLE Readers").unwrap(),
-            Some(WarehouseAccessCommand::ReadGrant(grant))
+            parse("REVOKE USAGE ON NAMESPACE inventory FROM ROLE Readers", false).unwrap(),
+            Some(WarehouseAccessUpdate::RoleOrRead(WarehouseAccessCommand::ReadGrant(grant)))
                 if !grant.grant && grant.privilege == WarehouseReadPrivilege::Usage
         ));
         for sql in [
@@ -184,11 +245,42 @@ mod tests {
             "ALTER TABLE inventory.orders OWNER TO ROLE readers",
             "CREATE ROLE readers; DROP ROLE existing",
         ] {
-            assert!(parse(sql).is_err(), "unexpectedly accepted {sql}");
+            assert!(parse(sql, false).is_err(), "unexpectedly accepted {sql}");
         }
-        assert!(parse("INSERT INTO inventory.orders VALUES (1)")
+        assert!(parse("INSERT INTO inventory.orders VALUES (1)", false)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn scoped_insert_grant_is_opt_in_and_only_targets_a_table_and_ordinary_role() {
+        for (verb, preposition, should_grant) in [("GRANT", "TO", true), ("REVOKE", "FROM", false)]
+        {
+            let sql = format!("{verb} INSERT ON TABLE inventory.orders {preposition} ROLE Writers");
+            assert_eq!(
+                parse(&sql, false).err().unwrap().code(),
+                Code::Unimplemented
+            );
+            let Some(WarehouseAccessUpdate::InsertGrant(grant)) = parse(&sql, true).unwrap() else {
+                panic!("expected a typed INSERT grant");
+            };
+            assert_eq!(grant.grant, should_grant);
+            assert_eq!(grant.role, "writers");
+            assert_eq!(grant.path, ["inventory", "orders"]);
+        }
+        for sql in [
+            "GRANT INSERT ON TABLE inventory.orders TO USER alice",
+            "GRANT INSERT ON TABLE inventory.orders TO ROLE lakehouse_admin",
+            "GRANT INSERT ON TABLE inventory.orders TO ROLE public",
+            "GRANT INSERT ON VIEW inventory.orders TO ROLE writers",
+            "GRANT INSERT ON NAMESPACE inventory TO ROLE writers",
+            "GRANT SELECT, INSERT ON TABLE inventory.orders TO ROLE writers",
+            "GRANT INSERT ON TABLE inventory.orders TO ROLE writers WITH GRANT OPTION",
+            "GRANT INSERT ON TABLE inventory.orders TO ROLE writers; DROP ROLE readers",
+            "GRANT DELETE ON TABLE inventory.orders TO ROLE writers",
+        ] {
+            assert!(parse(sql, true).is_err(), "unexpectedly accepted {sql}");
+        }
     }
 
     #[test]
@@ -209,8 +301,12 @@ mod tests {
                 .into(),
             }),
         );
-        let Some(WarehouseAccessCommand::ReadGrant(grant)) =
-            parse("GRANT SELECT ON TABLE inventory.orders TO ROLE readers").unwrap()
+        let Some(WarehouseAccessUpdate::RoleOrRead(WarehouseAccessCommand::ReadGrant(grant))) =
+            parse(
+                "GRANT SELECT ON TABLE inventory.orders TO ROLE readers",
+                false,
+            )
+            .unwrap()
         else {
             panic!("expected native read grant");
         };
@@ -241,5 +337,34 @@ mod tests {
             Code::FailedPrecondition
         );
         assert!(context.require_unowned_role(Uuid::new_v4()).is_ok());
+
+        let Some(WarehouseAccessUpdate::InsertGrant(insert)) = parse(
+            "GRANT INSERT ON TABLE inventory.orders TO ROLE writers",
+            true,
+        )
+        .unwrap() else {
+            panic!("expected native INSERT grant");
+        };
+        for access in [
+            ScopedReadAccess::new(actor).with_role(role),
+            with_usage().with_insert(table.id),
+            ScopedReadAccess::new(Uuid::new_v4())
+                .with_usage(ancestor.id)
+                .with_role(role),
+        ] {
+            assert_eq!(
+                context
+                    .authorize_insert_grant(&insert, &access)
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+        }
+        assert_eq!(
+            context
+                .authorize_insert_grant(&insert, &with_usage().with_role(role))
+                .unwrap(),
+            table.id
+        );
     }
 }
