@@ -23,6 +23,8 @@ pub enum WriteKind {
     ScopedFtsIndex,
     /// Inverted index optimization with a separately authorized worker capability.
     ScopedFtsOptimize,
+    /// Inverted index metadata removal with a separately authorized worker capability.
+    ScopedFtsDrop,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -139,7 +141,7 @@ pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
         WriteKind::ScopedDelete => {
             return Err(invalid("Scoped DELETE requires bound warehouse recovery"));
         }
-        WriteKind::ScopedFtsIndex | WriteKind::ScopedFtsOptimize => {
+        WriteKind::ScopedFtsIndex | WriteKind::ScopedFtsOptimize | WriteKind::ScopedFtsDrop => {
             return Err(invalid(
                 "Scoped FTS index requires bound warehouse recovery",
             ));
@@ -213,6 +215,23 @@ pub(crate) async fn resolve_scoped_fts_optimization(
         ds,
         intent,
         Evidence::FtsOptimize {
+            name,
+            marker: &marker,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn resolve_scoped_fts_drop(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    name: &str,
+) -> Result<Option<u64>> {
+    let marker = crate::fts::scoped_drop::marker(&intent.mutation_id, name)?;
+    scoped_commit(
+        ds,
+        intent,
+        Evidence::FtsDrop {
             name,
             marker: &marker,
         },
@@ -302,6 +321,10 @@ enum Evidence<'a> {
         name: &'a str,
         marker: &'a str,
     },
+    FtsDrop {
+        name: &'a str,
+        marker: &'a str,
+    },
     Catalog(ScopedCatalogOperation, &'a str),
 }
 
@@ -375,6 +398,21 @@ async fn resolve_loaded_write(
                 )
                 .await?
         }
+        Evidence::FtsDrop { name, marker } => {
+            tx.read_version == intent.read_version
+                && properties
+                    .get(crate::fts::scoped_drop::PROPERTY)
+                    .map(String::as_str)
+                    == Some(marker)
+                && properties.get("erica.rows").map(String::as_str) == Some("0")
+                && crate::fts::scoped_drop::matches_commit(
+                    ds,
+                    intent.read_version,
+                    name,
+                    &tx.operation,
+                )
+                .await?
+        }
         _ => true,
     };
     if tx.read_version != intent.read_version || !matches_operation {
@@ -387,13 +425,14 @@ async fn resolve_loaded_write(
     }
     if matches!(
         intent.kind,
-        WriteKind::ScopedFtsIndex | WriteKind::ScopedFtsOptimize
+        WriteKind::ScopedFtsIndex | WriteKind::ScopedFtsOptimize | WriteKind::ScopedFtsDrop
     ) {
         return Ok(
             if matches!(
                 (intent.kind, evidence),
                 (WriteKind::ScopedFtsIndex, Evidence::FtsIndex { .. })
                     | (WriteKind::ScopedFtsOptimize, Evidence::FtsOptimize { .. })
+                    | (WriteKind::ScopedFtsDrop, Evidence::FtsDrop { .. })
             ) {
                 WriteResolution::Committed(0)
             } else {
@@ -408,7 +447,8 @@ async fn resolve_loaded_write(
                 Evidence::Append
                 | Evidence::Delete(_)
                 | Evidence::FtsIndex { .. }
-                | Evidence::FtsOptimize { .. } => false,
+                | Evidence::FtsOptimize { .. }
+                | Evidence::FtsDrop { .. } => false,
                 Evidence::Catalog(operation, marker) => {
                     properties.get(operation.property()).map(String::as_str) == Some(marker)
                         && (matches!(operation, ScopedCatalogOperation::TableCreation)

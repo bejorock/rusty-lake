@@ -63,6 +63,8 @@ mod namespace_drop;
 mod scoped_delete;
 #[path = "result_ticket/scoped_delete_grants.rs"]
 mod scoped_delete_grants;
+#[path = "result_ticket/scoped_fts_drop.rs"]
+mod scoped_fts_drop;
 #[path = "result_ticket/scoped_fts_index.rs"]
 mod scoped_fts_index;
 #[path = "result_ticket/scoped_fts_optimize.rs"]

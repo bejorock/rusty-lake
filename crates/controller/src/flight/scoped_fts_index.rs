@@ -30,6 +30,9 @@ impl SqlService {
                 ScopedFtsIndexAction::Optimize => {
                     "Scoped FTS index optimization requires an erica-request-id UUID"
                 }
+                ScopedFtsIndexAction::Drop => {
+                    "Scoped FTS index drop requires an erica-request-id UUID"
+                }
             })
         })?;
         let key = lance::ledger_key(&index.path);
@@ -71,12 +74,14 @@ impl SqlService {
                     snapshot.prepare_create_fts_index(&index.path, column, &index.name).await,
                 ScopedFtsIndexAction::Optimize =>
                     snapshot.prepare_optimize_fts_index(&index.path, &index.name).await,
+                ScopedFtsIndexAction::Drop =>
+                    snapshot.prepare_drop_fts_index(&index.path, &index.name).await,
             };
             let (provider, intent) = prepared.map_err(|err| match err {
                 DataFusionError::Plan(_) | DataFusionError::ArrowError(..) => {
                     Status::invalid_argument(match index.action {
                         ScopedFtsIndexAction::Create { .. } => "Invalid scoped FTS index target, column or name, or index already exists",
-                        ScopedFtsIndexAction::Optimize => "Target is not a supported scoped inverted index",
+                        ScopedFtsIndexAction::Optimize | ScopedFtsIndexAction::Drop => "Target is not a supported scoped inverted index",
                     })
                 }
                 _ => Status::unavailable("Warehouse FTS index target unavailable"),

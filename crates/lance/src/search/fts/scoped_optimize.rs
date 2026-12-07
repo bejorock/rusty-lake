@@ -1,12 +1,12 @@
 //! Use Lance's native index builder, but publish only the named inverted
 //! index in a recoverable fixed slot, with auto-cleanup and rebases disabled.
-use super::*;
-use lance_index::{frag_reuse::FRAG_REUSE_INDEX_NAME, scalar::inverted::builder::is_staged_path};
-use lance_sdk::{index::optimize::plan_optimize_indices, Dataset};
-use lance_table::{
-    format::IndexMetadata, io::manifest::read_manifest_indexes,
-    transaction::Operation as TxOperation,
+use super::{
+    scoped_index::{is_inverted_on, InvertedTarget},
+    *,
 };
+use lance_index::scalar::inverted::builder::is_staged_path;
+use lance_sdk::{index::optimize::plan_optimize_indices, Dataset};
+use lance_table::transaction::Operation as TxOperation;
 
 pub(crate) const PROPERTY: &str = "erica.scoped_fts_index_optimize";
 
@@ -15,62 +15,24 @@ pub(crate) fn marker(mutation: &str, name: &str) -> Result<String> {
 }
 
 struct Target {
-    segments: Vec<IndexMetadata>,
-    field: i32,
+    inverted: InvertedTarget,
     needs_coverage: bool,
 }
 
 impl Target {
     async fn load(ds: &Dataset, name: &str) -> Result<Self> {
-        if !ds.manifest().base_paths.is_empty() {
-            return Err(invalid(
-                "Scoped FTS optimization does not support external base paths",
-            ));
-        }
-        let store = ds.object_store(None).await.map_err(external)?;
-        // Use the pinned manifest itself. A query's derived listing can omit
-        // unreadable segments or derive different coverage after fragment reuse.
-        let mut segments = read_manifest_indexes(&store, ds.manifest_location(), ds.manifest())
-            .await
-            .map_err(external)?;
-        if segments
-            .iter()
-            .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
-        {
-            return Err(invalid(
-                "Scoped FTS optimization does not support fragment reuse history",
-            ));
-        }
-        segments.retain(|index| index.name == name);
-        let field = segments
-            .first()
-            .and_then(|index| index.fields.first().copied())
-            .filter(|id| {
-                ds.schema().field_by_id(*id).is_some_and(|field| {
-                    matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
-                })
-            })
-            .ok_or_else(|| invalid("Named inverted index does not exist"))?;
-        if !segments
-            .iter()
-            .all(|index| is_inverted_on(index, name, field))
-        {
-            return Err(invalid("Expected an inverted index on one text column"));
-        }
+        let inverted = InvertedTarget::load(ds, name).await?;
         let mut uncovered = ds.fragment_bitmap().as_ref().clone();
-        for index in &segments {
-            uncovered -= index.fragment_bitmap.as_ref().expect("validated coverage");
+        for index in &inverted.segments {
+            uncovered -= index
+                .fragment_bitmap
+                .as_ref()
+                .ok_or_else(|| invalid("Missing inverted index coverage"))?;
         }
-        let needs_coverage = !uncovered.is_empty();
         Ok(Self {
-            segments,
-            field,
-            needs_coverage,
+            inverted,
+            needs_coverage: !uncovered.is_empty(),
         })
-    }
-
-    fn segment_ids(&self) -> BTreeSet<uuid::Uuid> {
-        self.segments.iter().map(|segment| segment.uuid).collect()
     }
 
     fn matches(&self, ds: &Dataset, name: &str, operation: &TxOperation) -> bool {
@@ -80,43 +42,28 @@ impl Target {
                 new_indices,
                 removed_indices,
             } if self.needs_coverage => {
+                let InvertedTarget { segments, field } = &self.inverted;
                 // Lance uses the oldest absorbed segment's version when it
                 // merges postings, or the pinned version when it rebuilds.
-                let oldest = self
-                    .segments
-                    .iter()
-                    .map(|index| index.dataset_version)
-                    .min();
+                let oldest = segments.iter().map(|index| index.dataset_version).min();
                 matches!(new_indices.as_slice(), [index] if
-                    is_inverted_on(index, name, self.field)
+                    is_inverted_on(index, name, *field)
                     && (index.dataset_version == ds.version_id() || Some(index.dataset_version) == oldest)
-                    && !self.segments.iter().any(|old| old.uuid == index.uuid)
+                    && !segments.iter().any(|old| old.uuid == index.uuid)
                     && index.fragment_bitmap.as_ref().is_some_and(|covered| ds.fragment_bitmap().is_subset(covered)))
-                    && removed_indices.len() == self.segments.len()
-                    && removed_indices
-                        .iter()
-                        .all(|index| is_inverted_on(index, name, self.field))
+                    && removed_indices.len() == segments.len()
+                    && removed_indices.iter().all(|index| {
+                        is_inverted_on(index, name, *field) && index.fragment_bitmap.is_some()
+                    })
                     && removed_indices
                         .iter()
                         .map(|index| index.uuid)
                         .collect::<BTreeSet<_>>()
-                        == self.segment_ids()
+                        == self.inverted.segment_ids()
             }
             _ => false,
         }
     }
-}
-
-fn is_inverted_on(index: &IndexMetadata, name: &str, field: i32) -> bool {
-    index.name == name
-        && index.fields == [field]
-        && index.covering_fields.is_empty()
-        && index.base_id.is_none()
-        && index.fragment_bitmap.is_some()
-        && index
-            .index_details
-            .as_ref()
-            .is_some_and(|details| details.type_url.ends_with(".InvertedIndexDetails"))
 }
 
 pub(crate) async fn preflight(ds: &Dataset, name: &str) -> Result<()> {
@@ -142,9 +89,11 @@ pub(super) async fn stage(ds: &Dataset, name: &str) -> Result<TxOperation> {
     if !target.needs_coverage {
         return Ok(TxOperation::Append { fragments: vec![] });
     }
+    let segments = &target.inverted.segments;
+    let expected = target.inverted.segment_ids();
     let options = OptimizeOptions::new()
         .index_names(vec![name.to_owned()])
-        .num_indices_to_merge(Some(target.segments.len()));
+        .num_indices_to_merge(Some(segments.len()));
     let plan = plan_optimize_indices(ds, &options)
         .await
         .map_err(crate::outcome::write_error)?;
@@ -159,7 +108,7 @@ pub(super) async fn stage(ds: &Dataset, name: &str) -> Result<TxOperation> {
             .iter()
             .map(|index| index.uuid)
             .collect::<BTreeSet<_>>()
-            != target.segment_ids()
+            != expected
     {
         return Err(invalid("Unexpected Lance index optimization target"));
     }
@@ -173,8 +122,8 @@ pub(super) async fn stage(ds: &Dataset, name: &str) -> Result<TxOperation> {
         .await
         .map_err(crate::outcome::write_error)?
         .ok_or_else(|| invalid("Lance did not produce an inverted index segment"))?;
-    if merged.replaces.len() != target.segments.len()
-        || merged.replaces.iter().copied().collect::<BTreeSet<_>>() != target.segment_ids()
+    if merged.replaces.len() != segments.len()
+        || merged.replaces.iter().copied().collect::<BTreeSet<_>>() != expected
     {
         return Err(invalid(
             "Lance did not replace exactly the original index segments",
@@ -186,7 +135,7 @@ pub(super) async fn stage(ds: &Dataset, name: &str) -> Result<TxOperation> {
     }
     let operation = TxOperation::CreateIndex {
         new_indices: vec![merged.segment],
-        removed_indices: target.segments.clone(),
+        removed_indices: segments.clone(),
     };
     if !target.matches(ds, name, &operation) {
         return Err(invalid(

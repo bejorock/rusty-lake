@@ -35,6 +35,9 @@ pub(crate) enum Operation {
     OptimizeScoped {
         name: String,
     },
+    DropScoped {
+        name: String,
+    },
     DropVector {
         name: String,
     },
@@ -112,6 +115,7 @@ impl FtsTable {
             Operation::Drop { name }
             | Operation::Optimize { name }
             | Operation::OptimizeScoped { name }
+            | Operation::DropScoped { name }
             | Operation::DropVector { name }
             | Operation::OptimizeVector { name } => Self::index_name(name)?,
             Operation::SortedRewrite { column, .. } => {
@@ -182,6 +186,7 @@ impl FtsTable {
         match self.operation {
             Operation::CreateScoped { .. } => Some(crate::WriteKind::ScopedFtsIndex),
             Operation::OptimizeScoped { .. } => Some(crate::WriteKind::ScopedFtsOptimize),
+            Operation::DropScoped { .. } => Some(crate::WriteKind::ScopedFtsDrop),
             _ => None,
         }
     }
@@ -228,6 +233,10 @@ impl FtsTable {
         creation: String,
     ) -> Result<Self> {
         Self::scoped_index(table, Operation::OptimizeScoped { name }, creation)
+    }
+
+    pub(crate) fn drop_scoped(table: LanceTable, name: String, creation: String) -> Result<Self> {
+        Self::scoped_index(table, Operation::DropScoped { name }, creation)
     }
 
     fn scoped_index(table: LanceTable, operation: Operation, creation: String) -> Result<Self> {
@@ -362,6 +371,7 @@ impl FtsTable {
                 | Operation::Create { .. }
                 | Operation::CreateScoped { .. }
                 | Operation::OptimizeScoped { .. }
+                | Operation::DropScoped { .. }
                 | Operation::CreateVector { .. }
                 | Operation::Drop { .. }
                 | Operation::Optimize { .. }

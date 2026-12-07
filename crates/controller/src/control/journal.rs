@@ -239,6 +239,7 @@ fn scoped_index_target(
     let target = match kind {
         lance::WriteKind::ScopedFtsIndex => indexes::scoped_fts_index_statement(sql),
         lance::WriteKind::ScopedFtsOptimize => indexes::scoped_fts_optimize_statement(sql),
+        lance::WriteKind::ScopedFtsDrop => indexes::scoped_fts_drop_statement(sql),
         _ => return None,
     }
     .ok()??;
@@ -259,7 +260,9 @@ fn valid_scoped_dataset_request(
         && uuid(&intent.mutation_id)
         && match intent.kind {
             lance::WriteKind::ScopedDelete => scoped_delete_target(key, sql).is_some(),
-            lance::WriteKind::ScopedFtsIndex | lance::WriteKind::ScopedFtsOptimize => {
+            lance::WriteKind::ScopedFtsIndex
+            | lance::WriteKind::ScopedFtsOptimize
+            | lance::WriteKind::ScopedFtsDrop => {
                 scoped_index_target(key, sql, intent.kind).is_some()
             }
             _ => false,
@@ -414,6 +417,7 @@ impl Journal {
                 lance::WriteKind::ScopedDelete
                     | lance::WriteKind::ScopedFtsIndex
                     | lance::WriteKind::ScopedFtsOptimize
+                    | lance::WriteKind::ScopedFtsDrop
             ) {
                 anyhow::ensure!(
                     scoped.is_some()
@@ -709,6 +713,7 @@ impl Journal {
             lance::WriteKind::ScopedDelete
                 | lance::WriteKind::ScopedFtsIndex
                 | lance::WriteKind::ScopedFtsOptimize
+                | lance::WriteKind::ScopedFtsDrop
         ) && (self.scoped.is_none()
             || effect.is_some()
             || !valid_scoped_dataset_request(
@@ -1031,7 +1036,9 @@ async fn scoped_committed_rows(
             .await
     } else if matches!(
         op.intent.kind,
-        lance::WriteKind::ScopedFtsIndex | lance::WriteKind::ScopedFtsOptimize
+        lance::WriteKind::ScopedFtsIndex
+            | lance::WriteKind::ScopedFtsOptimize
+            | lance::WriteKind::ScopedFtsDrop
     ) {
         let target = scoped_index_target(&op.key, &op.sql, op.intent.kind)?;
         match target.action {
@@ -1043,6 +1050,11 @@ async fn scoped_committed_rows(
             indexes::ScopedFtsIndexAction::Optimize => {
                 snapshot
                     .committed_fts_optimization(&target.path, &target.name, &op.intent)
+                    .await
+            }
+            indexes::ScopedFtsIndexAction::Drop => {
+                snapshot
+                    .committed_fts_drop(&target.path, &target.name, &op.intent)
                     .await
             }
         }

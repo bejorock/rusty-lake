@@ -73,6 +73,7 @@ pub(crate) struct ScopedFtsIndex {
 pub(crate) enum ScopedFtsIndexAction {
     Create { column: String },
     Optimize,
+    Drop,
 }
 
 /// Scoped mode accepts only the stock plain INVERTED creation form.
@@ -105,15 +106,28 @@ pub(crate) fn scoped_fts_index_statement(sql: &str) -> Result<Option<ScopedFtsIn
     }))
 }
 
-/// Accept only the stock call with two string literals, not generic CALL or
-/// the vector/compaction variants of index maintenance.
 pub(crate) fn scoped_fts_optimize_statement(sql: &str) -> Result<Option<ScopedFtsIndex>, Status> {
+    scoped_fts_call(sql, "optimize_fts_index", ScopedFtsIndexAction::Optimize)
+}
+
+pub(crate) fn scoped_fts_drop_statement(sql: &str) -> Result<Option<ScopedFtsIndex>, Status> {
+    scoped_fts_call(sql, "drop_fts_index", ScopedFtsIndexAction::Drop)
+}
+
+/// Accept only the specified stock call with two string literals, not generic
+/// CALL or the vector/compaction variants of index maintenance.
+fn scoped_fts_call(
+    sql: &str,
+    procedure: &str,
+    action: ScopedFtsIndexAction,
+) -> Result<Option<ScopedFtsIndex>, Status> {
     let Ok(mut parsed) = DFParser::parse_sql(sql) else {
         return Ok(None);
     };
-    if !parsed.iter().any(|s| matches!(s, Statement::Statement(ast)
-        if matches!(ast.as_ref(), Ast::Call(function) if function.name.to_string() == "optimize_fts_index")))
-    {
+    if !parsed.iter().any(|s| {
+        matches!(s, Statement::Statement(ast)
+        if matches!(ast.as_ref(), Ast::Call(function) if function.name.to_string() == procedure))
+    }) {
         return Ok(None);
     }
     if parsed.len() != 1 {
@@ -122,7 +136,7 @@ pub(crate) fn scoped_fts_optimize_statement(sql: &str) -> Result<Option<ScopedFt
     let index = parse_statement(parsed.pop_front().unwrap())?;
     Ok(Some(ScopedFtsIndex {
         path: index.path()?,
-        action: ScopedFtsIndexAction::Optimize,
+        action,
         name: index.name,
     }))
 }

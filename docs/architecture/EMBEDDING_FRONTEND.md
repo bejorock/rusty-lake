@@ -132,6 +132,14 @@ Each worker must independently approve the scope and dataset with `ScanStorageRe
 
 Supply an `erica-request-id` UUID and retry only with the same UUID, exact statement, authorized principal, and warehouse. A retry only returns the original outcome; later appends require a new request. If publication cannot be proven, the journal retains its barrier. Use one active writer frontend per warehouse and do not mutate its catalog or data out of band while serving writes. Reopen the journal using a frontend that understands scoped optimization records.
 
+### Opt in to full-text index deletion
+
+`config.with_drop_fts_index()` enables `CALL drop_fts_index('erica.public.orders', 'orders_body')` as a Flight SQL statement update. It is off by default and independent of creation and optimization. It requires the bound local journal, current direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Use one existing named inverted index on a text column. This does not support vector indexes, external base paths, or fragment reuse history.
+
+Use the same revision on the frontend, scheduler, and workers. Each worker must authorize the scope and dataset independently through `ScanStorageResolver::resolve_fts_index_drop`. The worker removes the original index entries from the next manifest only. It does not delete rows, index files, or other indexes, or run cleanup. Inspect the new snapshot with `fts_indexes`. Exact text search can still read the rows; fuzzy search needs full coverage from an inverted index.
+
+Supply an `erica-request-id` UUID on the first attempt and use the same UUID, exact statement, principal, and warehouse for retries. With current ownership, a retry returns only the original receipt, even if the index name was reused. Absence alone never proves publication; missing evidence retains the write barrier. Use one active writer frontend per warehouse, avoid out-of-band mutations, and reopen the journal with a frontend that understands scoped index drop records.
+
 ## Opt in to namespace creation
 
 `config.with_create_namespace()` enables native `CREATE NAMESPACE inventory` and `CREATE NAMESPACE inventory.analytics` through Flight SQL statement updates. Each session needs a bound journal. For a root-level namespace, the host must include `ScopedReadAccess::with_create_root_namespace()` in the caller's current grants. This does not grant access to other namespaces. For a child namespace, ownership or `USAGE` is required along the parent path and ownership or `CREATE` is required on the immediate parent. The caller owns the new namespace. `IF NOT EXISTS` also requires ownership if the namespace exists.

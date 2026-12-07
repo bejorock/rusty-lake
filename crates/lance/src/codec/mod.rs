@@ -21,6 +21,7 @@ const FTS_MAGIC: &[u8] = b"erica-lance-fts-v1\0";
 const SCOPED_FTS_MAGIC: &[u8] = b"erica-lance-scoped-fts-v1\0";
 const SCOPED_FTS_INDEX_MAGIC: &[u8] = b"erica-lance-scoped-fts-index-create-v1\0";
 const SCOPED_FTS_OPTIMIZE_MAGIC: &[u8] = b"erica-lance-scoped-fts-index-optimize-v1\0";
+const SCOPED_FTS_DROP_MAGIC: &[u8] = b"erica-lance-scoped-fts-index-drop-v1\0";
 const MAGIC: &[u8] = b"erica-lance-v1\0";
 const SCOPED_MAGIC: &[u8] = b"erica-lance-scoped-v1\0";
 const MUTATION_MAGIC: &[u8] = b"erica-lance-mutation-v1\0";
@@ -59,6 +60,7 @@ fn fts_payload_tag(buf: &[u8]) -> Option<&'static [u8]> {
         SCOPED_FTS_MAGIC,
         SCOPED_FTS_INDEX_MAGIC,
         SCOPED_FTS_OPTIMIZE_MAGIC,
+        SCOPED_FTS_DROP_MAGIC,
     ]
     .into_iter()
     .find(|tag| buf.starts_with(tag))
@@ -69,6 +71,7 @@ fn fts_tag(table: &crate::FtsTable) -> Result<&'static [u8]> {
     Ok(match table.scoped_index_kind() {
         Some(crate::WriteKind::ScopedFtsIndex) => SCOPED_FTS_INDEX_MAGIC,
         Some(crate::WriteKind::ScopedFtsOptimize) => SCOPED_FTS_OPTIMIZE_MAGIC,
+        Some(crate::WriteKind::ScopedFtsDrop) => SCOPED_FTS_DROP_MAGIC,
         _ if table.scan_scope.is_some() => SCOPED_FTS_MAGIC,
         _ => FTS_MAGIC,
     })
@@ -76,7 +79,14 @@ fn fts_tag(table: &crate::FtsTable) -> Result<&'static [u8]> {
 
 fn bind_fts(table: crate::FtsTable, tag: &[u8], scope: Option<String>) -> Result<crate::FtsTable> {
     let table = match scope {
-        Some(scope) if tag == SCOPED_FTS_INDEX_MAGIC || tag == SCOPED_FTS_OPTIMIZE_MAGIC => {
+        Some(scope)
+            if [
+                SCOPED_FTS_INDEX_MAGIC,
+                SCOPED_FTS_OPTIMIZE_MAGIC,
+                SCOPED_FTS_DROP_MAGIC,
+            ]
+            .contains(&tag) =>
+        {
             table.with_index_scope(scope)?
         }
         scope => table.with_scan_scope(scope)?,

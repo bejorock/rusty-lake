@@ -31,7 +31,8 @@ use crate::{
     mutation::ScopedDelete,
     recovery::{
         resolve_scoped_append, resolve_scoped_catalog, resolve_scoped_delete,
-        resolve_scoped_fts_index, resolve_scoped_fts_optimization, ScopedCatalogOperation,
+        resolve_scoped_fts_drop, resolve_scoped_fts_index, resolve_scoped_fts_optimization,
+        ScopedCatalogOperation,
     },
     FtsTable, LanceTable, WriteIntent, WriteKind, WriteOptions,
 };
@@ -662,6 +663,26 @@ impl ScopedCatalogSnapshot {
         Ok((index, intent))
     }
 
+    /// Prepare metadata-only removal of a named inverted index. The host
+    /// authorizes table ownership; the worker separately authorizes index drop.
+    pub async fn prepare_drop_fts_index(
+        &self,
+        table: &[String],
+        name: &str,
+    ) -> Result<(FtsTable, WriteIntent)> {
+        let dataset = self.load_registered_table(table).await?;
+        let (provider, intent) = self
+            .prepare_table_write(&dataset, WriteKind::ScopedFtsDrop)
+            .await?;
+        let index = FtsTable::drop_scoped(
+            provider,
+            name.to_owned(),
+            intent.creation_transaction.clone(),
+        )?;
+        crate::fts::scoped_drop::preflight(&dataset, name).await?;
+        Ok((index, intent))
+    }
+
     async fn prepare_table_write(
         &self,
         dataset: &lance_sdk::Dataset,
@@ -765,6 +786,22 @@ impl ScopedCatalogSnapshot {
             return Ok(None);
         };
         resolve_scoped_fts_optimization(&dataset, intent, name).await
+    }
+
+    /// Read positive evidence of this exact removal, not just index absence.
+    pub async fn committed_fts_drop(
+        &self,
+        table: &[String],
+        name: &str,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if intent.kind != WriteKind::ScopedFtsDrop || intent.mutation_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(dataset) = self.load_commit_target(table, intent).await? else {
+            return Ok(None);
+        };
+        resolve_scoped_fts_drop(&dataset, intent, name).await
     }
 
     async fn load_commit_target(

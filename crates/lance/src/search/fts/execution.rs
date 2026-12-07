@@ -88,11 +88,12 @@ impl FtsExec {
         let storage = self.storage.clone();
         let stream = async_stream::try_stream! {
             let snapshot = &table.snapshot;
-            if let Operation::CreateScoped { name, .. } | Operation::OptimizeScoped { name } = &table.operation {
+            if let Operation::CreateScoped { name, .. } | Operation::OptimizeScoped { name } | Operation::DropScoped { name } = &table.operation {
                 let published = super::scoped_index::execute(&table, storage.as_ref(), handler).await?;
                 match table.operation {
                     Operation::CreateScoped { .. } => eprintln!("LANCE_FTS_SCOPED_CREATE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
                     Operation::OptimizeScoped { .. } if published => eprintln!("LANCE_FTS_SCOPED_OPTIMIZE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
+                    Operation::DropScoped { .. } if published => eprintln!("LANCE_FTS_SCOPED_DROP {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
                     _ => {},
                 }
                 let batch = RecordBatch::try_new(table.schema(), vec![Arc::new(UInt64Array::from(vec![0]))])?;

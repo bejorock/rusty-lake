@@ -43,7 +43,7 @@ Scoped [`DELETE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-filtered-row-dele
 
 Scoped [table ownership transfer](architecture/EMBEDDING_FRONTEND.md#opt-in-to-table-ownership-transfer) also requires a client request UUID. An authorized retry of the exact statement retrieves only the original transfer receipt. It never changes the current owner or re-resolves the target user.
 
-Scoped [FTS index optimization](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-optimization) also requires a request UUID. Retrying the exact call retrieves the original result without building index files again, even after more rows are appended. Use a new UUID only for a new optimization, not to get past an unresolved write.
+Scoped [FTS index optimization](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-optimization) and [FTS index deletion](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-deletion) also require a request UUID. Retrying the exact call retrieves the original result without rebuilding an index or removing a same-name replacement. Index deletion removes only the manifest entries, not the index files. Use a new UUID only for a new operation, not to get past an unresolved write.
 
 ## Recover an interrupted write
 

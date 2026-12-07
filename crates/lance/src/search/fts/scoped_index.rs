@@ -1,11 +1,92 @@
 //! Publish one scoped inverted index operation in the exact next manifest slot.
 use super::*;
 use crate::{mutation::FixedVersionCommit, outcome::conflict, recovery, storage::ScanStorageHook};
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_sdk::{dataset::write::CommitBuilder, Dataset};
 use lance_table::{
-    io::commit::{CommitHandler, ConditionalPutCommitHandler, RenameCommitHandler},
+    format::IndexMetadata,
+    io::{
+        commit::{CommitHandler, ConditionalPutCommitHandler, RenameCommitHandler},
+        manifest::read_manifest_indexes,
+    },
     transaction::{Operation as TxOperation, Transaction},
 };
+
+/// Inspect the original manifest, not the filtered, query-facing index listing.
+pub(super) struct InvertedTarget {
+    pub(super) segments: Vec<IndexMetadata>,
+    pub(super) field: i32,
+}
+
+impl InvertedTarget {
+    pub(super) async fn load(ds: &Dataset, name: &str) -> Result<Self> {
+        if !ds.manifest().base_paths.is_empty() {
+            return Err(invalid(
+                "Scoped FTS index operations do not support external base paths",
+            ));
+        }
+        let store = ds.object_store(None).await.map_err(external)?;
+        let indices = read_manifest_indexes(&store, ds.manifest_location(), ds.manifest())
+            .await
+            .map_err(external)?;
+        if indices
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        {
+            return Err(invalid(
+                "Scoped FTS index operations do not support fragment reuse history",
+            ));
+        }
+        let field = indices
+            .iter()
+            .find(|index| index.name == name)
+            .and_then(|index| index.fields.first().copied())
+            .filter(|id| {
+                ds.schema().field_by_id(*id).is_some_and(|field| {
+                    matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                })
+            })
+            .ok_or_else(|| invalid("Named inverted index does not exist"))?;
+        let mut target_ids = BTreeSet::new();
+        for index in indices.iter().filter(|index| index.name == name) {
+            if !is_inverted_on(index, name, field) || !target_ids.insert(index.uuid) {
+                return Err(invalid(
+                    "Expected an unambiguous inverted index on one text column",
+                ));
+            }
+        }
+        // Lance removes by UUID, not by name. Reject an ambiguous manifest
+        // instead of removing an unrelated index that shares a segment ID.
+        if indices
+            .iter()
+            .any(|index| index.name != name && target_ids.contains(&index.uuid))
+        {
+            return Err(invalid("Ambiguous inverted index segment identity"));
+        }
+        Ok(Self {
+            field,
+            segments: indices
+                .into_iter()
+                .filter(|index| index.name == name)
+                .collect(),
+        })
+    }
+
+    pub(super) fn segment_ids(&self) -> BTreeSet<uuid::Uuid> {
+        self.segments.iter().map(|segment| segment.uuid).collect()
+    }
+}
+
+pub(super) fn is_inverted_on(index: &IndexMetadata, name: &str, field: i32) -> bool {
+    index.name == name
+        && index.fields == [field]
+        && index.covering_fields.is_empty()
+        && index.base_id.is_none()
+        && index
+            .index_details
+            .as_ref()
+            .is_some_and(|details| details.type_url.ends_with(".InvertedIndexDetails"))
+}
 
 pub(crate) async fn require_new_index(ds: &Dataset, name: &str) -> Result<()> {
     if ds
@@ -26,20 +107,24 @@ pub(super) async fn execute(
     handler: Option<Arc<dyn CommitHandler>>,
 ) -> Result<bool> {
     let intent = table.index_intent()?;
-    let optimizing = matches!(table.operation, Operation::OptimizeScoped { .. });
     let denied = || {
-        invalid(if optimizing {
-            "Lance FTS index optimization storage denied"
-        } else {
-            "Lance FTS index creation storage denied"
+        invalid(match table.operation {
+            Operation::DropScoped { .. } => "Lance FTS index drop storage denied",
+            Operation::OptimizeScoped { .. } => "Lance FTS index optimization storage denied",
+            _ => "Lance FTS index creation storage denied",
         })
     };
     let scope = table.scan_scope.as_deref().ok_or_else(denied)?;
     let storage = storage.ok_or_else(denied)?;
-    let binding = if optimizing {
-        storage.resolve_fts_index_optimize(scope, &intent.uri).await
-    } else {
-        storage.resolve_fts_index_create(scope, &intent.uri).await
+    let binding = match table.operation {
+        Operation::CreateScoped { .. } => {
+            storage.resolve_fts_index_create(scope, &intent.uri).await
+        }
+        Operation::OptimizeScoped { .. } => {
+            storage.resolve_fts_index_optimize(scope, &intent.uri).await
+        }
+        Operation::DropScoped { .. } => storage.resolve_fts_index_drop(scope, &intent.uri).await,
+        _ => return Err(invalid("Expected scoped FTS index operation")),
     }
     .ok_or_else(denied)?;
     // Authorize before opening even the retry result, and use exactly the same
@@ -58,6 +143,9 @@ pub(super) async fn execute(
             }
             Operation::OptimizeScoped { name } => {
                 recovery::resolve_scoped_fts_optimization(&latest, &intent, name).await?
+            }
+            Operation::DropScoped { name } => {
+                recovery::resolve_scoped_fts_drop(&latest, &intent, name).await?
             }
             _ => return Err(invalid("Expected scoped FTS index operation")),
         };
@@ -101,6 +189,11 @@ pub(super) async fn execute(
             super::scoped_optimize::stage(&ds, name).await?,
             super::scoped_optimize::PROPERTY,
             super::scoped_optimize::marker(&intent.mutation_id, name)?,
+        ),
+        Operation::DropScoped { name } => (
+            super::scoped_drop::stage(&ds, name).await?,
+            super::scoped_drop::PROPERTY,
+            super::scoped_drop::marker(&intent.mutation_id, name)?,
         ),
         _ => return Err(invalid("Expected scoped FTS index operation")),
     };

@@ -12,6 +12,7 @@ struct Worker {
     uri: String,
     allow_index: bool,
     allow_optimize: bool,
+    allow_drop: bool,
 }
 
 #[tonic::async_trait]
@@ -34,6 +35,13 @@ impl ScanStorageResolver for Worker {
     }
     async fn resolve_fts_index_optimize(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
         if self.allow_optimize {
+            self.resolve(scope, uri).await
+        } else {
+            None
+        }
+    }
+    async fn resolve_fts_index_drop(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        if self.allow_drop {
             self.resolve(scope, uri).await
         } else {
             None
@@ -131,6 +139,7 @@ async fn scoped_fts_index_requires_own_worker_permission_and_exact_commit_eviden
                 uri: intent.uri.clone(),
                 allow_index,
                 allow_optimize: false,
+                allow_drop: false,
             })),
         )
     };
@@ -290,6 +299,7 @@ async fn scoped_fts_optimization_requires_its_own_worker_permission_and_exact_re
                     uri: intent.uri.clone(),
                     allow_index: true,
                     allow_optimize,
+                    allow_drop: false,
                 })),
             )
         };
@@ -355,5 +365,197 @@ async fn scoped_fts_optimization_requires_its_own_worker_permission_and_exact_re
         }
         previous = Some(intent);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_fts_drop_requires_its_own_worker_permission_and_exact_receipt() -> anyhow::Result<()>
+{
+    let (dir, publisher) = fixture().await;
+    let batch =
+        RecordBatch::try_from_iter([("body", Arc::new(StringArray::from(vec!["database"])) as _)])?;
+    let ctx = session(&publisher).await;
+    for name in ["articles", "legacy"] {
+        publisher
+            .create_from_reader(
+                name,
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                Default::default(),
+            )
+            .await?;
+        let index = FtsTable::create(
+            &publisher.table(name).await?,
+            "body".into(),
+            "text_idx".into(),
+        )?;
+        ctx.read_table(Arc::new(index))?.collect().await?;
+    }
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let path = ["erica", "public", "articles"].map(String::from);
+    let legacy = ["erica", "public", "legacy"].map(String::from);
+    let (_, legacy_intent) = snapshot.prepare_drop_fts_index(&legacy, "text_idx").await?;
+    let (index, intent) = snapshot.prepare_drop_fts_index(&path, "text_idx").await?;
+    let journal_path = dir.path().join("drop-state");
+    let open = || {
+        Journal::open_scoped(
+            &journal_path,
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let journal = open()?;
+    let accepted = journal.begin_request(
+        lance::ledger_key(&path),
+        "CALL drop_fts_index('erica.public.articles', 'text_idx')",
+        intent.clone(),
+        Some(Uuid::new_v4().to_string()),
+        Some(Uuid::new_v4().to_string()),
+    )?;
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&path, "text_idx", &intent)
+            .await?,
+        None
+    );
+    assert_eq!(
+        journal.recover(&accepted.id).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert!(lance::fence_write(&intent).await.is_err());
+
+    let task = ctx.task_ctx();
+    let reference = lance::table_reference(&path);
+    let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(index);
+    let logical = lance::logical_codec();
+    let mut encoded = vec![];
+    logical.try_encode_table_provider(&reference, provider.clone(), &mut encoded)?;
+    let provider =
+        logical.try_decode_table_provider(&encoded, &reference, provider.schema(), &task)?;
+    let mut payload = vec![];
+    lance::physical_codec().try_encode(
+        provider.scan(&ctx.state(), None, &[], None).await?,
+        &mut payload,
+    )?;
+    let worker = |scope, allow_drop| {
+        lance::physical_codec_for_executor(
+            None,
+            Some(Arc::new(Worker {
+                scope,
+                uri: intent.uri.clone(),
+                allow_index: true,
+                allow_optimize: true,
+                allow_drop,
+            })),
+        )
+    };
+    let authorized = worker("scoped", true);
+    let assert_denied =
+        |plan: datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>| {
+            let task = task.clone();
+            async move {
+                let error = collect(plan?, task)
+                    .await
+                    .expect_err("drop used an unauthorized worker capability");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Lance FTS index drop storage denied"),
+                    "{error}"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+        };
+    for codec in [
+        lance::physical_codec(),
+        worker("scoped", false),
+        worker("foreign", true),
+    ] {
+        assert_denied(codec.try_decode(&payload, &[], &task)).await?;
+    }
+    assert_eq!(
+        publisher.table("articles").await?.version(),
+        intent.read_version
+    );
+    for _ in 0..2 {
+        collect(authorized.try_decode(&payload, &[], &task)?, task.clone()).await?;
+    }
+    // Evidence reads need permission too.
+    assert_denied(worker("scoped", false).try_decode(&payload, &[], &task)).await?;
+    assert_eq!(
+        publisher.table("articles").await?.version(),
+        intent.read_version + 1
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&path, "text_idx", &intent)
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&path, "other_idx", &intent)
+            .await?,
+        None
+    );
+    let mut wrong = intent.clone();
+    wrong.mutation_id = Uuid::new_v4().to_string();
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&path, "text_idx", &wrong)
+            .await?,
+        None
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&legacy, "text_idx", &intent)
+            .await?,
+        None
+    );
+    assert!(snapshot
+        .prepare_drop_fts_index(&path, "text_idx")
+        .await
+        .is_err());
+
+    // An unscoped transaction dropped the same name at the expected slot;
+    // absence still is not evidence of this scoped operation.
+    let stock = FtsTable::drop_index(&publisher.table("legacy").await?, "text_idx".into())?;
+    ctx.read_table(Arc::new(stock))?.collect().await?;
+    assert_eq!(
+        publisher.table("legacy").await?.version(),
+        legacy_intent.read_version + 1
+    );
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&legacy, "text_idx", &legacy_intent)
+            .await?,
+        None
+    );
+
+    drop(journal); // Simulate a frontend crash after publication, before recording the result.
+    let reopened = open()?;
+    reopened.reconcile(None).await?;
+    assert_eq!(reopened.recover(&accepted.id).await?.rows, Some(0));
+    let replacement = FtsTable::create(
+        &publisher.table("articles").await?,
+        "body".into(),
+        "text_idx".into(),
+    )?;
+    ctx.read_table(Arc::new(replacement))?.collect().await?;
+    collect(authorized.try_decode(&payload, &[], &task)?, task.clone()).await?;
+    assert_eq!(
+        snapshot
+            .committed_fts_drop(&path, "text_idx", &intent)
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        publisher.table("articles").await?.version(),
+        intent.read_version + 2
+    );
+    snapshot.prepare_drop_fts_index(&path, "text_idx").await?;
     Ok(())
 }

@@ -9,6 +9,7 @@ mod descriptor;
 mod execution;
 mod functions;
 mod index;
+pub(crate) mod scoped_drop;
 mod scoped_index;
 pub(crate) mod scoped_optimize;
 mod sorted;
