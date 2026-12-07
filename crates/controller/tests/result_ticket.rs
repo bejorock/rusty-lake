@@ -65,6 +65,8 @@ mod scoped_delete;
 mod scoped_delete_grants;
 #[path = "result_ticket/scoped_fts_index.rs"]
 mod scoped_fts_index;
+#[path = "result_ticket/scoped_fts_optimize.rs"]
+mod scoped_fts_optimize;
 #[path = "result_ticket/scoped_insert_grants.rs"]
 mod scoped_insert_grants;
 #[path = "result_ticket/table_owner_transfer.rs"]

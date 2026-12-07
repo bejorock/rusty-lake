@@ -69,7 +69,7 @@ SQL and metadata use the same native ownership rules: each ancestor namespace re
 
 Existing saved views can be queried and discovered only when the caller can read both the view and every base table it references. Definitions and ownership come from the same warehouse catalog snapshot. The server checks the view's actual dependencies against the saved list, hides its SQL text from metadata, and rechecks permissions on prepared reads and result tickets.
 
-[Creating](#opt-in-to-view-creation) and [dropping](#opt-in-to-view-deletion) views require separate opt-ins. Vector index discovery, index optimization and deletion, and built-in managed accounts are not available in this mode. Configure [worker storage scoping](QUERY_EXTENSIONS.md#scope-lance-storage-on-workers) for each returned catalog and keep the scheduler and workers private. The stock startup APIs and clients do not need this header.
+[Creating](#opt-in-to-view-creation) and [dropping](#opt-in-to-view-deletion) views require separate opt-ins. [Inverted index optimization](#opt-in-to-full-text-index-optimization) also has its own opt-in. Vector index administration, index deletion, and built-in managed accounts are not available in this mode. Configure [worker storage scoping](QUERY_EXTENSIONS.md#scope-lance-storage-on-workers) for each returned catalog and keep the scheduler and workers private. The stock startup APIs and clients do not need this header.
 
 Optional `config.with_local_write_journal(id, catalog.clone(), state_dir)` prepares a local journal at startup. To enroll warehouses added after startup, use `config.with_local_write_journal_resolver(|id, catalog| ...)`. The resolver runs after authorized catalog selection for an ID with no journal. It must return promptly with a stable, absolute, private directory for that ID, or `Ok(None)` to leave the session read-only. An error, an occupied directory, or an incompatible journal fails login instead of falling back. Neither option enables writes by itself.
 
@@ -118,11 +118,19 @@ Supply an `erica-request-id` UUID on the first attempt and reuse it with the exa
 
 ### Opt in to full-text index creation
 
-`config.with_create_fts_index()` enables `CREATE INDEX orders_body ON erica.public.orders USING INVERTED (body)` as a Flight SQL statement update. It is off by default and requires a bound local journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Supply one named text column, without options or `IF NOT EXISTS`. This does not enable index inspection, optimization, replacement, deletion, or vector index creation.
+`config.with_create_fts_index()` enables `CREATE INDEX orders_body ON erica.public.orders USING INVERTED (body)` as a Flight SQL statement update. It is off by default and requires a bound local journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Supply one named text column, without options or `IF NOT EXISTS`. Inspection is separately available through the read-only `fts_indexes` function. This option does not enable optimization, replacement, deletion, or vector index creation.
 
 Use the same Rusty Lake revision on the frontend, scheduler, and workers. Each worker must approve the exact scope and dataset through `ScanStorageResolver::resolve_fts_index_create`; reads, appends, and deletes do not authorize index creation. The worker builds a native inverted index and commits only the next version of that table. A fresh `fts_search` can use fuzzy matching once every queried fragment is covered.
 
 Send an `erica-request-id` UUID on the first attempt (CLI `--update --request-id <uuid>`). Retry with the same principal, warehouse, UUID, and exact SQL. The frontend checks current table ownership before returning a recorded or proven outcome. Retry never rebuilds the index. If proof is missing, the journal retains the write barrier. Use one active writer frontend per warehouse; do not change the catalog or dataset out of band while serving writes. Reopen the journal with a frontend that understands the scoped index records.
+
+### Opt in to full-text index optimization
+
+`config.with_optimize_fts_index()` enables `CALL optimize_fts_index('erica.public.orders', 'orders_body')` as a Flight SQL statement update. It is off by default and independent of creation. It requires a bound local journal, direct or role ownership of the native table, and ownership or `USAGE` on each ancestor. Only a named inverted index on one text column is supported. Views, table-wide maintenance, vector indexes, and datasets with external base paths or fragment reuse history are not supported.
+
+Each worker must independently approve the scope and dataset with `ScanStorageResolver::resolve_fts_index_optimize`. Use the same revision on the frontend, scheduler, and workers. The worker brings the named index up to date in the next version of that dataset without changing rows, other indexes or automatic cleanup settings. For an already covered index it records a zero-row receipt without rebuilding. Check coverage with a fresh `fts_indexes` query.
+
+Supply an `erica-request-id` UUID and retry only with the same UUID, exact statement, authorized principal, and warehouse. A retry only returns the original outcome; later appends require a new request. If publication cannot be proven, the journal retains its barrier. Use one active writer frontend per warehouse and do not mutate its catalog or data out of band while serving writes. Reopen the journal using a frontend that understands scoped optimization records.
 
 ## Opt in to namespace creation
 

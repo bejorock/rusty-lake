@@ -66,8 +66,13 @@ pub(crate) fn protected(sql: &str) -> Result<Option<IndexStatement>, Status> {
 
 pub(crate) struct ScopedFtsIndex {
     pub path: lance::ObjectPath,
-    pub column: String,
     pub name: String,
+    pub action: ScopedFtsIndexAction,
+}
+
+pub(crate) enum ScopedFtsIndexAction {
+    Create { column: String },
+    Optimize,
 }
 
 /// Scoped mode accepts only the stock plain INVERTED creation form.
@@ -91,9 +96,33 @@ pub(crate) fn scoped_fts_index_statement(sql: &str) -> Result<Option<ScopedFtsIn
     }
     Ok(Some(ScopedFtsIndex {
         path: lance::parse_path(&index.table_name).map_err(invalid)?,
-        column: index
-            .column
-            .ok_or_else(|| invalid("Index requires one column name"))?,
+        action: ScopedFtsIndexAction::Create {
+            column: index
+                .column
+                .ok_or_else(|| invalid("Index requires one column name"))?,
+        },
+        name: index.name,
+    }))
+}
+
+/// Accept only the stock call with two string literals, not generic CALL or
+/// the vector/compaction variants of index maintenance.
+pub(crate) fn scoped_fts_optimize_statement(sql: &str) -> Result<Option<ScopedFtsIndex>, Status> {
+    let Ok(mut parsed) = DFParser::parse_sql(sql) else {
+        return Ok(None);
+    };
+    if !parsed.iter().any(|s| matches!(s, Statement::Statement(ast)
+        if matches!(ast.as_ref(), Ast::Call(function) if function.name.to_string() == "optimize_fts_index")))
+    {
+        return Ok(None);
+    }
+    if parsed.len() != 1 {
+        return Err(invalid("Exactly one statement is required"));
+    }
+    let index = parse_statement(parsed.pop_front().unwrap())?;
+    Ok(Some(ScopedFtsIndex {
+        path: index.path()?,
+        action: ScopedFtsIndexAction::Optimize,
         name: index.name,
     }))
 }

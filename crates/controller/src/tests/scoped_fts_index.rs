@@ -11,6 +11,7 @@ struct Worker {
     scope: &'static str,
     uri: String,
     allow_index: bool,
+    allow_optimize: bool,
 }
 
 #[tonic::async_trait]
@@ -26,6 +27,13 @@ impl ScanStorageResolver for Worker {
     }
     async fn resolve_fts_index_create(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
         if self.allow_index {
+            self.resolve(scope, uri).await
+        } else {
+            None
+        }
+    }
+    async fn resolve_fts_index_optimize(&self, scope: &str, uri: &str) -> Option<ScanStorage> {
+        if self.allow_optimize {
             self.resolve(scope, uri).await
         } else {
             None
@@ -122,6 +130,7 @@ async fn scoped_fts_index_requires_own_worker_permission_and_exact_commit_eviden
                 scope,
                 uri: intent.uri.clone(),
                 allow_index,
+                allow_optimize: false,
             })),
         )
     };
@@ -204,5 +213,147 @@ async fn scoped_fts_index_requires_own_worker_permission_and_exact_commit_eviden
         None
     );
     assert_eq!(publisher.table("articles").await?.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_fts_optimization_requires_its_own_worker_permission_and_exact_receipt(
+) -> anyhow::Result<()> {
+    let (dir, publisher) = fixture().await;
+    let batch =
+        RecordBatch::try_from_iter([("body", Arc::new(StringArray::from(vec!["database"])) as _)])?;
+    publisher
+        .create_from_reader(
+            "articles",
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            Default::default(),
+        )
+        .await?;
+    let ctx = session(&publisher).await;
+    let index = FtsTable::create(
+        &publisher.table("articles").await?,
+        "body".into(),
+        "text_idx".into(),
+    )?;
+    ctx.read_table(Arc::new(index))?.collect().await?;
+    ctx.sql("INSERT INTO articles VALUES ('search')")
+        .await?
+        .collect()
+        .await?;
+    let catalog = Arc::new(
+        lance::LanceCatalog::open_scoped(publisher.root(), "scoped", Default::default()).await?,
+    );
+    let snapshot = catalog.scoped_snapshot().await?;
+    let path = ["erica", "public", "articles"].map(String::from);
+    let sql = "CALL optimize_fts_index('erica.public.articles', 'text_idx')";
+    let journal_path = dir.path().join("optimize-state");
+    let open = || {
+        Journal::open_scoped(
+            &journal_path,
+            catalog.clone(),
+            "scoped".into(),
+            snapshot.generation().into(),
+        )
+    };
+    let owner = Uuid::new_v4().to_string();
+    let task = ctx.task_ctx();
+    let mut previous = None;
+    for _ in 0..2 {
+        let journal = open()?;
+        let (index, intent) = snapshot
+            .prepare_optimize_fts_index(&path, "text_idx")
+            .await?;
+        let accepted = journal.begin_request(
+            lance::ledger_key(&path),
+            sql,
+            intent.clone(),
+            Some(Uuid::new_v4().to_string()),
+            Some(owner.clone()),
+        )?;
+        let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(index);
+        let mut encoded = vec![];
+        let logical = lance::logical_codec();
+        let reference = lance::table_reference(&path);
+        logical.try_encode_table_provider(&reference, provider.clone(), &mut encoded)?;
+        let provider =
+            logical.try_decode_table_provider(&encoded, &reference, provider.schema(), &task)?;
+        let mut payload = vec![];
+        lance::physical_codec().try_encode(
+            provider.scan(&ctx.state(), None, &[], None).await?,
+            &mut payload,
+        )?;
+        let worker = |scope, allow_optimize| {
+            lance::physical_codec_for_executor(
+                None,
+                Some(Arc::new(Worker {
+                    scope,
+                    uri: intent.uri.clone(),
+                    allow_index: true,
+                    allow_optimize,
+                })),
+            )
+        };
+        for denied in [
+            lance::physical_codec(),
+            worker("scoped", false),
+            worker("foreign", true),
+        ] {
+            let error = collect(denied.try_decode(&payload, &[], &task)?, task.clone())
+                .await
+                .expect_err("optimization fell back to ambient, read or creation credentials");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Lance FTS index optimization storage denied"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            publisher.table("articles").await?.version(),
+            intent.read_version
+        );
+        let executor = worker("scoped", true);
+        for _ in 0..2 {
+            collect(executor.try_decode(&payload, &[], &task)?, task.clone()).await?;
+        }
+        assert_eq!(
+            publisher.table("articles").await?.version(),
+            intent.read_version + 1
+        );
+        assert_eq!(
+            snapshot
+                .committed_fts_optimization(&path, "text_idx", &intent)
+                .await?,
+            Some(0)
+        );
+        assert_eq!(
+            snapshot
+                .committed_fts_optimization(&path, "foreign_idx", &intent)
+                .await?,
+            None
+        );
+        let mut wrong = intent.clone();
+        wrong.mutation_id = Uuid::new_v4().to_string();
+        assert_eq!(
+            snapshot
+                .committed_fts_optimization(&path, "text_idx", &wrong)
+                .await?,
+            None
+        );
+        assert!(lance::fence_write(&intent).await.is_err());
+        drop(journal); // The frontend is lost before it observes the guarded slot.
+        let reopened = open()?;
+        reopened.reconcile(None).await?;
+        assert_eq!(reopened.recover(&accepted.id).await?.rows, Some(0));
+        if let Some(old_intent) = previous {
+            assert_eq!(
+                snapshot
+                    .committed_fts_optimization(&path, "text_idx", &old_intent)
+                    .await?,
+                Some(0)
+            );
+        }
+        previous = Some(intent);
+    }
     Ok(())
 }

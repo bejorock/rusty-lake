@@ -45,6 +45,15 @@ pub trait ScanStorageResolver: Send + Sync + 'static {
     ) -> Option<ScanStorage> {
         None
     }
+
+    /// Authorize optimization of an existing inverted index independently of creation.
+    async fn resolve_fts_index_optimize(
+        &self,
+        _scope: &str,
+        _dataset_uri: &str,
+    ) -> Option<ScanStorage> {
+        None
+    }
 }
 
 pub(crate) fn validate_scan_scope(scope: &str) -> Result<()> {
@@ -97,6 +106,14 @@ impl ScanStorageHook {
         uri: &str,
     ) -> Option<ScanStorage> {
         self.0.resolve_fts_index_create(scope, uri).await
+    }
+
+    pub(crate) async fn resolve_fts_index_optimize(
+        &self,
+        scope: &str,
+        uri: &str,
+    ) -> Option<ScanStorage> {
+        self.0.resolve_fts_index_optimize(scope, uri).await
     }
 }
 

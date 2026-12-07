@@ -1,4 +1,4 @@
-//! Scoped SQL admits one owner-only, journaled inverted index creation.
+//! Owner-only, journaled operations on one inverted index in the bound warehouse.
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
@@ -7,7 +7,11 @@ use tonic::Status;
 use super::{
     scoped_write::scoped_write_state, status::write_status, write::JournaledMutation, SqlService,
 };
-use crate::{auth::Caller, authorization::Access, catalog::indexes::ScopedFtsIndex};
+use crate::{
+    auth::Caller,
+    authorization::Access,
+    catalog::indexes::{ScopedFtsIndex, ScopedFtsIndexAction},
+};
 
 impl SqlService {
     pub(super) async fn execute_scoped_fts_index(
@@ -19,7 +23,14 @@ impl SqlService {
     ) -> Result<i64, Status> {
         let write = scoped_write_state(&caller)?;
         let request_id = request_id.ok_or_else(|| {
-            Status::invalid_argument("Scoped FTS index creation requires an erica-request-id UUID")
+            Status::invalid_argument(match index.action {
+                ScopedFtsIndexAction::Create { .. } => {
+                    "Scoped FTS index creation requires an erica-request-id UUID"
+                }
+                ScopedFtsIndexAction::Optimize => {
+                    "Scoped FTS index optimization requires an erica-request-id UUID"
+                }
+            })
         })?;
         let key = lance::ledger_key(&index.path);
         let timeout = self.app.execution_timeout;
@@ -55,13 +66,21 @@ impl SqlService {
             .await
             .map_err(|_| Status::deadline_exceeded("Warehouse write admission timed out"))??;
         let mutation = tokio::time::timeout(timeout, async {
-            let (provider, intent) = snapshot.prepare_create_fts_index(&index.path, &index.column, &index.name)
-                .await.map_err(|err| match err {
-                    DataFusionError::Plan(_) | DataFusionError::ArrowError(..) => {
-                        Status::invalid_argument("Invalid scoped FTS index target, column or name, or index already exists")
-                    }
-                    _ => Status::unavailable("Warehouse FTS index target unavailable"),
-                })?;
+            let prepared = match &index.action {
+                ScopedFtsIndexAction::Create { column } =>
+                    snapshot.prepare_create_fts_index(&index.path, column, &index.name).await,
+                ScopedFtsIndexAction::Optimize =>
+                    snapshot.prepare_optimize_fts_index(&index.path, &index.name).await,
+            };
+            let (provider, intent) = prepared.map_err(|err| match err {
+                DataFusionError::Plan(_) | DataFusionError::ArrowError(..) => {
+                    Status::invalid_argument(match index.action {
+                        ScopedFtsIndexAction::Create { .. } => "Invalid scoped FTS index target, column or name, or index already exists",
+                        ScopedFtsIndexAction::Optimize => "Target is not a supported scoped inverted index",
+                    })
+                }
+                _ => Status::unavailable("Warehouse FTS index target unavailable"),
+            })?;
             let ctx = self.app.remote_session().await.map_err(|_| Status::unavailable("Warehouse scheduler unavailable"))?;
             let plan = ctx.read_table(Arc::new(provider)).map_err(write_status)?.into_unoptimized_plan();
             Ok::<_, Status>(JournaledMutation { ctx, plan, intent, key })

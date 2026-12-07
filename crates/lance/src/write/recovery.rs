@@ -21,6 +21,8 @@ pub enum WriteKind {
     ScopedDelete,
     /// Inverted index creation with scoped storage and a typed commit marker.
     ScopedFtsIndex,
+    /// Inverted index optimization with a separately authorized worker capability.
+    ScopedFtsOptimize,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -46,7 +48,7 @@ pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option
                 if !fts.is_write() {
                     return Ok((plan, None));
                 }
-                if fts.is_scoped_index_create() {
+                if fts.scoped_index_kind().is_some() {
                     return Err(invalid(
                         "Prepared scoped FTS index cannot use ambient storage",
                     ));
@@ -137,7 +139,7 @@ pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
         WriteKind::ScopedDelete => {
             return Err(invalid("Scoped DELETE requires bound warehouse recovery"));
         }
-        WriteKind::ScopedFtsIndex => {
+        WriteKind::ScopedFtsIndex | WriteKind::ScopedFtsOptimize => {
             return Err(invalid(
                 "Scoped FTS index requires bound warehouse recovery",
             ));
@@ -194,6 +196,23 @@ pub(crate) async fn resolve_scoped_fts_index(
         intent,
         Evidence::FtsIndex {
             field: field.id,
+            name,
+            marker: &marker,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn resolve_scoped_fts_optimization(
+    ds: &Dataset,
+    intent: &WriteIntent,
+    name: &str,
+) -> Result<Option<u64>> {
+    let marker = crate::fts::scoped_optimize::marker(&intent.mutation_id, name)?;
+    scoped_commit(
+        ds,
+        intent,
+        Evidence::FtsOptimize {
             name,
             marker: &marker,
         },
@@ -279,6 +298,10 @@ enum Evidence<'a> {
         name: &'a str,
         marker: &'a str,
     },
+    FtsOptimize {
+        name: &'a str,
+        marker: &'a str,
+    },
     Catalog(ScopedCatalogOperation, &'a str),
 }
 
@@ -337,6 +360,21 @@ async fn resolve_loaded_write(
                     == Some(marker)
                 && properties.get("erica.rows").map(String::as_str) == Some("0")
         }
+        Evidence::FtsOptimize { name, marker } => {
+            tx.read_version == intent.read_version
+                && properties
+                    .get(crate::fts::scoped_optimize::PROPERTY)
+                    .map(String::as_str)
+                    == Some(marker)
+                && properties.get("erica.rows").map(String::as_str) == Some("0")
+                && crate::fts::scoped_optimize::matches_commit(
+                    ds,
+                    intent.read_version,
+                    name,
+                    &tx.operation,
+                )
+                .await?
+        }
         _ => true,
     };
     if tx.read_version != intent.read_version || !matches_operation {
@@ -347,18 +385,30 @@ async fn resolve_loaded_write(
     {
         return Ok(WriteResolution::Fenced);
     }
-    if intent.kind == WriteKind::ScopedFtsIndex {
-        return Ok(if matches!(evidence, Evidence::FtsIndex { .. }) {
-            WriteResolution::Committed(0)
-        } else {
-            WriteResolution::Unresolved
-        });
+    if matches!(
+        intent.kind,
+        WriteKind::ScopedFtsIndex | WriteKind::ScopedFtsOptimize
+    ) {
+        return Ok(
+            if matches!(
+                (intent.kind, evidence),
+                (WriteKind::ScopedFtsIndex, Evidence::FtsIndex { .. })
+                    | (WriteKind::ScopedFtsOptimize, Evidence::FtsOptimize { .. })
+            ) {
+                WriteResolution::Committed(0)
+            } else {
+                WriteResolution::Unresolved
+            },
+        );
     }
     if intent.kind == WriteKind::Catalog {
         let catalog_operation = (matches!(&tx.operation, Operation::Overwrite { .. })
             && match evidence {
                 Evidence::Stock => true,
-                Evidence::Append | Evidence::Delete(_) | Evidence::FtsIndex { .. } => false,
+                Evidence::Append
+                | Evidence::Delete(_)
+                | Evidence::FtsIndex { .. }
+                | Evidence::FtsOptimize { .. } => false,
                 Evidence::Catalog(operation, marker) => {
                     properties.get(operation.property()).map(String::as_str) == Some(marker)
                         && (matches!(operation, ScopedCatalogOperation::TableCreation)

@@ -140,6 +140,7 @@ impl SqlService {
                     || self.scoped_insert_select
                     || self.scoped_delete
                     || self.scoped_create_fts_index
+                    || self.scoped_optimize_fts_index
                     || self.scoped_create_namespace
                     || self.scoped_drop_namespace
                     || self.scoped_create_table
@@ -220,6 +221,15 @@ impl SqlService {
             if self.scoped_create_fts_index {
                 if let Some(index) =
                     crate::catalog::indexes::scoped_fts_index_statement(&command.query)?
+                {
+                    return self
+                        .execute_scoped_fts_index(&command.query, request_id, caller, index)
+                        .await;
+                }
+            }
+            if self.scoped_optimize_fts_index {
+                if let Some(index) =
+                    crate::catalog::indexes::scoped_fts_optimize_statement(&command.query)?
                 {
                     return self
                         .execute_scoped_fts_index(&command.query, request_id, caller, index)
@@ -515,6 +525,9 @@ impl SqlService {
                 }
                 lance::WriteKind::ScopedFtsIndex => {
                     Some("Warehouse FTS index publication could not be confirmed")
+                }
+                lance::WriteKind::ScopedFtsOptimize => {
+                    Some("Warehouse FTS optimization could not be confirmed")
                 }
                 _ => None,
             }

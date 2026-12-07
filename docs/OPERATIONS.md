@@ -43,6 +43,8 @@ Scoped [`DELETE`](architecture/EMBEDDING_FRONTEND.md#opt-in-to-filtered-row-dele
 
 Scoped [table ownership transfer](architecture/EMBEDDING_FRONTEND.md#opt-in-to-table-ownership-transfer) also requires a client request UUID. An authorized retry of the exact statement retrieves only the original transfer receipt. It never changes the current owner or re-resolves the target user.
 
+Scoped [FTS index optimization](architecture/EMBEDDING_FRONTEND.md#opt-in-to-full-text-index-optimization) also requires a request UUID. Retrying the exact call retrieves the original result without building index files again, even after more rows are appended. Use a new UUID only for a new optimization, not to get past an unresolved write.
+
 ## Recover an interrupted write
 
 For a scoped warehouse with [manual recovery enabled](architecture/EMBEDDING_FRONTEND.md#opt-in-to-write-operation-recovery), an authorized operator sends `RECOVER WRITE OPERATION '<operation-uuid>'` as a statement update on that warehouse’s connection. It only records an exact, already-published commit in the bound journal. If the evidence is inconclusive, leave the barrier in place and investigate. Do not resend the original write under a different request ID or use the fixed-warehouse recovery command on a scoped journal.

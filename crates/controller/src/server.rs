@@ -115,6 +115,7 @@ pub struct ScopedReadConfig {
     insert_select: bool,
     delete: bool,
     create_fts_index: bool,
+    optimize_fts_index: bool,
     create_namespace: bool,
     drop_namespace: bool,
     create_table: bool,
@@ -176,6 +177,7 @@ impl ScopedReadConfig {
             insert_select: false,
             delete: false,
             create_fts_index: false,
+            optimize_fts_index: false,
             create_namespace: false,
             drop_namespace: false,
             create_table: false,
@@ -272,6 +274,14 @@ impl ScopedReadConfig {
     /// Does not enable vector index creation or any other index operation.
     pub fn with_create_fts_index(mut self) -> Self {
         self.create_fts_index = true;
+        self
+    }
+
+    /// Enable owner-only `CALL optimize_fts_index('table', 'index')` in a scoped
+    /// warehouse. Requires its local journal, a request UUID and separate worker
+    /// storage authorization. Does not enable creation, dropping or vector maintenance.
+    pub fn with_optimize_fts_index(mut self) -> Self {
+        self.optimize_fts_index = true;
         self
     }
 
@@ -490,6 +500,10 @@ impl FrontendServer {
             "Scoped FTS index creation requires a local write journal"
         );
         ensure!(
+            !config.optimize_fts_index || has_journal_source,
+            "Scoped FTS index optimization requires a local write journal"
+        );
+        ensure!(
             !config.create_namespace || has_journal_source,
             "Scoped namespace creation requires a local write journal"
         );
@@ -548,6 +562,7 @@ impl FrontendServer {
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_delete = config.delete;
         frontend.service.scoped_create_fts_index = config.create_fts_index;
+        frontend.service.scoped_optimize_fts_index = config.optimize_fts_index;
         frontend.service.scoped_create_namespace = config.create_namespace;
         frontend.service.scoped_drop_namespace = config.drop_namespace;
         frontend.service.scoped_create_table = config.create_table;

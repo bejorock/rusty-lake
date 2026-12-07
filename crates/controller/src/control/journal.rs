@@ -231,8 +231,17 @@ fn scoped_delete_target(key: &Key, sql: &str) -> Option<management::ScopedDelete
     (lance::ledger_key(&target.path) == *key).then_some(target)
 }
 
-fn scoped_index_target(key: &Key, sql: &str) -> Option<indexes::ScopedFtsIndex> {
-    let target = indexes::scoped_fts_index_statement(sql).ok()??;
+fn scoped_index_target(
+    key: &Key,
+    sql: &str,
+    kind: lance::WriteKind,
+) -> Option<indexes::ScopedFtsIndex> {
+    let target = match kind {
+        lance::WriteKind::ScopedFtsIndex => indexes::scoped_fts_index_statement(sql),
+        lance::WriteKind::ScopedFtsOptimize => indexes::scoped_fts_optimize_statement(sql),
+        _ => return None,
+    }
+    .ok()??;
     (lance::ledger_key(&target.path) == *key).then_some(target)
 }
 
@@ -250,7 +259,9 @@ fn valid_scoped_dataset_request(
         && uuid(&intent.mutation_id)
         && match intent.kind {
             lance::WriteKind::ScopedDelete => scoped_delete_target(key, sql).is_some(),
-            lance::WriteKind::ScopedFtsIndex => scoped_index_target(key, sql).is_some(),
+            lance::WriteKind::ScopedFtsIndex | lance::WriteKind::ScopedFtsOptimize => {
+                scoped_index_target(key, sql, intent.kind).is_some()
+            }
             _ => false,
         }
 }
@@ -400,12 +411,14 @@ impl Journal {
             );
             if matches!(
                 op.intent.kind,
-                lance::WriteKind::ScopedDelete | lance::WriteKind::ScopedFtsIndex
+                lance::WriteKind::ScopedDelete
+                    | lance::WriteKind::ScopedFtsIndex
+                    | lance::WriteKind::ScopedFtsOptimize
             ) {
                 anyhow::ensure!(
                     scoped.is_some()
                         && op.state != "fenced"
-                        && (op.intent.kind != lance::WriteKind::ScopedFtsIndex
+                        && (op.intent.kind == lance::WriteKind::ScopedDelete
                             || op.rows.unwrap_or(0) == 0)
                         && valid_scoped_dataset_request(
                             &op.key,
@@ -693,7 +706,9 @@ impl Journal {
     ) -> Result<Operation, Status> {
         if matches!(
             intent.kind,
-            lance::WriteKind::ScopedDelete | lance::WriteKind::ScopedFtsIndex
+            lance::WriteKind::ScopedDelete
+                | lance::WriteKind::ScopedFtsIndex
+                | lance::WriteKind::ScopedFtsOptimize
         ) && (self.scoped.is_none()
             || effect.is_some()
             || !valid_scoped_dataset_request(
@@ -1014,11 +1029,23 @@ async fn scoped_committed_rows(
         snapshot
             .committed_delete(&target.path, &target.predicate, &op.intent)
             .await
-    } else if op.intent.kind == lance::WriteKind::ScopedFtsIndex {
-        let target = scoped_index_target(&op.key, &op.sql)?;
-        snapshot
-            .committed_fts_index(&target.path, &target.column, &target.name, &op.intent)
-            .await
+    } else if matches!(
+        op.intent.kind,
+        lance::WriteKind::ScopedFtsIndex | lance::WriteKind::ScopedFtsOptimize
+    ) {
+        let target = scoped_index_target(&op.key, &op.sql, op.intent.kind)?;
+        match target.action {
+            indexes::ScopedFtsIndexAction::Create { column } => {
+                snapshot
+                    .committed_fts_index(&target.path, &column, &target.name, &op.intent)
+                    .await
+            }
+            indexes::ScopedFtsIndexAction::Optimize => {
+                snapshot
+                    .committed_fts_optimization(&target.path, &target.name, &op.intent)
+                    .await
+            }
+        }
     } else if op.intent.kind != lance::WriteKind::Catalog {
         snapshot
             .committed_append(&lance::resolved_path(catalog, schema, table), &op.intent)

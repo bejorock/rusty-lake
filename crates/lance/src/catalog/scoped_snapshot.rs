@@ -31,7 +31,7 @@ use crate::{
     mutation::ScopedDelete,
     recovery::{
         resolve_scoped_append, resolve_scoped_catalog, resolve_scoped_delete,
-        resolve_scoped_fts_index, ScopedCatalogOperation,
+        resolve_scoped_fts_index, resolve_scoped_fts_optimization, ScopedCatalogOperation,
     },
     FtsTable, LanceTable, WriteIntent, WriteKind, WriteOptions,
 };
@@ -642,6 +642,26 @@ impl ScopedCatalogSnapshot {
         Ok((index, intent))
     }
 
+    /// Prepare optimization of an existing named inverted index. The host
+    /// authorizes table ownership and the worker independently resolves storage.
+    pub async fn prepare_optimize_fts_index(
+        &self,
+        table: &[String],
+        name: &str,
+    ) -> Result<(FtsTable, WriteIntent)> {
+        let dataset = self.load_registered_table(table).await?;
+        let (provider, intent) = self
+            .prepare_table_write(&dataset, WriteKind::ScopedFtsOptimize)
+            .await?;
+        let index = FtsTable::optimize_scoped(
+            provider,
+            name.to_owned(),
+            intent.creation_transaction.clone(),
+        )?;
+        crate::fts::scoped_optimize::preflight(&dataset, name).await?;
+        Ok((index, intent))
+    }
+
     async fn prepare_table_write(
         &self,
         dataset: &lance_sdk::Dataset,
@@ -729,6 +749,22 @@ impl ScopedCatalogSnapshot {
             return Ok(None);
         };
         resolve_scoped_fts_index(&dataset, intent, column, name).await
+    }
+
+    /// Read proof of exactly this index optimization (or a covered-index receipt).
+    pub async fn committed_fts_optimization(
+        &self,
+        table: &[String],
+        name: &str,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if intent.kind != WriteKind::ScopedFtsOptimize || intent.mutation_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(dataset) = self.load_commit_target(table, intent).await? else {
+            return Ok(None);
+        };
+        resolve_scoped_fts_optimization(&dataset, intent, name).await
     }
 
     async fn load_commit_target(

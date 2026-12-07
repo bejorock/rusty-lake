@@ -9,7 +9,8 @@ mod descriptor;
 mod execution;
 mod functions;
 mod index;
-mod scoped_create;
+mod scoped_index;
+pub(crate) mod scoped_optimize;
 mod sorted;
 
 use crate::{external, invalid, storage_options, LanceTable, Snapshot};
@@ -42,7 +43,7 @@ use lance_index::{
     IndexType,
 };
 use lance_sdk::{dataset::builder::DatasetBuilder, index::DatasetIndexExt};
-pub(crate) use scoped_create::require_new_index;
+pub(crate) use scoped_index::require_new_index;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},

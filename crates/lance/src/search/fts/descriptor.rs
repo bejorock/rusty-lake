@@ -32,6 +32,9 @@ pub(crate) enum Operation {
         column: String,
         name: String,
     },
+    OptimizeScoped {
+        name: String,
+    },
     DropVector {
         name: String,
     },
@@ -108,6 +111,7 @@ impl FtsTable {
             }
             Operation::Drop { name }
             | Operation::Optimize { name }
+            | Operation::OptimizeScoped { name }
             | Operation::DropVector { name }
             | Operation::OptimizeVector { name } => Self::index_name(name)?,
             Operation::SortedRewrite { column, .. } => {
@@ -158,10 +162,8 @@ impl FtsTable {
     fn validate_read_scope(&self, scope: Option<&str>) -> Result<()> {
         match scope {
             Some(scope) if self.supports_read_scope() => crate::storage::validate_scan_scope(scope),
-            None if !matches!(
-                self.operation,
-                Operation::ListScopedInverted | Operation::CreateScoped { .. }
-            ) =>
+            None if self.scoped_index_kind().is_none()
+                && !matches!(self.operation, Operation::ListScopedInverted) =>
             {
                 Ok(())
             }
@@ -176,19 +178,25 @@ impl FtsTable {
         Ok(self)
     }
 
-    pub(crate) fn is_scoped_index_create(&self) -> bool {
-        matches!(self.operation, Operation::CreateScoped { .. })
+    pub(crate) fn scoped_index_kind(&self) -> Option<crate::WriteKind> {
+        match self.operation {
+            Operation::CreateScoped { .. } => Some(crate::WriteKind::ScopedFtsIndex),
+            Operation::OptimizeScoped { .. } => Some(crate::WriteKind::ScopedFtsOptimize),
+            _ => None,
+        }
     }
 
     pub(super) fn index_intent(&self) -> Result<crate::WriteIntent> {
+        let kind = self
+            .scoped_index_kind()
+            .ok_or_else(|| invalid("Expected scoped FTS index operation"))?;
         let valid_id = |id: &str| uuid::Uuid::parse_str(id).is_ok();
         let creation_transaction = self
             .creation_transaction
             .as_ref()
             .filter(|id| valid_id(id))
             .ok_or_else(|| invalid("Scoped FTS index requires a dataset identity"))?;
-        if !self.is_scoped_index_create()
-            || !self.snapshot.fixed_mutation_id
+        if !self.snapshot.fixed_mutation_id
             || !valid_id(&self.snapshot.mutation_id)
             || self.snapshot.append_creation.is_some()
             || self.snapshot.version == 0
@@ -197,7 +205,7 @@ impl FtsTable {
             return Err(invalid("Invalid scoped FTS index target"));
         }
         Ok(crate::WriteIntent {
-            kind: crate::WriteKind::ScopedFtsIndex,
+            kind,
             uri: self.snapshot.uri.clone(),
             read_version: self.snapshot.version,
             mutation_id: self.snapshot.mutation_id.clone(),
@@ -211,10 +219,22 @@ impl FtsTable {
         name: String,
         creation: String,
     ) -> Result<Self> {
+        Self::scoped_index(table, Operation::CreateScoped { column, name }, creation)
+    }
+
+    pub(crate) fn optimize_scoped(
+        table: LanceTable,
+        name: String,
+        creation: String,
+    ) -> Result<Self> {
+        Self::scoped_index(table, Operation::OptimizeScoped { name }, creation)
+    }
+
+    fn scoped_index(table: LanceTable, operation: Operation, creation: String) -> Result<Self> {
         let scope = table
             .scan_scope
             .ok_or_else(|| invalid("Expected scoped table"))?;
-        let mut index = Self::new(table.snapshot, Operation::CreateScoped { column, name })?;
+        let mut index = Self::new(table.snapshot, operation)?;
         index.creation_transaction = Some(creation);
         index.with_index_scope(scope)
     }
@@ -341,6 +361,7 @@ impl FtsTable {
                 | Operation::SortedRewrite { .. }
                 | Operation::Create { .. }
                 | Operation::CreateScoped { .. }
+                | Operation::OptimizeScoped { .. }
                 | Operation::CreateVector { .. }
                 | Operation::Drop { .. }
                 | Operation::Optimize { .. }
@@ -350,7 +371,7 @@ impl FtsTable {
     }
     pub(crate) fn validate(&self) -> Result<()> {
         Self::new(self.snapshot.clone(), self.operation.clone())?;
-        if self.is_scoped_index_create() {
+        if self.scoped_index_kind().is_some() {
             self.index_intent()?;
             let scope = self
                 .scan_scope
