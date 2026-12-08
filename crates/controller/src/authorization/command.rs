@@ -163,10 +163,20 @@ fn owner_change(
     Ok((path, grantee(p)?))
 }
 
-/// Only a single native table owner statement, with an explicit user target.
-pub(crate) fn table_owner_statement(
+impl Resource {
+    pub(crate) fn native(self) -> lance::OwnedObjectKind {
+        match self {
+            Self::Namespace => lance::OwnedObjectKind::Namespace,
+            Self::Relation(k) => k.into(),
+        }
+    }
+}
+
+/// Parse only an admitted object's owner statement, with an explicit user target.
+pub(crate) fn owner_statement(
     sql: &str,
-) -> Result<Option<(lance::ObjectPath, String)>, Status> {
+    allowed: impl FnOnce(Resource) -> bool,
+) -> Result<Option<(Resource, lance::ObjectPath, String)>, Status> {
     if sql.len() > 4096 {
         return Ok(None);
     }
@@ -174,15 +184,17 @@ pub(crate) fn table_owner_statement(
         .try_with_sql(sql)
         .map_err(|_| invalid())?;
     let [first, second] = p.peek_tokens_ref::<2>();
-    if !word(&first.token, "ALTER") || !word(&second.token, "TABLE") {
+    let Some(resource) =
+        resource(&second.token).filter(|r| word(&first.token, "ALTER") && allowed(*r))
+    else {
         return Ok(None);
-    }
+    };
     p.next_token();
     p.next_token();
-    let (path, target) = owner_change(&mut p, Resource::Relation(RelationKind::Table))?;
+    let (path, target) = owner_change(&mut p, resource)?;
     finish(&mut p)?;
     match target {
-        Grantee::User(login) => Ok(Some((path, login))),
+        Grantee::User(login) => Ok(Some((resource, path, login))),
         Grantee::Role(_) => Err(Status::unimplemented(
             "Scoped table ownership transfer requires a USER target",
         )),

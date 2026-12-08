@@ -11,7 +11,11 @@ mod functions;
 mod index;
 pub(crate) mod scoped_drop;
 mod scoped_index;
+pub(crate) mod scoped_maintenance;
 pub(crate) mod scoped_optimize;
+mod scoped_vector_admin;
+mod scoped_vector_indexes;
+pub use scoped_maintenance::{MaintenanceKind, TableMaintenance};
 mod sorted;
 
 use crate::{external, invalid, storage_options, LanceTable, Snapshot};
@@ -45,6 +49,7 @@ use lance_index::{
 };
 use lance_sdk::{dataset::builder::DatasetBuilder, index::DatasetIndexExt};
 pub(crate) use scoped_index::require_new_index;
+pub use scoped_vector_indexes::register_scoped_vector_indexes;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},

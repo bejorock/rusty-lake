@@ -11,6 +11,8 @@ pub(crate) mod journals;
 use journals::{LocalWriteJournals, WarehouseWrite};
 
 #[cfg(test)]
+mod revision_tests;
+#[cfg(test)]
 mod tests;
 
 /// Flight SQL handshake metadata key for selecting a warehouse in scoped read mode.
@@ -39,6 +41,8 @@ pub(crate) struct WarehouseBinding {
     id: Arc<str>,
     catalog: Arc<LanceCatalog>,
     principal_id: Uuid,
+    ownership_subject: Uuid,
+    admission_revision: Option<Uuid>,
     write_state: Option<Arc<WarehouseWrite>>,
 }
 
@@ -56,6 +60,7 @@ pub(crate) struct ScopedWarehouses {
     select: Box<Callback<Selection>>,
     recheck: Box<Callback<Option<ScopedReadAccess>>>,
     journals: LocalWriteJournals,
+    admission_revisions: bool,
 }
 
 impl ScopedWarehouses {
@@ -70,7 +75,13 @@ impl ScopedWarehouses {
             select: Box::new(move |caller, requested| Box::pin(select(caller, requested))),
             recheck: Box::new(move |caller, bound| Box::pin(recheck(caller, bound))),
             journals,
+            admission_revisions: false,
         }
+    }
+
+    pub(crate) fn with_admission_revisions(mut self, enabled: bool) -> Self {
+        self.admission_revisions = enabled;
+        self
     }
 
     pub(crate) async fn select(
@@ -92,7 +103,10 @@ impl ScopedWarehouses {
         let unavailable = || Status::unavailable("Warehouse catalog unavailable");
         let (catalog, principal_id) = tokio::time::timeout(
             AUTHORIZATION_TIMEOUT,
-            (self.select)(ExtensionCaller(Some(principal)), requested.to_owned()),
+            (self.select)(
+                ExtensionCaller(Some(principal.clone())),
+                requested.to_owned(),
+            ),
         )
         .await
         .map_err(|_| unavailable())?
@@ -102,6 +116,26 @@ impl ScopedWarehouses {
         if !catalog.has_explicit_storage_scope() {
             return Err(unavailable());
         }
+        let (admission_revision, ownership_subject) = if self.admission_revisions {
+            let access = tokio::time::timeout(
+                AUTHORIZATION_TIMEOUT,
+                (self.recheck)(ExtensionCaller(Some(principal)), requested.to_owned()),
+            )
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+            access
+                .filter(|a| {
+                    a.principal.id == principal_id && !a.principal.ownership_subject.is_nil()
+                })
+                .and_then(|a| {
+                    a.admission_revision
+                        .map(|rev| (Some(rev), a.principal.ownership_subject))
+                })
+                .ok_or_else(|| Status::permission_denied("Warehouse admission unavailable"))?
+        } else {
+            (None, principal_id)
+        };
         let write_state = tokio::time::timeout(
             AUTHORIZATION_TIMEOUT,
             self.journals.select(requested, &catalog),
@@ -113,6 +147,8 @@ impl ScopedWarehouses {
             id: requested.into(),
             catalog,
             principal_id,
+            ownership_subject,
+            admission_revision,
             write_state,
         })
     }
@@ -131,7 +167,13 @@ impl ScopedWarehouses {
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
         Ok(access
-            .filter(|access| access.principal.id == binding.principal_id)
+            .filter(|access| {
+                access.principal.id == binding.principal_id
+                    && access.principal.ownership_subject == binding.ownership_subject
+                    && binding
+                        .admission_revision
+                        .is_none_or(|saved| access.admission_revision == Some(saved))
+            })
             .map(|access| WarehouseReader {
                 id: binding.id.clone(),
                 catalog: binding.catalog.clone(),

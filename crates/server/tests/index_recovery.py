@@ -46,12 +46,15 @@ if a.phase == 'prepare':
             update(f'CREATE INDEX body_fts ON {name} USING INVERTED(body)')
         if action == 'optimize':
             update(f"INSERT INTO {name} VALUES ('rust appended')")
-        evidence = query(f"SELECT dataset_uri,read_version FROM system.write_operations WHERE table_name='{name}' ORDER BY read_version DESC")[0]
-        stats = query(f"SELECT * FROM fts_indexes('{name}')")
-        version = stats[0]['table_version'] if stats else evidence['read_version'] + 1
+        # CREATE journals a catalog-manifest version, not a version of this table.
+        seed, = query(f"SELECT dataset_uri FROM system.write_operations WHERE table_schema='__root' "
+                      f"AND table_name='{name}' AND state='committed' AND affected_rows=2")
+        assert not seed['dataset_uri'].endswith('/__manifest'), seed
+        table, = query(f"SELECT version FROM system.tables WHERE table_schema='__root' AND table_name='{name}'")
+        version = table['version']
         sql = (f'CREATE INDEX body_fts ON {name} USING INVERTED(body)' if action == 'create' else
                f"CALL {'drop_fts_index' if action == 'drop' else 'optimize_fts_index'}('{name}','body_fts')")
-        cases.append(dict(name=name, action=action, uri=evidence['dataset_uri'], version=version, sql=sql))
+        cases.append(dict(name=name, action=action, uri=seed['dataset_uri'], version=version, sql=sql))
     cases_path.write_text(json.dumps(cases, indent=2))
     for path in control.glob('arrived-*'): path.unlink()
     (control / 'release').unlink(missing_ok=True)
@@ -76,19 +79,26 @@ elif a.phase == 'recover':
         journal = json.loads((d / 'state' / 'operations.json').read_text())
         operations = journal['operations']
         if isinstance(operations, dict): operations = list(operations.values())
-        operation = max((op for op in operations if op['key'][2] == case['name']), key=lambda op: op['intent']['read_version'])
+        operation, = (op for op in operations if op['key'][2] == case['name']
+                      and op['intent']['uri'] == case['uri'] and op['intent']['read_version'] == case['version']
+                      and op['intent']['kind'] == 'Index')
         result = subprocess.run([config['frontend_bin'], '--catalog-root', config['root'], '--state-dir', str(d/'state'), '--recover-write', operation['id']], capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
         expected = 'fenced' if a.mode == 'before' else 'committed'
-        assert f'state={expected}' in result.stdout, result.stdout
+        assert any(line.startswith(f"operation={operation['id']} state={expected} affected_rows=")
+                   for line in result.stdout.splitlines()), result.stdout
         print(result.stdout.strip(), flush=True)
-    (control / 'release').touch()
+    # Workers already at the gate retain its mode. Disarm first so that the
+    # later writes used for verification cannot inject another lost reply.
+    (control / 'arm.json').unlink()
+    (control / 'release').touch(exist_ok=False)
 elif a.phase == 'verify':
     for case in json.loads(cases_path.read_text()):
         name,action = case['name'],case['action']
         expected = 'fenced' if a.mode == 'before' else 'committed'
-        records = query(f"SELECT state,read_version,affected_rows FROM system.write_operations WHERE table_name='{name}' ORDER BY read_version DESC")
-        assert records[0]['state'] == expected, records
+        records = query(f"SELECT state FROM system.write_operations WHERE table_schema='__root' AND table_name='{name}' "
+                        f"AND dataset_uri='{case['uri']}' AND read_version={case['version']}")
+        assert records == [{'state': expected}], records
         stats = query(f"SELECT * FROM fts_indexes('{name}')")
         indexed = (action != 'create') if a.mode == 'before' else (action != 'drop')
         assert bool(stats) == indexed, (case,stats)
@@ -99,14 +109,19 @@ elif a.phase == 'verify':
         # A later write proves that the barrier was cleared, without resubmitting old SQL.
         assert update(f"INSERT INTO {name} VALUES ('later write')") == 1
         print(json.dumps(dict(phase='verify',mode=a.mode,action=action,state=expected,result='PASS')),flush=True)
-    (control / 'arm.json').unlink(missing_ok=True)
 elif a.phase == 'jobs':
     jobs = json.load(urllib.request.urlopen(config.get('scheduler_api', 'http://127.0.0.1:52050') + '/api/jobs'))
     failed = [job for job in jobs if job['status'] == 'Failed']
     lost = [job for job in failed if 'injected lost index publication reply' in job['job_status']]
     fenced = [job for job in failed if job not in lost]
     assert len(lost) == 4 and len(fenced) == 4, failed
-    assert all('Conflict' in job['job_status'] or 'TooMuchWriteContention' in job['job_status'] for job in fenced), fenced
+    # The receipts and dataset checks above establish the fence, not the worker's
+    # error. Lance can also report contention with an inconclusive manifest readback.
+    def fence_error(status):
+        return ('CommitConflict' in status or 'TooMuchWriteContention' in status or
+                ('CommitStatusUnknownError' in status and
+                 'commit reported a conflict but the manifest at the target version could not be read back for verification' in status))
+    assert all(fence_error(job['job_status']) for job in fenced), fenced
     assert not any(job['status'] == 'Running' for job in jobs), jobs
     (d / 'jobs-final.json').write_text(json.dumps(jobs, indent=2))
     print(json.dumps(dict(result='PASS', fenced_jobs=[job['job_id'] for job in fenced], lost_reply_jobs=[job['job_id'] for job in lost])))

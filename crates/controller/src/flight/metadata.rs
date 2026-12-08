@@ -179,13 +179,15 @@ impl SqlService {
             .is_some_and(|reader| reader.write_state.is_some());
         let can_insert = has_journal && (self.scoped_insert_values || self.scoped_insert_select);
         let can_delete = has_journal && self.scoped_delete;
+        let can_maintain_tables = has_journal && !self.scoped_maintenance.is_empty();
         let can_manage_fts = has_journal
             && (self.scoped_create_fts_index
                 || self.scoped_optimize_fts_index
                 || self.scoped_drop_fts_index);
         let can_create_table = has_journal && self.scoped_create_table;
         let can_drop_table = has_journal && self.scoped_drop_table;
-        let can_transfer_table = has_journal && self.table_owner_resolver.is_some();
+        let can_transfer_owner =
+            has_journal && self.table_owner_resolver.is_some() && !self.owner_kinds.is_empty();
         let can_manage_namespaces =
             has_journal && (self.scoped_create_namespace || self.scoped_drop_namespace);
         let can_manage_views = has_journal && (self.scoped_create_view || self.scoped_drop_view);
@@ -198,9 +200,10 @@ impl SqlService {
                 && !(can_insert
                     || can_delete
                     || can_manage_fts
+                    || can_maintain_tables
                     || can_create_table
                     || can_drop_table
-                    || can_transfer_table
+                    || can_transfer_owner
                     || can_manage_namespaces
                     || can_manage_views
                     || can_ingest

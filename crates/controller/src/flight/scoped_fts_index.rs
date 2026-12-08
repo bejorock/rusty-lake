@@ -1,4 +1,4 @@
-//! Owner-only, journaled operations on one inverted index in the bound warehouse.
+//! Owner-only, journaled native index and table maintenance in the bound warehouse.
 use std::sync::Arc;
 
 use datafusion::common::DataFusionError;
@@ -24,6 +24,9 @@ impl SqlService {
         let write = scoped_write_state(&caller)?;
         let request_id = request_id.ok_or_else(|| {
             Status::invalid_argument(match index.action {
+                ScopedFtsIndexAction::Maintenance(_) => {
+                    "Scoped table maintenance requires an erica-request-id UUID"
+                }
                 ScopedFtsIndexAction::Create { .. } => {
                     "Scoped FTS index creation requires an erica-request-id UUID"
                 }
@@ -48,7 +51,7 @@ impl SqlService {
         let authorize = |caller: &Caller| {
             let principal = &Self::warehouse_reader(caller)?.access.principal;
             policy.require_table_owner(principal, &index.path)?;
-            Ok::<_, Status>(principal.id.to_string())
+            Ok::<_, Status>(principal.ownership_subject.to_string())
         };
         let owner = authorize(&caller)?;
         // Replays look up the original receipt before preflight or scheduling.
@@ -70,6 +73,7 @@ impl SqlService {
             .map_err(|_| Status::deadline_exceeded("Warehouse write admission timed out"))??;
         let mutation = tokio::time::timeout(timeout, async {
             let prepared = match &index.action {
+                ScopedFtsIndexAction::Maintenance(action)=>snapshot.prepare_table_maintenance(&index.path,action).await,
                 ScopedFtsIndexAction::Create { column } =>
                     snapshot.prepare_create_fts_index(&index.path, column, &index.name).await,
                 ScopedFtsIndexAction::Optimize =>
@@ -80,6 +84,7 @@ impl SqlService {
             let (provider, intent) = prepared.map_err(|err| match err {
                 DataFusionError::Plan(_) | DataFusionError::ArrowError(..) => {
                     Status::invalid_argument(match index.action {
+                        ScopedFtsIndexAction::Maintenance(_) => "Invalid scoped table maintenance target or operation",
                         ScopedFtsIndexAction::Create { .. } => "Invalid scoped FTS index target, column or name, or index already exists",
                         ScopedFtsIndexAction::Optimize | ScopedFtsIndexAction::Drop => "Target is not a supported scoped inverted index",
                     })

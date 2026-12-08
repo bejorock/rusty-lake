@@ -1,5 +1,5 @@
 //! Transfer ownership in the bound catalog, never in the identity registry.
-use lance::{NamespaceOwner, ObjectPath, RelationKind};
+use lance::{NamespaceOwner, ObjectPath};
 use tonic::Status;
 
 use super::{
@@ -15,11 +15,12 @@ use crate::{
 };
 
 impl SqlService {
-    pub(super) async fn transfer_table_owner(
+    pub(super) async fn transfer_owner(
         &self,
         sql: &str,
         request_id: Option<String>,
         caller: Caller,
+        resource: Resource,
         path: ObjectPath,
         login: String,
     ) -> Result<i64, Status> {
@@ -38,7 +39,7 @@ impl SqlService {
         let reader = Self::warehouse_reader(&caller)?;
         let principal = &reader.access.principal;
         let policy = Access::for_snapshot(snapshot.ownership());
-        let owner = principal.id.to_string();
+        let owner = principal.ownership_subject.to_string();
         let key = lance::ledger_key(&path);
         let journal = write.journal.scoped_journal()?.clone();
 
@@ -70,7 +71,7 @@ impl SqlService {
             return Ok(0);
         }
 
-        let resource = Resource::Relation(RelationKind::Table);
+        let kind = resource.native();
         let original = policy.owner(principal, &path, resource)?;
         let (intent, recipient) = tokio::time::timeout(deadline, async {
             journal.reconcile(None).await.map_err(journal_error)?;
@@ -80,14 +81,14 @@ impl SqlService {
                 .map_err(|_| Status::unavailable("Warehouse recipient authorization unavailable"))?
                 .filter(|id| {
                     !id.is_nil()
-                        && *id != principal.id
+                        && *id != principal.ownership_subject
                         && original.owner != NamespaceOwner::User(*id)
                 })
                 .ok_or_else(|| {
                     Status::permission_denied("Recipient is not eligible for warehouse ownership")
                 })?;
             let intent = snapshot
-                .prepare_table_owner_transfer(&path, original, recipient)
+                .prepare_owner_transfer(kind, &path, original, recipient)
                 .await
                 .map_err(|_| {
                     Status::failed_precondition(
@@ -101,7 +102,11 @@ impl SqlService {
             Status::deadline_exceeded("Warehouse table ownership transfer validation timed out")
         })??;
         let current = self.current_scoped_caller(&caller, &write).await?;
-        policy.require_table_owner(&Self::warehouse_reader(&current)?.access.principal, &path)?;
+        policy.owner(
+            &Self::warehouse_reader(&current)?.access.principal,
+            &path,
+            resource,
+        )?;
 
         // Keep the write gate until durability is known, even if the original
         // RPC is cancelled. Publication and evidence name the same stable IDs.
@@ -128,7 +133,7 @@ impl SqlService {
             .await
             .map_err(write_status)??;
             if snapshot
-                .publish_table_owner_transfer(&publish_intent, &path, original, recipient)
+                .publish_owner_transfer(&publish_intent, kind, &path, original, recipient)
                 .await
                 .is_err()
             {

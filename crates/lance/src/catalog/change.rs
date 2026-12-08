@@ -102,30 +102,40 @@ impl CatalogChange {
         &self,
         expected: NamespaceIdentity,
     ) -> Option<(ScopedCatalogOperation, &[String])> {
-        match self {
+        let transfer = match self {
             Self::SetRelationOwner {
                 path,
-                kind: ownership::RelationKind::Table,
-                expected: Some(previous),
-                identity:
-                    NamespaceIdentity {
-                        id,
-                        owner: NamespaceOwner::User(recipient),
-                    },
-            } if path.len() > 1
-                && *previous == expected
-                && *id == expected.id
-                && !recipient.is_nil()
-                && NamespaceOwner::User(*recipient) != expected.owner =>
-            {
-                Some((
-                    ScopedCatalogOperation::TableOwnerTransfer {
-                        original: expected,
-                        recipient: *recipient,
-                    },
-                    path,
-                ))
+                kind,
+                expected: Some(old),
+                identity,
+            } if path.len() > 1 => Some((path, (*kind).into(), old, identity)),
+            Self::SetNamespaceOwner {
+                path,
+                expected: Some(old),
+                identity,
+            } if !path.is_empty() => Some((path, crate::OwnedObjectKind::Namespace, old, identity)),
+            _ => None,
+        };
+        if let Some((path, kind, old, identity)) = transfer {
+            if let NamespaceOwner::User(recipient) = identity.owner {
+                if *old == expected
+                    && identity.id == expected.id
+                    && !recipient.is_nil()
+                    && identity.owner != expected.owner
+                {
+                    return Some((
+                        ScopedCatalogOperation::OwnerTransfer {
+                            kind,
+                            original: expected,
+                            recipient,
+                        },
+                        path,
+                    ));
+                }
             }
+            return None;
+        }
+        match self {
             Self::DropView {
                 path,
                 if_exists: false,

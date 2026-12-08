@@ -17,19 +17,53 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 /// Identity pinned once, then reused for preview and execution.
-#[derive(Debug)]
 pub struct CleanupTarget {
     uri: String,
     version: u64,
     creation_transaction: String,
+    scoped: Option<(String, std::collections::HashMap<String, String>)>,
 }
+
+impl CleanupTarget {
+    /// Compare two observations inside the caller's independently verified storage binding.
+    /// This compares the logical root, location, creation transaction and version. It does
+    /// not authenticate the storage backend, prove quiescence, or authorize deletion.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.scoped.as_ref().map(|(root, _)| root) == other.scoped.as_ref().map(|(root, _)| root)
+            && self.uri == other.uri
+            && self.version == other.version
+            && self.creation_transaction == other.creation_transaction
+    }
+}
+
+impl std::fmt::Debug for CleanupTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanupTarget")
+            .field("version", &self.version)
+            .field("scoped", &self.scoped.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 pub async fn prepare_cleanup(table: &LanceTable) -> Result<CleanupTarget> {
+    if table.scan_scope.is_some() {
+        return Err(crate::invalid(
+            "Scoped cleanup requires an explicit catalog binding",
+        ));
+    }
     let ds = DatasetBuilder::from_uri(&table.snapshot.uri)
         .with_version(table.version())
         .with_storage_options(storage_options())
         .load()
         .await
         .map_err(external)?;
+    prepare_cleanup_dataset(&ds, None).await
+}
+
+pub(crate) async fn prepare_cleanup_dataset(
+    ds: &Dataset,
+    scoped: Option<(String, std::collections::HashMap<String, String>)>,
+) -> Result<CleanupTarget> {
     let creation_transaction = ds
         .read_transaction_by_version(1)
         .await
@@ -37,9 +71,10 @@ pub async fn prepare_cleanup(table: &LanceTable) -> Result<CleanupTarget> {
         .ok_or_else(|| crate::invalid("Missing dataset creation evidence"))?
         .uuid;
     Ok(CleanupTarget {
-        uri: table.snapshot.uri.clone(),
-        version: table.version(),
+        uri: ds.uri().to_owned(),
+        version: ds.version_id(),
         creation_transaction,
+        scoped,
     })
 }
 
@@ -125,11 +160,29 @@ pub async fn cleanup_table(
     orphans_only: bool,
     execute: bool,
 ) -> Result<CleanupReport> {
+    if execute && target.scoped.is_some() {
+        return Err(crate::invalid(
+            "Scoped cleanup execution requires an offline ownership and reference proof",
+        ));
+    }
+    if let Some((root, _)) = &target.scoped {
+        crate::catalog::options::ScopedStorage::check_location(root, &target.uri).await?;
+    }
+    let options = target
+        .scoped
+        .as_ref()
+        .map(|(_, options)| options.clone())
+        .unwrap_or_else(storage_options);
     let ds = DatasetBuilder::from_uri(&target.uri)
-        .with_storage_options(storage_options())
+        .with_storage_options(options)
         .load()
         .await
         .map_err(external)?;
+    if target.scoped.is_some() && !ds.manifest().base_paths.is_empty() {
+        return Err(crate::invalid(
+            "Scoped cleanup does not support external base paths",
+        ));
+    }
     let generation = ds
         .read_transaction_by_version(1)
         .await

@@ -24,7 +24,8 @@ use super::{
     options::ScopedStorage,
     ownership,
     views::{ViewDefinition, ViewPath},
-    CatalogOwnership, LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind,
+    CatalogOwnership, LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, OwnedObjectKind,
+    RelationKind,
 };
 use crate::{
     external, invalid,
@@ -54,6 +55,50 @@ pub struct ScopedCatalogSnapshot {
 impl LanceCatalog {
     /// Read the current manifest using this catalog's explicit storage settings.
     pub async fn scoped_snapshot(self: &Arc<Self>) -> Result<ScopedCatalogSnapshot> {
+        let source = self
+            .snapshot_source
+            .read()
+            .map_err(|_| invalid("Scoped catalog unavailable"))?
+            .clone()
+            .unwrap_or_else(|| self.clone());
+        source.read_scoped_snapshot().await
+    }
+
+    /// Install the explicit S3 connection of a verified snapshot for *future scoped snapshots*
+    /// on this handle (including bound journal recovery). The trusted host must compare its
+    /// current credential revision and supply the generation pinned at admission. This does
+    /// not change stock directory APIs or an in-flight snapshot, nor does it replace a journal.
+    pub fn refresh_scoped_snapshot_credentials(
+        &self,
+        verified: &ScopedCatalogSnapshot,
+        admitted_generation: &str,
+    ) -> Result<()> {
+        let candidate = &verified.catalog;
+        if !self.root.starts_with("s3://")
+            || self.root != candidate.root
+            || self.database != candidate.database
+            || admitted_generation.is_empty()
+            || verified.generation() != admitted_generation
+            || !self
+                .storage
+                .as_ref()
+                .zip(candidate.storage.as_ref())
+                .is_some_and(|(a, b)| a.same_location_and_options(b))
+        {
+            return Err(invalid(
+                "Cannot change scoped catalog location, storage settings or generation",
+            ));
+        }
+        // Detach the immutable verified connection to prevent reference cycles and chains.
+        let connection = Arc::new(candidate.database_handle(&self.database));
+        *self
+            .snapshot_source
+            .write()
+            .map_err(|_| invalid("Scoped catalog unavailable"))? = Some(connection);
+        Ok(())
+    }
+
+    async fn read_scoped_snapshot(self: &Arc<Self>) -> Result<ScopedCatalogSnapshot> {
         let storage = self
             .storage
             .as_ref()
@@ -244,28 +289,59 @@ impl ScopedCatalogSnapshot {
         original: NamespaceIdentity,
         recipient: uuid::Uuid,
     ) -> Result<WriteIntent> {
-        let change = self.owned_table_transfer(path, original, recipient)?;
+        self.prepare_owner_transfer(OwnedObjectKind::Table, path, original, recipient)
+            .await
+    }
+
+    /// Bind the original native resource and its new user owner to this snapshot's fixed manifest slot.
+    pub async fn prepare_owner_transfer(
+        &self,
+        kind: OwnedObjectKind,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+    ) -> Result<WriteIntent> {
+        let change = self.owner_transfer(kind, path, original, recipient)?;
         self.prepare_catalog_change(&change, Some(original)).await
     }
 
-    fn owned_table_transfer(
+    fn owner_transfer(
         &self,
+        kind: OwnedObjectKind,
         path: &[String],
         original: NamespaceIdentity,
         recipient: uuid::Uuid,
     ) -> Result<CatalogChange> {
-        if self.ownership.relations.get(path) != Some(&(RelationKind::Table, Some(original))) {
-            return Err(invalid("Expected the original owned table"));
+        let identity = NamespaceIdentity {
+            owner: NamespaceOwner::User(recipient),
+            ..original
+        };
+        if recipient.is_nil() || identity == original {
+            return Err(invalid("Expected a different user owner"));
         }
-        Ok(CatalogChange::SetRelationOwner {
-            path: path.to_vec(),
-            kind: RelationKind::Table,
-            expected: Some(original),
-            identity: NamespaceIdentity {
-                owner: NamespaceOwner::User(recipient),
-                ..original
-            },
-        })
+        match kind.relation() {
+            Some(k)
+                if path.len() > 1
+                    && self.ownership.relations.get(path) == Some(&(k, Some(original))) =>
+            {
+                Ok(CatalogChange::SetRelationOwner {
+                    path: path.to_vec(),
+                    kind: k,
+                    expected: Some(original),
+                    identity,
+                })
+            }
+            None if !path.is_empty()
+                && self.ownership.namespaces.get(path) == Some(&Some(original)) =>
+            {
+                Ok(CatalogChange::SetNamespaceOwner {
+                    path: path.to_vec(),
+                    expected: Some(original),
+                    identity,
+                })
+            }
+            _ => Err(invalid("Expected the original owned object")),
+        }
     }
 
     async fn prepare_catalog_change(
@@ -421,7 +497,20 @@ impl ScopedCatalogSnapshot {
         original: NamespaceIdentity,
         recipient: uuid::Uuid,
     ) -> Result<u64> {
-        let change = self.owned_table_transfer(path, original, recipient)?;
+        self.publish_owner_transfer(intent, OwnedObjectKind::Table, path, original, recipient)
+            .await
+    }
+
+    /// Publish a metadata-only handoff, preserving native resource and data identities.
+    pub async fn publish_owner_transfer(
+        &self,
+        intent: &WriteIntent,
+        kind: OwnedObjectKind,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+    ) -> Result<u64> {
+        let change = self.owner_transfer(kind, path, original, recipient)?;
         self.publish_owned_change(intent, &change, original).await
     }
 
@@ -529,12 +618,29 @@ impl ScopedCatalogSnapshot {
         recipient: uuid::Uuid,
         intent: &WriteIntent,
     ) -> Result<Option<u64>> {
-        if path.len() < 2 || recipient.is_nil() || original.owner == NamespaceOwner::User(recipient)
+        self.committed_owner_transfer(OwnedObjectKind::Table, path, original, recipient, intent)
+            .await
+    }
+
+    /// Check kind-specific evidence in the original slot, not the currently visible owner or name.
+    pub async fn committed_owner_transfer(
+        &self,
+        kind: OwnedObjectKind,
+        path: &[String],
+        original: NamespaceIdentity,
+        recipient: uuid::Uuid,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if path.is_empty()
+            || (kind.relation().is_some() && path.len() < 2)
+            || recipient.is_nil()
+            || original.owner == NamespaceOwner::User(recipient)
         {
             return Ok(None);
         }
         self.committed_catalog_change(
-            ScopedCatalogOperation::TableOwnerTransfer {
+            ScopedCatalogOperation::OwnerTransfer {
+                kind,
                 original,
                 recipient,
             },
@@ -683,6 +789,42 @@ impl ScopedCatalogSnapshot {
         Ok((index, intent))
     }
 
+    /// Bind a typed worker operation to this registered table and version. The host
+    /// checks ownership; the worker must separately admit the specific operation.
+    pub async fn prepare_table_maintenance(
+        &self,
+        table: &[String],
+        action: &crate::TableMaintenance,
+    ) -> Result<(FtsTable, WriteIntent)> {
+        let ds = self.load_registered_table(table).await?;
+        let (provider, intent) = self
+            .prepare_table_write(&ds, WriteKind::ScopedMaintenance)
+            .await?;
+        let op = FtsTable::scoped_index(
+            provider,
+            crate::fts::Operation::MaintenanceScoped(action.clone()),
+            intent.creation_transaction.clone(),
+        )?;
+        action.preflight(&ds).await?;
+        Ok((op, intent))
+    }
+
+    /// Positive evidence in the exact original manifest slot; never replay the operation.
+    pub async fn committed_table_maintenance(
+        &self,
+        table: &[String],
+        action: &crate::TableMaintenance,
+        intent: &WriteIntent,
+    ) -> Result<Option<u64>> {
+        if intent.kind != WriteKind::ScopedMaintenance {
+            return Ok(None);
+        }
+        let Some(ds) = self.load_commit_target(table, intent).await? else {
+            return Ok(None);
+        };
+        action.committed(&ds, intent).await
+    }
+
     async fn prepare_table_write(
         &self,
         dataset: &lance_sdk::Dataset,
@@ -720,6 +862,79 @@ impl ScopedCatalogSnapshot {
             .as_ref()
             .ok_or_else(|| invalid("Expected scoped catalog"))?;
         self.catalog.load_scoped_dataset(&location, storage).await
+    }
+
+    /// Read-only offline check of the catalog and its currently registered native tables.
+    /// Refuse alternate branches, external base paths, aliased table locations, or unverifiable
+    /// versions. It does not establish a storage fence or prove that unregistered files are unused.
+    pub async fn validate_local_history(&self) -> Result<()> {
+        async fn validate(ds: &lance_sdk::Dataset) -> Result<()> {
+            if ds.manifest().branch.is_some()
+                || !ds.list_branches().await.map_err(external)?.is_empty()
+            {
+                return Err(invalid(
+                    "Alternate branches are not supported by scoped cold verification",
+                ));
+            }
+            let versions = ds.versions().await.map_err(external)?;
+            if versions.len() > 16384 || versions.is_empty() {
+                return Err(invalid("Unsupported scoped history size"));
+            }
+            for v in versions {
+                let pinned = ds.checkout_version(v.version).await.map_err(external)?;
+                if pinned.manifest().branch.is_some() || !pinned.manifest().base_paths.is_empty() {
+                    return Err(invalid(
+                        "Historical external base paths or branches are not supported",
+                    ));
+                }
+                pinned.validate().await.map_err(external)?;
+            }
+            Ok(())
+        }
+        let storage = self
+            .catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        let manifest = self
+            .catalog
+            .load_scoped_dataset(&self.manifest_uri(), storage)
+            .await?;
+        if manifest.version_id() != self.version {
+            return Err(invalid("Catalog changed during cold verification"));
+        }
+        validate(&manifest).await?;
+        let mut seen = std::collections::HashSet::new();
+        for (path, (kind, identity)) in &self.ownership.relations {
+            if identity.is_none() {
+                return Err(invalid("Missing scoped relation identity"));
+            }
+            if *kind == crate::RelationKind::Table {
+                let ds = self.load_registered_table(path).await?;
+                if !seen.insert(ds.uri().to_string()) {
+                    return Err(invalid("Aliased scoped table location"));
+                }
+                validate(&ds).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare a read-only cleanup preview for a registered native table using
+    /// this catalog's explicit storage configuration. This does not establish
+    /// offline ownership or authorize deletion; scoped execution is disabled.
+    pub async fn prepare_cleanup(&self, table: &[String]) -> Result<crate::CleanupTarget> {
+        let dataset = self.load_registered_table(table).await?;
+        let storage = self
+            .catalog
+            .storage
+            .as_ref()
+            .ok_or_else(|| invalid("Expected scoped catalog"))?;
+        crate::maintenance::prepare_cleanup_dataset(
+            &dataset,
+            Some((self.catalog.root().to_owned(), storage.options())),
+        )
+        .await
     }
 
     /// Read commit evidence for a fixed-slot append to a registered table.

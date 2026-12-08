@@ -45,7 +45,7 @@ impl SqlService {
             })?;
             let context = WarehouseAccessContext::new(
                 reader.id.clone(),
-                reader.access.principal.id,
+                &reader.access,
                 snapshot.ownership(),
             );
             match command {

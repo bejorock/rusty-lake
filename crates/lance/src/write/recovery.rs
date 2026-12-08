@@ -25,6 +25,10 @@ pub enum WriteKind {
     ScopedFtsOptimize,
     /// Inverted index metadata removal with a separately authorized worker capability.
     ScopedFtsDrop,
+    /// Typed worker operation resolved only through its bound catalog, SQL and original slot.
+    ScopedMaintenance,
+    /// Terminal controller receipt of absence at a catalog version. No mutation was submitted.
+    ScopedAbsentDrop,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -92,8 +96,13 @@ pub async fn prepare_write(mut plan: LogicalPlan) -> Result<(LogicalPlan, Option
         .and_then(crate::LanceProvider::as_table)
         .or_else(|| provider.downcast_ref::<LanceTable>())
         .ok_or_else(|| invalid("Write target is not a Lance table"))?;
-    if table.scoped_delete.is_some() {
-        return Err(invalid("Prepared scoped DELETE cannot use ambient storage"));
+    // Scoped targets must be prepared through their bound catalog, never reopened
+    // using the stock process storage configuration (including append targets).
+    if table.scan_scope.is_some()
+        || table.scoped_delete.is_some()
+        || table.snapshot.append_creation.is_some()
+    {
+        return Err(invalid("Scoped DML cannot use ambient storage"));
     }
     let mut table = table.clone();
     table.snapshot.mutation_id = uuid::Uuid::new_v4().to_string();
@@ -138,6 +147,16 @@ pub enum WriteResolution {
 /// do not authorize a new write. Fences use a separate property, never a result ID.
 pub async fn resolve_write(intent: &WriteIntent) -> Result<WriteResolution> {
     match intent.kind {
+        WriteKind::ScopedAbsentDrop => {
+            return Err(invalid(
+                "A missing-object receipt has no storage write to recover",
+            ))
+        }
+        WriteKind::ScopedMaintenance => {
+            return Err(invalid(
+                "Scoped maintenance requires bound warehouse recovery",
+            ))
+        }
         WriteKind::ScopedDelete => {
             return Err(invalid("Scoped DELETE requires bound warehouse recovery"));
         }
@@ -247,7 +266,8 @@ pub(crate) enum ScopedCatalogOperation {
     ViewDrop(crate::NamespaceIdentity),
     TableDrop(crate::NamespaceIdentity),
     NamespaceDrop(crate::NamespaceIdentity),
-    TableOwnerTransfer {
+    OwnerTransfer {
+        kind: crate::OwnedObjectKind,
         original: crate::NamespaceIdentity,
         recipient: uuid::Uuid,
     },
@@ -262,7 +282,11 @@ impl ScopedCatalogOperation {
             Self::ViewDrop(_) => "erica.scoped_view_drop",
             Self::TableDrop(_) => "erica.scoped_table_drop",
             Self::NamespaceDrop(_) => "erica.scoped_namespace_drop",
-            Self::TableOwnerTransfer { .. } => "erica.scoped_table_owner_transfer",
+            Self::OwnerTransfer { kind, .. } => match kind {
+                crate::OwnedObjectKind::Table => "erica.scoped_table_owner_transfer",
+                crate::OwnedObjectKind::View => "erica.scoped_view_owner_transfer",
+                crate::OwnedObjectKind::Namespace => "erica.scoped_namespace_owner_transfer",
+            },
         }
     }
 
@@ -271,9 +295,10 @@ impl ScopedCatalogOperation {
             Self::ViewDrop(identity)
             | Self::TableDrop(identity)
             | Self::NamespaceDrop(identity) => serde_json::to_string(&(path, identity)),
-            Self::TableOwnerTransfer {
+            Self::OwnerTransfer {
                 original,
                 recipient,
+                ..
             } => serde_json::to_string(&(path, original, recipient)),
             _ => serde_json::to_string(path),
         }

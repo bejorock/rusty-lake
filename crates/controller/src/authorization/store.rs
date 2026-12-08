@@ -13,6 +13,8 @@ use crate::auth::AccountStamp;
 #[derive(Debug)]
 pub(crate) struct Principal {
     pub id: Uuid,
+    /// Native user ownership and durable write receipts; never an authentication identity.
+    pub(crate) ownership_subject: Uuid,
     pub admin: bool,
     pub roles: HashSet<Uuid>,
     pub(super) grants: HashSet<(Uuid, Privilege)>,
@@ -21,7 +23,7 @@ pub(crate) struct Principal {
 impl Principal {
     pub(super) fn owns(&self, owner: NamespaceOwner) -> bool {
         match owner {
-            NamespaceOwner::User(id) => id == self.id,
+            NamespaceOwner::User(id) => id == self.ownership_subject,
             NamespaceOwner::Role(id) => self.roles.contains(&id),
         }
     }
@@ -62,6 +64,7 @@ pub(super) async fn principal(
         }).collect::<Result<_, _>>()?;
     Ok(Principal {
         id: stamp.id,
+        ownership_subject: stamp.id,
         admin,
         roles,
         grants,

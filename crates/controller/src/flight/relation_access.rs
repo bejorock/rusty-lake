@@ -220,10 +220,11 @@ impl SqlService {
         use crate::catalog::names::uses_table_function;
         let fts = uses_table_function(statement, "fts_search");
         let fts_indexes = uses_table_function(statement, "fts_indexes");
+        let vector_indexes = uses_table_function(statement, "vector_indexes");
         let vector = ["vector_search", "vector_search_ann"]
             .iter()
             .any(|name| uses_table_function(statement, name));
-        if !fts && !fts_indexes && !vector {
+        if !fts && !fts_indexes && !vector && !vector_indexes {
             return Ok(());
         }
         let tables = tokio::time::timeout(
@@ -240,7 +241,10 @@ impl SqlService {
             lance::register_vector(ctx, tables.clone());
         }
         if fts_indexes {
-            lance::register_scoped_fts_indexes(ctx, tables);
+            lance::register_scoped_fts_indexes(ctx, tables.clone());
+        }
+        if vector_indexes {
+            lance::register_scoped_vector_indexes(ctx, tables);
         }
         Ok(())
     }

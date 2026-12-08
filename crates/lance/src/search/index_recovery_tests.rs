@@ -4,6 +4,9 @@ use crate::{fencing_tests::Boundary, recovery::fence_with_handler, WriteIntent, 
 use datafusion::{datasource::source_as_provider, logical_expr::LogicalPlan};
 use lance_table::io::commit::RenameCommitHandler;
 
+#[path = "scoped_maintenance_tests.rs"]
+mod scoped_maintenance_tests;
+
 async fn fixture(action: &str) -> (tempfile::TempDir, FtsTable, WriteIntent) {
     let dir = tempfile::tempdir().unwrap();
     let (table, intent) = fixture_at(action, dir.path().join("docs.lance").to_str().unwrap()).await;

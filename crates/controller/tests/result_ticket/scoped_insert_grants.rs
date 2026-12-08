@@ -67,6 +67,7 @@ async fn check() -> Result<()> {
         .with_local_write_journal("a", catalog_a.clone(), &journal)
         .with_local_write_journal("b", catalog_b.clone(), root.path().join("journal-b"))
         .with_insert_values()
+        .with_prepared_updates()
         .with_insert_select()
         .with_delete()
         .with_warehouse_access_admin(grants.clone())
@@ -76,6 +77,10 @@ async fn check() -> Result<()> {
     config.execution_timeout = Duration::from_secs(12);
     let source_granted = Arc::new(AtomicBool::new(false));
     let recheck_source = source_granted.clone();
+    // The fixture can withdraw just the source grant following the two initial
+    // admission samples (RPC and destination lane). No wall-clock timing.
+    let remaining_source_samples = Arc::new(AtomicU8::new(u8::MAX));
+    let samples = remaining_source_samples.clone();
     let role = Uuid::new_v4();
     let reviewer = grants.clone();
     let frontend = FrontendServer::start_scoped_reads(
@@ -110,7 +115,12 @@ async fn check() -> Result<()> {
                 if let Some(table) = reviewer.0.read().unwrap().get(&warehouse) {
                     access = access.with_insert(*table);
                 }
-                if warehouse == "a" && recheck_source.load(Ordering::SeqCst) {
+                let remaining = samples
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        (n != u8::MAX).then(|| n.saturating_sub(1))
+                    })
+                    .unwrap_or_else(|n| n);
+                if warehouse == "a" && remaining != 0 && recheck_source.load(Ordering::SeqCst) {
                     access = access.with_select(source);
                 }
                 access
@@ -140,6 +150,10 @@ async fn check() -> Result<()> {
     )?;
     expect_code(
         bob.execute_update(INSERT.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    expect_code(
+        bob.prepare(INSERT.into(), None).await,
         Code::PermissionDenied,
     )?;
     alice.set_header(WAREHOUSE_HEADER, "b");
@@ -174,9 +188,26 @@ async fn check() -> Result<()> {
         bob.execute_update(COPY.into(), None).await,
         Code::InvalidArgument,
     )?;
+    expect_code(bob.prepare(COPY.into(), None).await, Code::InvalidArgument)?;
     source_granted.store(true, Ordering::SeqCst);
+    let mut prepared_copy = bob.prepare(COPY.into(), None).await?;
+    // Inherited request ID identifies the same mutation on direct and prepared paths.
+    assert_eq!(prepared_copy.execute_update().await?, 1);
     assert_eq!(bob.execute_update(COPY.into(), None).await?, 1);
+    let before = std::fs::read(journal.join("operations.json"))?;
+    remaining_source_samples.store(2, Ordering::SeqCst);
+    expect_code(prepared_copy.execute_update().await, Code::PermissionDenied)?;
+    bob.set_header("erica-request-id", Uuid::new_v4().to_string());
+    remaining_source_samples.store(2, Ordering::SeqCst);
+    expect_code(
+        bob.execute_update(COPY.into(), None).await,
+        Code::PermissionDenied,
+    )?;
+    assert_eq!(std::fs::read(journal.join("operations.json"))?, before);
+    remaining_source_samples.store(u8::MAX, Ordering::SeqCst);
+    bob.set_header("erica-request-id", &copy_id);
     source_granted.store(false, Ordering::SeqCst);
+    expect_code(prepared_copy.execute_update().await, Code::InvalidArgument)?;
     expect_code(
         bob.execute_update(COPY.into(), None).await,
         Code::InvalidArgument,
@@ -186,6 +217,7 @@ async fn check() -> Result<()> {
     assert_eq!(alice.execute_update(REVOKE.into(), None).await?, 0);
     assert!(grants.0.read().unwrap().is_empty());
     let ledger = std::fs::read(journal.join("operations.json"))?;
+    expect_code(prepared_copy.execute_update().await, Code::PermissionDenied)?;
     expect_code(
         bob.execute_update(COPY.into(), None).await,
         Code::PermissionDenied,

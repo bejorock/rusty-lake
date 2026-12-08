@@ -109,8 +109,11 @@ enum ScopedLogin {
 pub struct ScopedReadConfig {
     local_journals: Vec<JournalConfig>,
     journal_directory: Option<Box<JournalDirectory>>,
+    admission_revisions: bool,
     inspect_write_operations: bool,
     recover_write_operations: bool,
+    prepared_updates: bool,
+    maintenance: std::collections::BTreeSet<lance::MaintenanceKind>,
     insert_values: bool,
     insert_select: bool,
     delete: bool,
@@ -123,7 +126,9 @@ pub struct ScopedReadConfig {
     create_view: bool,
     drop_view: bool,
     drop_table: bool,
+    conditional_drops: bool,
     table_owner_resolver: Option<Arc<TableOwnerResolver>>,
+    owner_kinds: std::collections::BTreeSet<lance::OwnedObjectKind>,
     create_ingest_max_bytes: Option<u64>,
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
@@ -172,8 +177,11 @@ impl ScopedReadConfig {
         Self {
             local_journals: Vec::new(),
             journal_directory: None,
+            admission_revisions: false,
             inspect_write_operations: false,
             recover_write_operations: false,
+            prepared_updates: false,
+            maintenance: Default::default(),
             insert_values: false,
             insert_select: false,
             delete: false,
@@ -186,7 +194,9 @@ impl ScopedReadConfig {
             create_view: false,
             drop_view: false,
             drop_table: false,
+            conditional_drops: false,
             table_owner_resolver: None,
+            owner_kinds: Default::default(),
             create_ingest_max_bytes: None,
             catalog_free_sql: None,
             warehouse_access_admin: None,
@@ -200,6 +210,14 @@ impl ScopedReadConfig {
             auth_max_sessions: defaults.auth_max_sessions,
             auth_max_password_checks: defaults.auth_max_password_checks,
         }
+    }
+
+    /// Require the host's `recheck` callback to return a warehouse admission revision both
+    /// at login and on each subsequent use. A changed or missing revision rejects the
+    /// original session even when its principal has since been admitted again.
+    pub fn with_admission_revisions(mut self) -> Self {
+        self.admission_revisions = true;
+        self
     }
 
     /// Prepare a local write journal for this warehouse ID and catalog before
@@ -243,6 +261,21 @@ impl ScopedReadConfig {
     /// only; it never fences, replays SQL, or enables data writes or inspection.
     pub fn with_write_operation_recovery(mut self) -> Self {
         self.recover_write_operations = true;
+        self
+    }
+
+    /// Enable one journaled owner-only table operation. Each kind needs a separate
+    /// worker storage grant. No file cleanup or prepared DDL is implied.
+    pub fn with_table_maintenance(mut self, kind: lance::MaintenanceKind) -> Self {
+        self.maintenance.insert(kind);
+        self
+    }
+
+    /// Allow parameter-free prepared INSERT and filtered DELETE statements. No write
+    /// capability is enabled by this switch. Admission and execution independently
+    /// check the warehouse, destination and each native source. Only the SQL is retained.
+    pub fn with_prepared_updates(mut self) -> Self {
+        self.prepared_updates = true;
         self
     }
 
@@ -343,16 +376,38 @@ impl ScopedReadConfig {
         self
     }
 
+    /// Admit IF EXISTS only for explicitly enabled drop kinds. An absent target gets a durable
+    /// no-op receipt; a later retry never acts on a new object at the same name.
+    pub fn with_conditional_drops(mut self) -> Self {
+        self.conditional_drops = true;
+        self
+    }
+
     /// Allow `ALTER TABLE … OWNER TO USER …` for a current table owner with
     /// ancestor USAGE, a bound journal and a request UUID. After the ownership
     /// check, the host resolves `(bound warehouse ID, login)` to the stable ID
     /// of an active member of that warehouse, or returns `None` to deny. This
     /// changes neither table data nor grants and enables no other DDL.
-    pub fn with_table_owner_transfer<F, Fut>(mut self, resolve: F) -> Self
+    pub fn with_table_owner_transfer<F, Fut>(self, resolve: F) -> Self
     where
         F: Fn(String, String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<Option<uuid::Uuid>>> + Send + 'static,
     {
+        self.with_owner_transfers([lance::OwnedObjectKind::Table], resolve)
+    }
+
+    /// Set the exact object kinds whose current owners may transfer ownership to a verified user.
+    /// The callback resolves that user in the already bound warehouse, never via a global fallback.
+    pub fn with_owner_transfers<F, Fut>(
+        mut self,
+        kinds: impl IntoIterator<Item = lance::OwnedObjectKind>,
+        resolve: F,
+    ) -> Self
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Option<uuid::Uuid>>> + Send + 'static,
+    {
+        self.owner_kinds = kinds.into_iter().collect();
         self.table_owner_resolver = Some(Arc::new(move |warehouse, login| {
             Box::pin(resolve(warehouse, login))
         }));
@@ -502,6 +557,10 @@ impl FrontendServer {
             "Scoped inserts require a local write journal"
         );
         ensure!(
+            config.maintenance.is_empty() || has_journal_source,
+            "Scoped table maintenance requires a local write journal"
+        );
+        ensure!(
             !config.delete || has_journal_source,
             "Scoped DELETE requires a local write journal"
         );
@@ -534,6 +593,11 @@ impl FrontendServer {
             "Scoped view deletion requires a local write journal"
         );
         ensure!(
+            !config.conditional_drops
+                || (config.drop_namespace || config.drop_view || config.drop_table),
+            "Conditional drops require an enabled drop kind"
+        );
+        ensure!(
             !config.drop_table || has_journal_source,
             "Scoped table deletion requires a local write journal"
         );
@@ -554,7 +618,8 @@ impl FrontendServer {
         let journals = LocalWriteJournals::open(config.local_journals)
             .await?
             .with_directory_resolver(config.journal_directory);
-        let warehouses = ScopedWarehouses::new(select, recheck, journals);
+        let warehouses = ScopedWarehouses::new(select, recheck, journals)
+            .with_admission_revisions(config.admission_revisions);
         let auth = Some(match config.login {
             ScopedLogin::PasswordFile(path) => Auth::load_scoped(&path, limits, warehouses)?,
             ScopedLogin::Delegated(provider) => {
@@ -572,6 +637,8 @@ impl FrontendServer {
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
         frontend.service.scoped_inspect_write_operations = config.inspect_write_operations;
         frontend.service.scoped_recover_write_operations = config.recover_write_operations;
+        frontend.service.scoped_prepared_updates = config.prepared_updates;
+        frontend.service.scoped_maintenance = config.maintenance;
         frontend.service.scoped_insert_values = config.insert_values;
         frontend.service.scoped_insert_select = config.insert_select;
         frontend.service.scoped_delete = config.delete;
@@ -579,12 +646,14 @@ impl FrontendServer {
         frontend.service.scoped_optimize_fts_index = config.optimize_fts_index;
         frontend.service.scoped_drop_fts_index = config.drop_fts_index;
         frontend.service.scoped_create_namespace = config.create_namespace;
+        frontend.service.scoped_conditional_drops = config.conditional_drops;
         frontend.service.scoped_drop_namespace = config.drop_namespace;
         frontend.service.scoped_create_table = config.create_table;
         frontend.service.scoped_create_view = config.create_view;
         frontend.service.scoped_drop_view = config.drop_view;
         frontend.service.scoped_drop_table = config.drop_table;
         frontend.service.table_owner_resolver = config.table_owner_resolver;
+        frontend.service.owner_kinds = config.owner_kinds;
         frontend.service.warehouse_access_admin = config.warehouse_access_admin;
         frontend.service.warehouse_grants = config.warehouse_grants;
         Ok(frontend)

@@ -32,6 +32,9 @@ use query_runtime::{
     ScanStorageResolver, SchedulerConfig,
 };
 
+#[path = "scoped_lance_scan/scoped_vector_indexes.rs"]
+mod scoped_vector_indexes;
+
 struct FixtureScopes([(String, String); 2]);
 
 #[async_trait::async_trait]

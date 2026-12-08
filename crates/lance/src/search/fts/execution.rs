@@ -88,12 +88,13 @@ impl FtsExec {
         let storage = self.storage.clone();
         let stream = async_stream::try_stream! {
             let snapshot = &table.snapshot;
-            if let Operation::CreateScoped { name, .. } | Operation::OptimizeScoped { name } | Operation::DropScoped { name } = &table.operation {
+            if table.scoped_index_kind().is_some() {
                 let published = super::scoped_index::execute(&table, storage.as_ref(), handler).await?;
-                match table.operation {
-                    Operation::CreateScoped { .. } => eprintln!("LANCE_FTS_SCOPED_CREATE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
-                    Operation::OptimizeScoped { .. } if published => eprintln!("LANCE_FTS_SCOPED_OPTIMIZE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
-                    Operation::DropScoped { .. } if published => eprintln!("LANCE_FTS_SCOPED_DROP {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
+                match &table.operation {
+                    Operation::MaintenanceScoped(action) if published => eprintln!("LANCE_TABLE_MAINTENANCE {}",serde_json::json!({"pid":std::process::id(),"task":task,"operation":action.kind(),"version":snapshot.version})),
+                    Operation::CreateScoped { name, .. } => eprintln!("LANCE_FTS_SCOPED_CREATE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
+                    Operation::OptimizeScoped { name } if published => eprintln!("LANCE_FTS_SCOPED_OPTIMIZE {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
+                    Operation::DropScoped { name } if published => eprintln!("LANCE_FTS_SCOPED_DROP {}", serde_json::json!({"pid":std::process::id(),"task":task,"uri":snapshot.uri,"version":snapshot.version,"name":name})),
                     _ => {},
                 }
                 let batch = RecordBatch::try_new(table.schema(), vec![Arc::new(UInt64Array::from(vec![0]))])?;
@@ -169,10 +170,10 @@ impl FtsExec {
                         yield if let Some(p) = &projection { batch.project(p)? } else { batch };
                     }
                 }
-                Operation::List | Operation::ListScopedInverted | Operation::ListVector => {
+                Operation::List | Operation::ListScopedInverted | Operation::ListVector | Operation::ListScopedVector => {
                     let kind = match table.operation {
                         Operation::ListScopedInverted => IndexCoverage::Inverted,
-                        Operation::ListVector => IndexCoverage::Vector,
+                        Operation::ListVector | Operation::ListScopedVector => IndexCoverage::Vector,
                         _ => IndexCoverage::All,
                     };
                     let batch = super::index::index_coverage(&ds, table.schema(), kind).await?;

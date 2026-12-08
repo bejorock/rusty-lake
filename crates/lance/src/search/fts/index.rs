@@ -12,7 +12,7 @@ impl IndexCoverage {
         match self {
             Self::All => true,
             Self::Inverted => type_url.is_some_and(|url| url.ends_with(".InvertedIndexDetails")),
-            Self::Vector => type_url.is_some_and(|url| url.ends_with("VectorIndexDetails")),
+            Self::Vector => type_url.is_some_and(super::scoped_vector_admin::is_vector_details),
         }
     }
 }

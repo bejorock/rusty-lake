@@ -11,6 +11,8 @@ pub(crate) enum Operation {
     List,
     ListScopedInverted,
     ListVector,
+    ListScopedVector,
+    MaintenanceScoped(super::TableMaintenance),
     Compact {
         target_rows: u64,
     },
@@ -64,7 +66,15 @@ pub struct FtsTable {
 impl FtsTable {
     pub(super) fn new(snapshot: Snapshot, operation: Operation) -> Result<Self> {
         snapshot.validate()?;
-        match &operation {
+        let intrinsic = match &operation {
+            Operation::MaintenanceScoped(action) => Some(action.descriptor()),
+            _ => None,
+        };
+        let check = intrinsic.as_ref().unwrap_or(&operation);
+        match check {
+            Operation::MaintenanceScoped(_) => {
+                unreachable!("validated through the intrinsic action")
+            }
             Operation::Search {
                 column,
                 query,
@@ -130,7 +140,7 @@ impl FtsTable {
                 ) {
                     return Err(invalid("Sorted rewrite requires an Int32/Int64, Float32/Float64, Utf8 or Boolean column"));
                 }
-                if let Operation::SortedRewrite { target_rows, .. } = &operation {
+                if let Operation::SortedRewrite { target_rows, .. } = check {
                     if !(1..=100_000_000).contains(target_rows) {
                         return Err(invalid("Rewrite target rows must be from 1 to 100000000"));
                     }
@@ -143,7 +153,10 @@ impl FtsTable {
                     ));
                 }
             }
-            Operation::List | Operation::ListScopedInverted | Operation::ListVector => {}
+            Operation::List
+            | Operation::ListScopedInverted
+            | Operation::ListVector
+            | Operation::ListScopedVector => {}
         }
         let mut snapshot = snapshot;
         if !snapshot.fixed_mutation_id {
@@ -167,7 +180,10 @@ impl FtsTable {
         match scope {
             Some(scope) if self.supports_read_scope() => crate::storage::validate_scan_scope(scope),
             None if self.scoped_index_kind().is_none()
-                && !matches!(self.operation, Operation::ListScopedInverted) =>
+                && !matches!(
+                    self.operation,
+                    Operation::ListScopedInverted | Operation::ListScopedVector
+                ) =>
             {
                 Ok(())
             }
@@ -187,6 +203,7 @@ impl FtsTable {
             Operation::CreateScoped { .. } => Some(crate::WriteKind::ScopedFtsIndex),
             Operation::OptimizeScoped { .. } => Some(crate::WriteKind::ScopedFtsOptimize),
             Operation::DropScoped { .. } => Some(crate::WriteKind::ScopedFtsDrop),
+            Operation::MaintenanceScoped(_) => Some(crate::WriteKind::ScopedMaintenance),
             _ => None,
         }
     }
@@ -239,7 +256,11 @@ impl FtsTable {
         Self::scoped_index(table, Operation::DropScoped { name }, creation)
     }
 
-    fn scoped_index(table: LanceTable, operation: Operation, creation: String) -> Result<Self> {
+    pub(crate) fn scoped_index(
+        table: LanceTable,
+        operation: Operation,
+        creation: String,
+    ) -> Result<Self> {
         let scope = table
             .scan_scope
             .ok_or_else(|| invalid("Expected scoped table"))?;
@@ -360,7 +381,11 @@ impl FtsTable {
     }
 
     pub(super) fn supports_read_scope(&self) -> bool {
-        self.is_search() || matches!(self.operation, Operation::ListScopedInverted)
+        self.is_search()
+            || matches!(
+                self.operation,
+                Operation::ListScopedInverted | Operation::ListScopedVector
+            )
     }
 
     pub(crate) fn is_write(&self) -> bool {
@@ -370,6 +395,7 @@ impl FtsTable {
                 | Operation::SortedRewrite { .. }
                 | Operation::Create { .. }
                 | Operation::CreateScoped { .. }
+                | Operation::MaintenanceScoped(_)
                 | Operation::OptimizeScoped { .. }
                 | Operation::DropScoped { .. }
                 | Operation::CreateVector { .. }
@@ -402,17 +428,18 @@ impl TableProvider for FtsTable {
                 fields.push(Arc::new(Field::new("_score", DataType::Float32, true)));
                 Schema::new(fields)
             }
-            Operation::List | Operation::ListScopedInverted | Operation::ListVector => {
-                Schema::new(vec![
-                    Field::new("index_name", DataType::Utf8, false),
-                    Field::new("columns", DataType::Utf8, false),
-                    Field::new("table_version", DataType::UInt64, false),
-                    Field::new("indexed_rows", DataType::UInt64, false),
-                    Field::new("unindexed_rows", DataType::UInt64, false),
-                    Field::new("indexed_fragments", DataType::UInt64, false),
-                    Field::new("unindexed_fragments", DataType::UInt64, false),
-                ])
-            }
+            Operation::List
+            | Operation::ListScopedInverted
+            | Operation::ListVector
+            | Operation::ListScopedVector => Schema::new(vec![
+                Field::new("index_name", DataType::Utf8, false),
+                Field::new("columns", DataType::Utf8, false),
+                Field::new("table_version", DataType::UInt64, false),
+                Field::new("indexed_rows", DataType::UInt64, false),
+                Field::new("unindexed_rows", DataType::UInt64, false),
+                Field::new("indexed_fragments", DataType::UInt64, false),
+                Field::new("unindexed_fragments", DataType::UInt64, false),
+            ]),
             _ => Schema::new(vec![Field::new("count", DataType::UInt64, false)]),
         })
     }

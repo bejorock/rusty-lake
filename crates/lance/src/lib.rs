@@ -29,7 +29,7 @@ pub use catalog::{
     catalog_ownership, display_schema, ledger_key, namespace_ownership, namespace_path,
     object_path, parse_path, planning_namespace, quoted_path, resolved_path, sql_namespace,
     table_reference, validate_path, validate_schema, view_definitions, CatalogOwnership,
-    LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind,
+    LanceCatalog, NamespaceIdentity, NamespaceOwner, ObjectPath, OwnedObjectKind, RelationKind,
     ScopedCatalogSnapshot, ViewDefinition, ViewPath, WriteOptions, DATABASE, DEFAULT_SCHEMA,
     ROOT_CATALOG, ROOT_SCHEMA,
 };
@@ -40,7 +40,10 @@ pub use codec::{
     logical_codec, physical_codec, physical_codec_for_executor, physical_codec_with_embedding,
 };
 pub use compat::{scheduler_session_state, SerializableMemoryProjection};
-pub use fts::{register_fts, register_fts_search, register_scoped_fts_indexes, FtsTable};
+pub use fts::{
+    register_fts, register_fts_search, register_scoped_fts_indexes, register_scoped_vector_indexes,
+    FtsTable, MaintenanceKind, TableMaintenance,
+};
 pub use outcome::WriteFailure;
 pub use provider::LanceTable;
 pub use recovery::{

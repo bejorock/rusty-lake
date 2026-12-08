@@ -28,6 +28,7 @@ const MUTATION_MAGIC: &[u8] = b"erica-lance-mutation-v1\0";
 const SCOPED_APPEND_MAGIC: &[u8] = b"erica-lance-scoped-append-v1\0";
 // Old schedulers/workers must reject rather than ignore a required creation check.
 const GUARDED_APPEND_MAGIC: &[u8] = b"erica-lance-guarded-append-v1\0";
+const SCOPED_MAINTENANCE_MAGIC: &[u8] = b"erica-lance-scoped-table-maintenance-v1\0";
 const GUARDED_DELETE_MAGIC: &[u8] = b"erica-lance-guarded-delete-v1\0";
 
 pub fn logical_codec() -> Arc<dyn LogicalExtensionCodec> {
@@ -61,6 +62,7 @@ fn fts_payload_tag(buf: &[u8]) -> Option<&'static [u8]> {
         SCOPED_FTS_INDEX_MAGIC,
         SCOPED_FTS_OPTIMIZE_MAGIC,
         SCOPED_FTS_DROP_MAGIC,
+        SCOPED_MAINTENANCE_MAGIC,
     ]
     .into_iter()
     .find(|tag| buf.starts_with(tag))
@@ -72,6 +74,7 @@ fn fts_tag(table: &crate::FtsTable) -> Result<&'static [u8]> {
         Some(crate::WriteKind::ScopedFtsIndex) => SCOPED_FTS_INDEX_MAGIC,
         Some(crate::WriteKind::ScopedFtsOptimize) => SCOPED_FTS_OPTIMIZE_MAGIC,
         Some(crate::WriteKind::ScopedFtsDrop) => SCOPED_FTS_DROP_MAGIC,
+        Some(crate::WriteKind::ScopedMaintenance) => SCOPED_MAINTENANCE_MAGIC,
         _ if table.scan_scope.is_some() => SCOPED_FTS_MAGIC,
         _ => FTS_MAGIC,
     })
@@ -84,6 +87,7 @@ fn bind_fts(table: crate::FtsTable, tag: &[u8], scope: Option<String>) -> Result
                 SCOPED_FTS_INDEX_MAGIC,
                 SCOPED_FTS_OPTIMIZE_MAGIC,
                 SCOPED_FTS_DROP_MAGIC,
+                SCOPED_MAINTENANCE_MAGIC,
             ]
             .contains(&tag) =>
         {

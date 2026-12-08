@@ -8,7 +8,7 @@ pub use ballista_executor::{
 };
 pub use ballista_scheduler::config::{Config as SchedulerArgs, SchedulerConfig};
 pub use extensions::{ConnectorCodec, ExecutionExtensions};
-pub use lance::{ScanStorage, ScanStorageResolver};
+pub use lance::{MaintenanceKind, ScanStorage, ScanStorageResolver};
 pub use rusty_lake_embedding::{
     provider::{EmbeddingProfile, EmbeddingProvider},
     EmbeddingRuntime,

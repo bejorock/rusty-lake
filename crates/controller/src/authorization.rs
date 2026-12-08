@@ -7,7 +7,7 @@ mod store;
 pub(crate) mod warehouse_sql;
 
 pub(crate) use command::{
-    parse, table_owner_statement, Change, Grantee, Privilege, Resource, RoleChange,
+    owner_statement, parse, Change, Grantee, Privilege, Resource, RoleChange,
 };
 pub(crate) use policy::{drop_user, role_change, Access};
 mod scoped;

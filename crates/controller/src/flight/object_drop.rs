@@ -29,7 +29,14 @@ impl SqlService {
         caller: Caller,
         resource: Resource,
         path: ObjectPath,
+        conditional: bool,
     ) -> Result<i64, Status> {
+        if conditional && !self.scoped_conditional_drops {
+            // Retain the stock scoped grammar/error contract when the opt-in is absent.
+            return Err(Status::invalid_argument(
+                "Conditional warehouse drops are not enabled",
+            ));
+        }
         let write = scoped_write_state(&caller)?;
         let command = match resource {
             Resource::Relation(RelationKind::View) => "DROP VIEW",
@@ -49,11 +56,30 @@ impl SqlService {
         .map_err(|_| Status::deadline_exceeded("Warehouse namespace write gate timed out"))?;
         let (caller, snapshot) = self.current_scoped_write(&caller, &write).await?;
         let principal = &Self::warehouse_reader(&caller)?.access.principal;
-        let owner = principal.id.to_string();
+        let owner = principal.ownership_subject.to_string();
         let policy = Access::for_snapshot(snapshot.ownership());
         let key = lance::ledger_key(&path);
         let journal = write.journal.scoped_journal()?.clone();
 
+        if conditional {
+            if let Some(parent) = journal
+                .absent_drop_request(&request_id, &key, sql, &owner)
+                .map_err(journal_error)?
+            {
+                let live = self.current_scoped_caller(&caller, &write).await?;
+                if policy.missing_drop_parent(
+                    &Self::warehouse_reader(&live)?.access,
+                    &path,
+                    false,
+                )? != parent
+                {
+                    return Err(Status::permission_denied(
+                        "Insufficient warehouse privileges",
+                    ));
+                }
+                return Ok(0);
+            }
+        }
         if let Some((operation_id, dropped)) = journal
             .object_drop_request(&request_id, &key, sql, &owner, resource)
             .map_err(journal_error)?
@@ -86,6 +112,24 @@ impl SqlService {
             return Ok(0);
         }
 
+        if conditional
+            && !snapshot.ownership().relations.contains_key(&path)
+            && !snapshot.ownership().namespaces.contains_key(&path)
+        {
+            let live = self.current_scoped_caller(&caller, &write).await?;
+            let parent =
+                policy.missing_drop_parent(&Self::warehouse_reader(&live)?.access, &path, true)?;
+            let sql = sql.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let _gate = gate;
+                journal
+                    .record_absent_drop(&snapshot, parent, key, sql, request_id, owner)
+                    .map_err(journal_error)
+            })
+            .await
+            .map_err(write_status)??;
+            return Ok(0);
+        }
         let original = policy.owner(principal, &path, resource)?;
         let intent = tokio::time::timeout(self.app.execution_timeout, async {
             journal.reconcile(None).await.map_err(journal_error)?;

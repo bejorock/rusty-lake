@@ -1,6 +1,9 @@
 //! Offline operator actions using the same ownership and recovery checks as the server.
 use std::path::Path;
 
+#[cfg(test)]
+mod cold_journal_tests;
+
 use crate::{
     control::{Journal, Postgres},
     server::open_control,
@@ -10,6 +13,7 @@ pub use crate::authorization::inventory::{
     access_inventory, AccessInventory, AccountEntry, GrantEntry, MembershipEntry, ResourceEntry,
     RoleEntry,
 };
+pub use crate::control::journal::ColdScopedJournal;
 pub use lance::CleanupReport;
 
 /// Select a table and the offline cleanup policy.

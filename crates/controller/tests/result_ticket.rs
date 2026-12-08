@@ -1841,6 +1841,54 @@ async fn check_create_namespace() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OpenSSL and disposable loopback TLS"]
+async fn maintenance_only_sql_info_depends_on_the_bound_journal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let tls = test_tls(root.path())?;
+    let ca = std::fs::read(&tls.cert)?;
+    let directory = root.path().join("catalog");
+    std::fs::create_dir(&directory)?;
+    let catalog = Arc::new(
+        LanceCatalog::open_scoped(directory.to_str().unwrap(), "a", Default::default()).await?,
+    );
+    let (mut services, port) = cluster(root.path(), ExecutionExtensions::new()).await?;
+    let mut config = ScopedReadConfig::new(passwords(root.path())?, tls)
+        .with_local_write_journal("a", catalog.clone(), root.path().join("journal"))
+        .with_table_maintenance(lance::MaintenanceKind::Compact);
+    config.scheduler = format!("df://127.0.0.1:{port}");
+    config.flight_bind = ([127, 0, 0, 1], 0).into();
+    let frontend = FrontendServer::start_scoped_reads(
+        config,
+        ExecutionExtensions::new(),
+        move |_, id| {
+            std::future::ready(Ok(
+                matches!(id.as_str(), "a" | "without-journal").then(|| (catalog.clone(), ALICE_ID))
+            ))
+        },
+        |_, _| std::future::ready(Ok(Some(ScopedReadAccess::new(ALICE_ID)))),
+    )
+    .await?;
+    let endpoint = endpoint(&frontend, ca)?;
+    let (stop, closed) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(frontend.serve(async {
+        let _ = closed.await;
+    }));
+    for (id, read_only) in [("without-journal", true), ("a", false)] {
+        let mut client = Client::new(endpoint.connect().await?);
+        client.set_header(WAREHOUSE_HEADER, id);
+        client.handshake("alice", ALICE_PASSWORD).await?;
+        assert_eq!(
+            namespace_sql_info(&mut client).await?,
+            [read_only, false, false]
+        );
+    }
+    stop.send(()).ok();
+    serving.await??;
+    services.shutdown().await;
+    Ok(())
+}
+
 async fn namespace_sql_info(client: &mut Client) -> Result<[bool; 3]> {
     use arrow_flight::sql::SqlInfo;
     use datafusion::arrow::array::{BooleanArray, UInt32Array, UnionArray};
@@ -2560,6 +2608,9 @@ async fn check_scoped_table_drop() -> Result<()> {
         if phase > 0 {
             config = config.with_drop_table();
         }
+        if phase == 2 {
+            config = config.with_conditional_drops();
+        }
         config.scheduler = format!("df://127.0.0.1:{scheduler}");
         config.flight_bind = ([127, 0, 0, 1], 0).into();
         config.execution_timeout = Duration::from_secs(10);
@@ -2723,8 +2774,40 @@ async fn check_scoped_table_drop() -> Result<()> {
                 replacement.unwrap()
             );
             assert_eq!(values_for_sql(&mut bob_a, READ).await?, [99]);
+            let missing = "DROP TABLE IF EXISTS erica.public.later";
+            bob_a.set_header("erica-request-id", Uuid::new_v4().to_string());
+            expect_code(
+                bob_a.execute_update(missing.into(), None).await,
+                Code::PermissionDenied,
+            )?;
+            bob_b.set_header("erica-request-id", Uuid::new_v4().to_string());
+            assert_eq!(bob_b.execute_update(missing.into(), None).await?, 0);
+            assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+            let new_id = seed_int_table(&root.path().join("b"), "later", 91, BOB_ID).await?;
+            let bound = catalog_b.scoped_snapshot().await?;
+            assert_eq!(bob_b.execute_update(missing.into(), None).await?, 0);
+            let after = catalog_b.scoped_snapshot().await?;
+            assert_eq!(after.version(), bound.version());
+            assert_eq!(
+                after.ownership().relations[&lance::resolved_path("erica", "public", "later")]
+                    .1
+                    .unwrap()
+                    .id,
+                new_id
+            );
+            bob_b.set_header("erica-request-id", Uuid::new_v4().to_string());
+            assert_eq!(bob_b.execute_update(missing.into(), None).await?, 0);
+            assert!(!catalog_b
+                .scoped_snapshot()
+                .await?
+                .ownership()
+                .relations
+                .contains_key(&lance::resolved_path("erica", "public", "later")));
         }
-        assert_eq!(catalog_b.scoped_snapshot().await?.version(), b_before);
+        assert_eq!(
+            catalog_b.scoped_snapshot().await?.version(),
+            b_before + if phase == 2 { 2 } else { 0 }
+        );
         assert_eq!(values_for_sql(&mut bob_b, READ).await?, [73]);
         drop((alice, bob_a, bob_b));
         stop.send(()).ok();
@@ -3349,6 +3432,15 @@ async fn check_scoped_sessions() -> Result<()> {
         bob_a.execute(orders.into(), None).await,
         Code::InvalidArgument,
     )?;
+    expect_code(
+        bob_a
+            .execute(
+                "SELECT * FROM vector_indexes('erica.public.orders')".into(),
+                None,
+            )
+            .await,
+        Code::InvalidArgument,
+    )?;
     assert!(public_tables(&mut bob_a).await?.is_empty());
     bob_access.store(3, Ordering::SeqCst);
     expect_code(
@@ -3535,15 +3627,23 @@ async fn check_scoped_vector(
         expect_code(prepared.execute().await, Code::PermissionDenied)?;
         expect_code(bob_a.execute(payroll, None).await, Code::InvalidArgument)?;
     }
-    expect_code(
-        alice
-            .execute(
-                "SELECT * FROM vector_indexes('erica.public.payroll')".into(),
-                None,
-            )
-            .await,
-        Code::InvalidArgument,
-    )?;
+    let list = "SELECT index_name FROM vector_indexes('erica.public.payroll')";
+    let own = issue(alice, list).await?;
+    assert_eq!(text_column(alice, own, 0).await?.len(), 1);
+    for denied in [&mut *bob_a, &mut *bob_b] {
+        expect_code(
+            denied.execute(list.into(), None).await,
+            Code::InvalidArgument,
+        )?;
+    }
+    payroll_grant.store(true, Ordering::SeqCst);
+    let ticket = issue(bob_a, list).await?;
+    let mut prepared = bob_a.prepare(list.into(), None).await?;
+    assert!(prepared.execute().await.is_ok());
+    rejected(bob_b, &ticket, Code::NotFound).await?;
+    payroll_grant.store(false, Ordering::SeqCst);
+    rejected(bob_a, &ticket, Code::PermissionDenied).await?;
+    expect_code(prepared.execute().await, Code::PermissionDenied)?;
     let mixed = "SELECT f.value FROM fts_search('erica.public.orders','body','salary') f \
         JOIN vector_search('erica.public.orders','embedding',[1,0]) v ON f.value = v.value";
     assert_eq!(values_for_sql(alice, mixed).await?, [41]);

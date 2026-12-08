@@ -11,6 +11,9 @@ mod insert_sources;
 mod metadata;
 mod namespace_preview;
 mod object_drop;
+mod prepared_scoped;
+#[cfg(test)]
+mod prepared_scoped_tests;
 #[cfg(test)]
 mod protected_recovery_tests;
 mod relation_access;
@@ -55,6 +58,8 @@ pub(crate) struct SqlService {
     pub(super) app: App,
     pub(crate) scoped_inspect_write_operations: bool,
     pub(crate) scoped_recover_write_operations: bool,
+    pub(crate) scoped_prepared_updates: bool,
+    pub(crate) scoped_maintenance: std::collections::BTreeSet<lance::MaintenanceKind>,
     pub(crate) scoped_insert_values: bool,
     pub(crate) scoped_insert_select: bool,
     pub(crate) scoped_delete: bool,
@@ -67,7 +72,9 @@ pub(crate) struct SqlService {
     pub(crate) scoped_create_view: bool,
     pub(crate) scoped_drop_view: bool,
     pub(crate) scoped_drop_table: bool,
+    pub(crate) scoped_conditional_drops: bool,
     pub(crate) table_owner_resolver: Option<Arc<TableOwnerResolver>>,
+    pub(crate) owner_kinds: std::collections::BTreeSet<lance::OwnedObjectKind>,
     pub(crate) warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     pub(crate) warehouse_grants: WarehouseGrantOptions,
     auth: Option<Arc<Auth>>,
@@ -84,6 +91,8 @@ impl SqlService {
             app,
             scoped_inspect_write_operations: false,
             scoped_recover_write_operations: false,
+            scoped_prepared_updates: false,
+            scoped_maintenance: Default::default(),
             scoped_insert_values: false,
             scoped_insert_select: false,
             scoped_delete: false,
@@ -96,7 +105,9 @@ impl SqlService {
             scoped_create_view: false,
             scoped_drop_view: false,
             scoped_drop_table: false,
+            scoped_conditional_drops: false,
             table_owner_resolver: None,
+            owner_kinds: Default::default(),
             warehouse_access_admin: None,
             warehouse_grants: WarehouseGrantOptions::default(),
             auth: None,

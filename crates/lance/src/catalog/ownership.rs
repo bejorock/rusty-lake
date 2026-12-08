@@ -22,6 +22,33 @@ pub enum RelationKind {
     View,
 }
 
+/// An exact kind in the native catalog. An ownership receipt never applies to a different kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnedObjectKind {
+    Namespace,
+    Table,
+    View,
+}
+
+impl OwnedObjectKind {
+    pub fn relation(self) -> Option<RelationKind> {
+        match self {
+            Self::Table => Some(RelationKind::Table),
+            Self::View => Some(RelationKind::View),
+            Self::Namespace => None,
+        }
+    }
+}
+impl From<RelationKind> for OwnedObjectKind {
+    fn from(k: RelationKind) -> Self {
+        match k {
+            RelationKind::Table => Self::Table,
+            RelationKind::View => Self::View,
+        }
+    }
+}
+
 pub type OwnershipMap = BTreeMap<Vec<String>, Option<NamespaceIdentity>>;
 
 pub struct CatalogOwnership {

@@ -22,7 +22,7 @@ pub(crate) use mutation::{
     scoped_insert_statement, ScopedDelete, ScopedInsertSource,
 };
 pub(crate) use namespace::{
-    is_namespace_ddl, parse as namespace_change, plain_drop_path as drop_namespace_path,
+    drop_path as drop_namespace_path, is_namespace_ddl, parse as namespace_change,
 };
 
 use tonic::Status;

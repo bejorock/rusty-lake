@@ -8,12 +8,28 @@ pub(super) async fn rewrite(
     target_rows: u64,
     properties: HashMap<String, String>,
 ) -> Result<()> {
+    use lance_table::transaction::Transaction;
+    let operation = stage(ds, snapshot, column, target_rows).await?;
+    let mut tx = Transaction::new(snapshot.version, operation, None);
+    tx.transaction_properties = Some(Arc::new(properties));
+    lance_sdk::dataset::write::CommitBuilder::new(Arc::new(ds.clone()))
+        .with_max_retries(0)
+        .execute(tx)
+        .await
+        .map_err(crate::outcome::write_error)?;
+    Ok(())
+}
+
+pub(super) async fn stage(
+    ds: &lance_sdk::Dataset,
+    snapshot: &Snapshot,
+    column: &str,
+    target_rows: u64,
+) -> Result<lance_table::transaction::Operation> {
     use lance_sdk::dataset::{
-        scanner::ColumnOrdering,
-        write::{CommitBuilder, InsertBuilder},
-        WriteMode, WriteParams,
+        scanner::ColumnOrdering, write::InsertBuilder, WriteMode, WriteParams,
     };
-    use lance_table::transaction::{Operation, RewriteGroup, Transaction};
+    use lance_table::transaction::{Operation, RewriteGroup};
     if ds.manifest().uses_stable_row_ids()
         || ds.manifest().index_section.is_some()
         || !ds.load_indices().await.map_err(external)?.is_empty()
@@ -70,13 +86,5 @@ pub(super) async fn rewrite(
             frag_reuse_index: None,
         }
     };
-    let mut tx = Transaction::new(snapshot.version, operation, None);
-    tx.transaction_properties = Some(Arc::new(properties));
-    // The clone retains FixedVersionCommit; only the final Rewrite assigns IDs.
-    CommitBuilder::new(Arc::new(ds.clone()))
-        .with_max_retries(0)
-        .execute(tx)
-        .await
-        .map_err(crate::outcome::write_error)?;
-    Ok(())
+    Ok(operation)
 }

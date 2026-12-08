@@ -46,7 +46,7 @@ impl SqlService {
                     "Insufficient warehouse privileges",
                 ));
             }
-            Ok(principal.id.to_string())
+            Ok(principal.ownership_subject.to_string())
         };
         let owner = authorize(&caller)?;
         let replay = tokio::time::timeout(

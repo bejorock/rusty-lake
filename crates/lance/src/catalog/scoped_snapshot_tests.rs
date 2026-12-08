@@ -7,6 +7,66 @@ use lance_sdk::{dataset::WriteMode, Dataset};
 use std::collections::HashMap;
 
 #[tokio::test]
+async fn scoped_cleanup_preview_is_registered_and_execution_is_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(
+        LanceCatalog::open_scoped(temp.path().to_str().unwrap(), "a", HashMap::new())
+            .await
+            .unwrap(),
+    );
+    catalog.create_database("example", false).await.unwrap();
+    let batch =
+        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![1])) as _)]).unwrap();
+    catalog
+        .for_database("example")
+        .await
+        .unwrap()
+        .create_from_reader(
+            "orders",
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let snapshot = catalog.scoped_snapshot().await.unwrap();
+    let path = ["example", "public", "orders"].map(str::to_owned);
+    let missing = ["example", "public", "missing"].map(str::to_owned);
+    assert!(snapshot.prepare_cleanup(&missing).await.is_err());
+    let target = snapshot.prepare_cleanup(&path).await.unwrap();
+    assert!(target.same_revision(&snapshot.prepare_cleanup(&path).await.unwrap()));
+    assert!(crate::cleanup_table(&target, 6, false, false)
+        .await
+        .is_err());
+    let report = crate::cleanup_table(&target, 7, false, false)
+        .await
+        .unwrap();
+    assert_eq!(report.read_version, 1);
+    assert!(crate::cleanup_table(&target, 7, false, true).await.is_err());
+    let mut dataset = snapshot.load_registered_table(&path).await.unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!target.same_revision(&snapshot.prepare_cleanup(&path).await.unwrap()));
+    assert!(crate::cleanup_table(&target, 7, false, false)
+        .await
+        .is_err());
+    assert_eq!(
+        snapshot
+            .load_registered_table(&path)
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires disposable loopback MinIO; run query-runtime/tests/run_minio_scoped_scan.py"]
 async fn scoped_publication_and_append_recovery_use_the_catalog_key() {
     let endpoint = std::env::var("RUSTY_LAKE_TEST_MINIO_ENDPOINT").unwrap();

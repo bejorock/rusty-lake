@@ -193,7 +193,13 @@ impl SqlService {
         query: ActionCreatePreparedStatementRequest,
         caller: Caller,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
-        let plan = if self.app.is_scoped() {
+        let plan = if self.app.is_scoped()
+            && self.scoped_prepared_updates
+            && super::prepared_scoped::is_update(&query.query)?
+        {
+            self.validate_prepared_dml(&caller, &query.query).await?;
+            ResultPlan::Update(query.query.clone())
+        } else if self.app.is_scoped() {
             self.plan(&query.query, &caller).await?
         } else if let Some(command) = user_admin::parse(&query.query)? {
             self.plan_user_admin(command, &caller).await?

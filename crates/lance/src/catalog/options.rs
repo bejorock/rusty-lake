@@ -8,7 +8,7 @@ use lance_sdk::{
 };
 
 /// Settings retained by one catalog and its database handles, never a plan.
-pub(super) struct ScopedStorage {
+pub(crate) struct ScopedStorage {
     pub(super) scope: String,
     options: HashMap<String, String>,
 }
@@ -58,6 +58,21 @@ impl ScopedStorage {
         })
     }
 
+    pub(super) fn same_location_and_options(&self, other: &Self) -> bool {
+        fn location(s: &ScopedStorage) -> std::collections::BTreeMap<&String, &String> {
+            s.options
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "aws_access_key_id" | "aws_secret_access_key" | "aws_session_token"
+                    )
+                })
+                .collect()
+        }
+        self.scope == other.scope && location(self) == location(other)
+    }
+
     pub(super) fn options(&self) -> HashMap<String, String> {
         self.options.clone()
     }
@@ -72,7 +87,7 @@ impl ScopedStorage {
         Self::check_location(root, uri).await
     }
 
-    pub(super) async fn check_location(root: &str, uri: &str) -> Result<()> {
+    pub(crate) async fn check_location(root: &str, uri: &str) -> Result<()> {
         validate_uri(uri)?;
         let inside = if root.starts_with("s3://") {
             s3_path(uri)?

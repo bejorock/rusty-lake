@@ -1,10 +1,10 @@
 mod change;
-mod options;
+pub(crate) mod options;
 mod ownership;
 mod path;
 pub use ownership::{
     catalog_ownership, namespace_ownership, CatalogOwnership, NamespaceIdentity, NamespaceOwner,
-    RelationKind,
+    OwnedObjectKind, RelationKind,
 };
 pub use path::*;
 mod registration;
@@ -26,6 +26,11 @@ use lance_namespace::{
 };
 use lance_namespace_impls::ConnectBuilder;
 
+#[cfg(test)]
+mod credential_refresh_tests;
+#[cfg(test)]
+mod scoped_owner_tests;
+
 pub const DATABASE: &str = "erica";
 pub const DEFAULT_SCHEMA: &str = "public";
 
@@ -35,6 +40,8 @@ pub struct LanceCatalog {
     database: String,
     root: String,
     storage: Option<Arc<options::ScopedStorage>>,
+    // Source for future scoped snapshots only. Existing queries keep their pinned connection.
+    snapshot_source: std::sync::RwLock<Option<Arc<Self>>>,
 }
 
 impl fmt::Debug for LanceCatalog {
@@ -68,7 +75,31 @@ impl LanceCatalog {
         Self::open_catalog(root, Some(Arc::new(storage))).await
     }
 
+    /// Connect to and read an existing scoped catalog without calling any initializing catalog
+    /// operation. A missing or unreadable manifest is an error, never an instruction to create it.
+    pub async fn open_existing_scoped(
+        root: &str,
+        scope: &str,
+        storage_options: HashMap<String, String>,
+    ) -> Result<(Arc<Self>, ScopedCatalogSnapshot)> {
+        validate_uri(root)?;
+        let storage = options::ScopedStorage::new(root, scope, storage_options)?;
+        let catalog = Arc::new(Self::connect_catalog(root, Some(Arc::new(storage))).await?);
+        let snapshot = catalog.scoped_snapshot().await?;
+        Ok((catalog, snapshot))
+    }
+
     async fn open_catalog(
+        root: &str,
+        storage: Option<Arc<options::ScopedStorage>>,
+    ) -> Result<Self> {
+        let catalog = Self::connect_catalog(root, storage).await?;
+        // The directory catalog initializes its empty V2 manifest on this write path.
+        catalog.create_namespace(vec![], true).await?;
+        Ok(catalog)
+    }
+
+    async fn connect_catalog(
         root: &str,
         storage: Option<Arc<options::ScopedStorage>>,
     ) -> Result<Self> {
@@ -87,11 +118,8 @@ impl LanceCatalog {
             database: DATABASE.to_owned(),
             root: root.to_owned(),
             storage,
+            snapshot_source: Default::default(),
         };
-        // The pinned Directory Catalog initializes its empty V2 manifest on
-        // the write path. It then reports that the implicit root already
-        // exists; this creates no namespace row or user object.
-        catalog.create_namespace(vec![], true).await?;
         Ok(catalog)
     }
     pub fn root(&self) -> &str {
@@ -135,6 +163,7 @@ impl LanceCatalog {
             database: database.to_owned(),
             root: self.root.clone(),
             storage: self.storage.clone(),
+            snapshot_source: Default::default(),
         }
     }
     pub async fn schema_names(&self) -> Result<Vec<String>> {

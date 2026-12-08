@@ -7,6 +7,7 @@ use super::{Principal, Privilege};
 /// grants use the same methods; the host resolves role membership and grants.
 pub struct ScopedReadAccess {
     pub(crate) principal: Principal,
+    pub(crate) admission_revision: Option<Uuid>,
     pub(super) create_root_namespace: bool,
     pub(crate) inspect_write_operations: bool,
     pub(crate) recover_write_operations: bool,
@@ -18,14 +19,32 @@ impl ScopedReadAccess {
         Self {
             principal: Principal {
                 id: principal_id,
+                ownership_subject: principal_id,
                 admin: false,
                 roles: Default::default(),
                 grants: Default::default(),
             },
+            admission_revision: None,
             create_root_namespace: false,
             inspect_write_operations: false,
             recover_write_operations: false,
         }
+    }
+
+    /// Set a distinct, non-recycled native user identity for this warehouse admission.
+    /// This must be used with admission revisions. It controls ownership and write receipts,
+    /// not authentication, role assignments, policy callbacks, or the caller's verified UUID.
+    /// Return the same subject from the host's owner-recipient resolver and live grant checks.
+    pub fn with_ownership_subject(mut self, subject: Uuid) -> Self {
+        self.principal.ownership_subject = subject;
+        self
+    }
+
+    /// Non-secret revision for this principal's admission to this warehouse. When revision
+    /// checks are enabled, return a fresh value whenever admission is withdrawn and restored.
+    pub fn with_admission_revision(mut self, revision: Uuid) -> Self {
+        self.admission_revision = Some(revision);
+        self
     }
 
     /// Allow inspection of unresolved write operations in this warehouse, if

@@ -131,7 +131,7 @@ fn plain_view(view: &CreateView) -> Result<(lance::ViewPath, String), Status> {
 pub(crate) fn drop_relation_statement(
     sql: &str,
     allowed: impl FnOnce(lance::RelationKind) -> bool,
-) -> Result<Option<(lance::RelationKind, lance::ObjectPath)>, Status> {
+) -> Result<Option<(lance::RelationKind, lance::ObjectPath, bool)>, Status> {
     use lance::RelationKind;
     let Ok(statements) = DFParser::parse_sql(sql) else {
         return Ok(None);
@@ -140,7 +140,10 @@ pub(crate) fn drop_relation_statement(
         return Ok(None);
     };
     let Ast::Drop {
-        object_type, names, ..
+        object_type,
+        names,
+        if_exists,
+        ..
     } = ast.as_ref()
     else {
         return Ok(None);
@@ -164,7 +167,9 @@ pub(crate) fn drop_relation_statement(
     let [name] = names.as_slice() else {
         return Err(plain());
     };
-    let expected = DFParser::parse_sql(&format!("DROP {keyword} {name}")).map_err(invalid)?;
+    let conditional = if *if_exists { "IF EXISTS " } else { "" };
+    let expected =
+        DFParser::parse_sql(&format!("DROP {keyword} {conditional}{name}")).map_err(invalid)?;
     if expected.front() != Some(statement) {
         return Err(plain());
     }
@@ -174,7 +179,7 @@ pub(crate) fn drop_relation_statement(
             "DROP {keyword} requires a {noun} inside a namespace"
         )));
     }
-    Ok(Some((kind, path)))
+    Ok(Some((kind, path, *if_exists)))
 }
 
 /// Plan only schema-only creation without ever registering or resolving tables.

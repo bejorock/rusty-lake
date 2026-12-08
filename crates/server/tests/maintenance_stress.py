@@ -86,7 +86,9 @@ def expected_checks():
 
 try:
     if a.phase == 'before':
-        call('CREATE SCHEMA analytics', True)
+        # analytics.orders is relative to the root. Legacy CREATE SCHEMA would
+        # create erica.analytics instead, which is a different namespace.
+        call('CREATE NAMESPACE analytics', True)
         for sql in [
             'CREATE TABLE customers (id BIGINT,region BIGINT,note VARCHAR)',
             'CREATE TABLE analytics.orders (id BIGINT,customer_id BIGINT,amount BIGINT,status VARCHAR)',
@@ -150,7 +152,7 @@ try:
     else:
         for table in ['analytics.orders','analytics.events','documents','vectors','customers']:
             call(f'DROP TABLE {table}',True)
-        call('DROP SCHEMA analytics',True)
+        call('DROP NAMESPACE analytics',True)
         check('no fixture tables', 'SELECT COUNT(*) FROM system.tables', [[0]])
         check('no pending final', "SELECT COUNT(*) FROM system.write_operations WHERE state='pending'", [[0]])
     (a.evidence/f'{a.phase}-checks.json').write_text(json.dumps({'passed':True,'checks':checks},indent=2))

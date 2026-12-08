@@ -26,6 +26,17 @@ pub enum ScanStorage {
 pub trait ScanStorageResolver: Send + Sync + 'static {
     async fn resolve(&self, scope: &str, dataset_uri: &str) -> Option<ScanStorage>;
 
+    /// Authorize exactly this table maintenance operation, independently of reads,
+    /// other maintenance kinds and data writes. Older implementations deny all.
+    async fn resolve_table_maintenance(
+        &self,
+        _scope: &str,
+        _dataset_uri: &str,
+        _kind: crate::MaintenanceKind,
+    ) -> Option<ScanStorage> {
+        None
+    }
+
     /// Authorize an append independently of reads. Resolvers that only grant
     /// scans deny all appends by default.
     async fn resolve_append(&self, _scope: &str, _dataset_uri: &str) -> Option<ScanStorage> {

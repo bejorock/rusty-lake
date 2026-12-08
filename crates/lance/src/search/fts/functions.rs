@@ -1,15 +1,16 @@
 #[allow(unused_imports)]
 use super::*;
 #[derive(Clone, Copy, Debug)]
-enum QueryMode {
+pub(super) enum QueryMode {
     Search,
     List,
     ListScopedInverted,
     ListVector,
+    ListScopedVector,
 }
 
 #[derive(Clone, Debug)]
-struct FtsFunction {
+pub(super) struct FtsFunction {
     defaults: (String, String),
     tables: HashMap<String, Arc<LanceTable>>,
     mode: QueryMode,
@@ -61,6 +62,7 @@ impl TableFunctionImpl for FtsFunction {
             QueryMode::List => Operation::List,
             QueryMode::ListScopedInverted => Operation::ListScopedInverted,
             QueryMode::ListVector => Operation::ListVector,
+            QueryMode::ListScopedVector => Operation::ListScopedVector,
         };
         let table = FtsTable::new(source.snapshot.clone(), operation)?
             .with_scan_scope(source.scan_scope.clone())?;
@@ -71,7 +73,7 @@ impl TableFunctionImpl for FtsFunction {
         }
     }
 }
-fn function(
+pub(super) fn function(
     ctx: &SessionContext,
     tables: Vec<(String, Arc<LanceTable>)>,
     mode: QueryMode,

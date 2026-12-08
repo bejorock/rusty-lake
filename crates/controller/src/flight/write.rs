@@ -113,6 +113,45 @@ impl SqlService {
         mut request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         let caller = crate::auth::Caller::of(&request);
+        if command.transaction_id.is_some() {
+            return Err(Status::unimplemented("Transactions are not supported"));
+        }
+        let drain = async {
+            while let Some(message) = request.get_mut().next().await {
+                let message = message?;
+                if !message.data_body.is_empty() || !message.data_header.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "StatementUpdate does not accept Arrow batches",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if self.app.is_scoped()
+            || self.namespace_preview
+            || user_admin::parse(&command.query)?.is_some()
+        {
+            tokio::time::timeout(self.app.execution_timeout, drain)
+                .await
+                .map_err(|_| Status::deadline_exceeded("Statement update input timed out"))??;
+        } else {
+            drain.await?;
+        }
+        let request_id = client_request_id(request.metadata())?;
+        self.dispatch_update(&command.query, request_id, caller)
+            .await
+    }
+
+    async fn dispatch_update(
+        &self,
+        sql: &str,
+        request_id: Option<String>,
+        caller: crate::auth::Caller,
+    ) -> Result<i64, Status> {
+        let command = CommandStatementUpdate {
+            query: sql.to_owned(),
+            transaction_id: None,
+        };
         let scoped = self.app.is_scoped();
         let recovery = if scoped && caller.catalog_free.is_none() {
             write_recovery::parse(&command.query)?
@@ -121,7 +160,9 @@ impl SqlService {
         };
         let table_owner =
             if scoped && caller.catalog_free.is_none() && self.table_owner_resolver.is_some() {
-                crate::authorization::table_owner_statement(&command.query)?
+                crate::authorization::owner_statement(&command.query, |r| {
+                    self.owner_kinds.contains(&r.native())
+                })?
             } else {
                 None
             };
@@ -142,6 +183,7 @@ impl SqlService {
                     || self.scoped_create_fts_index
                     || self.scoped_optimize_fts_index
                     || self.scoped_drop_fts_index
+                    || !self.scoped_maintenance.is_empty()
                     || self.scoped_create_namespace
                     || self.scoped_drop_namespace
                     || self.scoped_create_table
@@ -154,33 +196,11 @@ impl SqlService {
         {
             self.app.fixed()?;
         }
-        if command.transaction_id.is_some() {
-            return Err(Status::unimplemented("Transactions are not supported"));
-        }
         let admin = if scoped {
             None
         } else {
             user_admin::parse(&command.query)?
         };
-        let drain = async {
-            while let Some(message) = request.get_mut().next().await {
-                let message = message?;
-                if !message.data_body.is_empty() || !message.data_header.is_empty() {
-                    return Err(Status::invalid_argument(
-                        "StatementUpdate does not accept Arrow batches",
-                    ));
-                }
-            }
-            Ok(())
-        };
-        if scoped || admin.is_some() || self.namespace_preview {
-            tokio::time::timeout(self.app.execution_timeout, drain)
-                .await
-                .map_err(|_| Status::deadline_exceeded("Statement update input timed out"))??;
-        } else {
-            drain.await?;
-        }
-        let request_id = client_request_id(request.metadata())?;
         if let Some(principal) = caller.catalog_free {
             let denied = crate::catalog_free::denied;
             let auth = self.auth.as_ref().ok_or_else(denied)?;
@@ -197,9 +217,9 @@ impl SqlService {
                 .await;
         }
         if scoped {
-            if let Some((path, login)) = table_owner {
+            if let Some((resource, path, login)) = table_owner {
                 return self
-                    .transfer_table_owner(&command.query, request_id, caller, path, login)
+                    .transfer_owner(&command.query, request_id, caller, resource, path, login)
                     .await;
             }
             if let Some(operation) = recovery {
@@ -216,6 +236,21 @@ impl SqlService {
                 if let Some(delete) = management::scoped_delete_statement(&command.query)? {
                     return self
                         .execute_scoped_delete(&command.query, request_id, caller, delete)
+                        .await;
+                }
+            }
+            if !self.scoped_maintenance.is_empty() {
+                if let Some(index) =
+                    crate::catalog::indexes::scoped_maintenance_statement(&command.query)?
+                {
+                    if !matches!(&index.action,crate::catalog::indexes::ScopedFtsIndexAction::Maintenance(action) if self.scoped_maintenance.contains(&action.kind()))
+                    {
+                        return Err(Status::unimplemented(
+                            "Scoped table maintenance operation not enabled",
+                        ));
+                    }
+                    return self
+                        .execute_scoped_fts_index(&command.query, request_id, caller, index)
                         .await;
                 }
             }
@@ -263,7 +298,7 @@ impl SqlService {
                         "Scoped DROP NAMESPACE is not enabled",
                     ));
                 }
-                let path = management::drop_namespace_path(change)?;
+                let (path, conditional) = management::drop_namespace_path(change)?;
                 return self
                     .execute_scoped_object_drop(
                         &command.query,
@@ -271,6 +306,7 @@ impl SqlService {
                         caller,
                         Resource::Namespace,
                         path,
+                        conditional,
                     )
                     .await;
             }
@@ -289,7 +325,7 @@ impl SqlService {
                         lance::RelationKind::View => self.scoped_drop_view,
                         lance::RelationKind::Table => self.scoped_drop_table,
                     })?;
-                if let Some((kind, path)) = target {
+                if let Some((kind, path, conditional)) = target {
                     return self
                         .execute_scoped_object_drop(
                             &command.query,
@@ -297,6 +333,7 @@ impl SqlService {
                             caller,
                             Resource::Relation(kind),
                             path,
+                            conditional,
                         )
                         .await;
                 }
@@ -325,7 +362,6 @@ impl SqlService {
         command: CommandPreparedStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
-        self.app.fixed()?;
         let request_id = client_request_id(request.metadata())?;
         let caller = crate::auth::Caller::of(&request);
         let sql = match self.prepared(&command.prepared_statement_handle, caller.session)? {
@@ -342,27 +378,47 @@ impl SqlService {
                 ))
             }
         };
-        // Standard clients may send an empty parameter schema even when a
-        // statement has no parameters. Decode it using the library instead of
-        // treating every IPC header as a parameter binding.
-        let mut parameters = arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(
-            request
-                .into_inner()
-                .map(|message| message.map_err(arrow_flight::error::FlightError::from)),
-        );
-        while let Some(batch) = parameters.next().await {
-            let batch = batch.map_err(|e| Status::invalid_argument(e.to_string()))?;
-            if batch.num_columns() != 0 || batch.num_rows() != 0 {
+        // The Rust Flight SQL client sends a descriptor-only first frame; ADBC
+        // may attach an empty parameter schema instead. Only the former has no
+        // IPC message to decode. Do not drop a payload or swallow a stream error.
+        let frames = request
+            .into_inner()
+            .enumerate()
+            .filter_map(|(i, message)| async move {
+                if i == 0
+                    && message.as_ref().is_ok_and(|m| {
+                        m.flight_descriptor.is_some()
+                            && m.data_header.is_empty()
+                            && m.data_body.is_empty()
+                            && m.app_metadata.is_empty()
+                    })
+                {
+                    None
+                } else {
+                    Some(message.map_err(arrow_flight::error::FlightError::from))
+                }
+            });
+        let mut parameters =
+            arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(frames);
+        let drain = async {
+            while let Some(batch) = parameters.next().await {
+                let batch = batch.map_err(|e| Status::invalid_argument(e.to_string()))?;
+                if batch.num_columns() != 0 || batch.num_rows() != 0 {
+                    return Err(Status::unimplemented("Bound parameters are not supported"));
+                }
+            }
+            if parameters
+                .schema()
+                .is_some_and(|schema| !schema.fields().is_empty())
+            {
                 return Err(Status::unimplemented("Bound parameters are not supported"));
             }
-        }
-        if parameters
-            .schema()
-            .is_some_and(|schema| !schema.fields().is_empty())
-        {
-            return Err(Status::unimplemented("Bound parameters are not supported"));
-        }
-        self.execute_update(&sql, request_id, caller).await
+            Ok(())
+        };
+        tokio::time::timeout(self.app.execution_timeout, drain)
+            .await
+            .map_err(|_| Status::deadline_exceeded("Prepared update input timed out"))??;
+        self.dispatch_update(&sql, request_id, caller).await
     }
 
     async fn execute_update(
@@ -541,6 +597,9 @@ impl SqlService {
                 }
                 lance::WriteKind::ScopedFtsDrop => {
                     Some("Warehouse FTS index drop could not be confirmed")
+                }
+                lance::WriteKind::ScopedMaintenance => {
+                    Some("Warehouse table maintenance could not be confirmed")
                 }
                 _ => None,
             }

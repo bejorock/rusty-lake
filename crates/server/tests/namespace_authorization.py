@@ -92,13 +92,19 @@ with connect("operator") as admin:
             denied(lambda: update(alice, "CREATE NAMESPACE sales.archive.ex_user"), "UNAUTHENTICATED")
             assert update(bob, "CREATE NAMESPACE sales.archive.team_child") == 0
             assert update(bob, "DROP NAMESPACE sales.archive.team_child") == 0
-        # This preview now admits scoped warehouse reads; the unrestricted
-        # operational catalog, legacy DDL, and ingestion stay disabled.
+        # Legacy catalog DDL and the unrestricted operational catalog are disabled.
         with admin.cursor() as cur:
             denied(lambda: cur.execute("SELECT * FROM system.tables"), "not found")
         denied(lambda: update(admin, "CREATE SCHEMA sales.x"), "FAILED_PRECONDITION")
+        # Namespace grants do not allow root creation. The administrator can
+        # create the same target, proving the refused upload did not publish it.
+        batch = pa.table({"id": [1]})
+        with connect("bob") as bob, bob.cursor() as cur:
+            denied(lambda: cur.adbc_ingest("namespace_root_upload", batch), "PERMISSION_DENIED")
         with admin.cursor() as cur:
-            denied(lambda: cur.adbc_ingest("x", pa.table({"id": [1]})), "FAILED_PRECONDITION")
+            assert cur.adbc_ingest("namespace_root_upload", batch) == 1
+            cur.execute("SELECT id FROM namespace_root_upload")
+            assert cur.fetchall() == [(1,)]
     else:
         with connect("bob") as bob:
             assert update(bob, "CREATE NAMESPACE sales.archive.after_restart") == 0

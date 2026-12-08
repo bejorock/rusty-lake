@@ -74,6 +74,57 @@ pub(crate) enum ScopedFtsIndexAction {
     Create { column: String },
     Optimize,
     Drop,
+    Maintenance(lance::TableMaintenance),
+}
+
+/// Recognize stock table maintenance forms, but never route ordinary SQL or
+/// an inverted-index operation to a maintenance capability.
+pub(crate) fn scoped_maintenance_statement(sql: &str) -> Result<Option<ScopedFtsIndex>, Status> {
+    if !is_index_statement(sql) {
+        return Ok(None);
+    }
+    let index = parse(sql)?;
+    let path = index.path()?;
+    let action = match index.action {
+        Action::Create => {
+            let Some((partitions, metric)) = index.vector else {
+                return Ok(None);
+            };
+            lance::TableMaintenance::CreateVectorIndex {
+                column: index
+                    .column
+                    .ok_or_else(|| invalid("Missing index column"))?,
+                name: index.name.clone(),
+                partitions,
+                metric,
+            }
+        }
+        Action::OptimizeVector => lance::TableMaintenance::OptimizeVectorIndex {
+            name: index.name.clone(),
+        },
+        Action::DropVector => lance::TableMaintenance::DropVectorIndex {
+            name: index.name.clone(),
+        },
+        Action::Compact => lance::TableMaintenance::Compact {
+            target_rows: index
+                .target_rows
+                .ok_or_else(|| invalid("Missing target rows"))?,
+        },
+        Action::Rewrite => lance::TableMaintenance::Rewrite {
+            column: index
+                .column
+                .ok_or_else(|| invalid("Missing rewrite column"))?,
+            target_rows: index
+                .target_rows
+                .ok_or_else(|| invalid("Missing target rows"))?,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(ScopedFtsIndex {
+        path,
+        name: index.name,
+        action: ScopedFtsIndexAction::Maintenance(action),
+    }))
 }
 
 /// Scoped mode accepts only the stock plain INVERTED creation form.

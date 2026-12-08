@@ -8,13 +8,13 @@ pub(crate) fn is_namespace_ddl(sql: &str) -> bool {
     !matches!(parse(sql), Ok(None))
 }
 
-pub(crate) fn plain_drop_path(change: CatalogChange) -> Result<lance::ObjectPath, Status> {
+pub(crate) fn drop_path(change: CatalogChange) -> Result<(lance::ObjectPath, bool), Status> {
     match change {
         CatalogChange::DropNamespace {
             path,
-            if_exists: false,
+            if_exists,
             database: false,
-        } => Ok(path),
+        } => Ok((path, if_exists)),
         _ => Err(super::invalid(
             "Scoped DROP NAMESPACE requires one plain namespace path",
         )),

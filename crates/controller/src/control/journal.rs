@@ -2,7 +2,7 @@
 //! This does not elect an owner across independent hosts. Explicit offline write
 //! recovery can occupy a worker's fixed manifest slot with a durable fence.
 use crate::{
-    authorization::{table_owner_statement, Resource},
+    authorization::{owner_statement, Resource},
     catalog::{indexes, management},
 };
 use lance::{NamespaceIdentity, NamespaceOwner, ObjectPath, RelationKind};
@@ -15,6 +15,12 @@ use std::{
     sync::{Arc, Mutex, TryLockError},
 };
 use tonic::Status;
+
+#[path = "absent_drop.rs"]
+mod absent_drop;
+#[path = "cold_journal.rs"]
+mod cold;
+pub use cold::ColdScopedJournal;
 
 pub(crate) type Key = [String; 3];
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +39,8 @@ pub(crate) struct Operation {
     pub dropped_table: Option<NamespaceIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_namespace: Option<NamespaceIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent_parent: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_owner_transfer: Option<TableOwnerTransfer>,
     pub state: String,
@@ -106,13 +114,13 @@ impl DroppedObject {
     fn bound_path(self, key: &Key, sql: &str) -> Option<ObjectPath> {
         let path = match self.resource() {
             Resource::Relation(expected) => {
-                let (_, path) =
+                let (_, path, _) =
                     management::drop_relation_statement(sql, |kind| kind == expected).ok()??;
                 path
             }
             Resource::Namespace => {
                 let change = management::namespace_change(sql).ok()??;
-                management::drop_namespace_path(change).ok()?
+                management::drop_namespace_path(change).ok()?.0
             }
         };
         (lance::ledger_key(&path) == *key).then_some(path)
@@ -127,7 +135,7 @@ pub(crate) struct TableOwnerTransfer {
 
 impl TableOwnerTransfer {
     fn bound_path(self, key: &Key, sql: &str) -> Option<ObjectPath> {
-        let (path, _) = table_owner_statement(sql).ok()??;
+        let (_, path, _) = owner_statement(sql, |_| true).ok()??;
         (lance::ledger_key(&path) == *key).then_some(path)
     }
 
@@ -240,6 +248,7 @@ fn scoped_index_target(
         lance::WriteKind::ScopedFtsIndex => indexes::scoped_fts_index_statement(sql),
         lance::WriteKind::ScopedFtsOptimize => indexes::scoped_fts_optimize_statement(sql),
         lance::WriteKind::ScopedFtsDrop => indexes::scoped_fts_drop_statement(sql),
+        lance::WriteKind::ScopedMaintenance => indexes::scoped_maintenance_statement(sql),
         _ => return None,
     }
     .ok()??;
@@ -262,7 +271,8 @@ fn valid_scoped_dataset_request(
             lance::WriteKind::ScopedDelete => scoped_delete_target(key, sql).is_some(),
             lance::WriteKind::ScopedFtsIndex
             | lance::WriteKind::ScopedFtsOptimize
-            | lance::WriteKind::ScopedFtsDrop => {
+            | lance::WriteKind::ScopedFtsDrop
+            | lance::WriteKind::ScopedMaintenance => {
                 scoped_index_target(key, sql, intent.kind).is_some()
             }
             _ => false,
@@ -377,7 +387,34 @@ impl Journal {
             ),
             Err(err) => return Err(err.into()),
         };
+        Self::validate_records(&ledger)?;
+        let pending = ledger
+            .operations
+            .iter()
+            .filter(|(_, op)| op.state == "pending")
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut state = State {
+            ledger,
+            pending,
+            poisoned: false,
+        };
+        // Persist a scoped binding even before admitting the first operation.
+        if fresh && scoped.is_some() {
+            Self::persist(&directory, &mut state)?;
+        }
+        Ok(Self {
+            directory,
+            state: Mutex::new(state),
+            scoped,
+            _lock: lock,
+        })
+    }
+
+    fn validate_records(ledger: &Ledger) -> anyhow::Result<()> {
+        let scoped = ledger.scoped.as_ref();
         for (id, op) in &ledger.operations {
+            absent_drop::validate(ledger, op)?;
             anyhow::ensure!(
                 id == &op.id && uuid::Uuid::parse_str(id).is_ok(),
                 "Invalid operation identity"
@@ -418,6 +455,7 @@ impl Journal {
                     | lance::WriteKind::ScopedFtsIndex
                     | lance::WriteKind::ScopedFtsOptimize
                     | lance::WriteKind::ScopedFtsDrop
+                    | lance::WriteKind::ScopedMaintenance
             ) {
                 anyhow::ensure!(
                     scoped.is_some()
@@ -481,27 +519,7 @@ impl Journal {
                 );
             }
         }
-        let pending = ledger
-            .operations
-            .iter()
-            .filter(|(_, op)| op.state == "pending")
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut state = State {
-            ledger,
-            pending,
-            poisoned: false,
-        };
-        // Persist a scoped binding even before admitting the first operation.
-        if fresh && scoped.is_some() {
-            Self::persist(&directory, &mut state)?;
-        }
-        Ok(Self {
-            directory,
-            state: Mutex::new(state),
-            scoped,
-            _lock: lock,
-        })
+        Ok(())
     }
     fn persist(directory: &Path, state: &mut State) -> Result<(), Status> {
         let result = (|| -> anyhow::Result<()> {
@@ -708,12 +726,16 @@ impl Journal {
         owner: Option<String>,
         effect: Option<BoundCatalogEffect>,
     ) -> Result<Operation, Status> {
+        if intent.kind == lance::WriteKind::ScopedAbsentDrop {
+            return Err(error("An absent drop cannot be admitted for execution"));
+        }
         if matches!(
             intent.kind,
             lance::WriteKind::ScopedDelete
                 | lance::WriteKind::ScopedFtsIndex
                 | lance::WriteKind::ScopedFtsOptimize
                 | lance::WriteKind::ScopedFtsDrop
+                | lance::WriteKind::ScopedMaintenance
         ) && (self.scoped.is_none()
             || effect.is_some()
             || !valid_scoped_dataset_request(
@@ -770,6 +792,7 @@ impl Journal {
                 }
                 _ => None,
             },
+            absent_parent: None,
             table_owner_transfer: match effect {
                 Some(BoundCatalogEffect::Transfer(transfer)) => Some(transfer),
                 _ => None,
@@ -1001,9 +1024,13 @@ async fn scoped_committed_rows(
 ) -> Option<u64> {
     let [catalog, schema, table] = &op.key;
     let outcome = if let Some(transfer) = op.table_owner_transfer {
-        let path = transfer.bound_path(&op.key, &op.sql)?;
+        let (resource, path, _) = owner_statement(&op.sql, |_| true).ok()??;
+        if lance::ledger_key(&path) != op.key {
+            return None;
+        }
         snapshot
-            .committed_table_owner_transfer(
+            .committed_owner_transfer(
+                resource.native(),
                 &path,
                 transfer.original,
                 transfer.recipient,
@@ -1039,9 +1066,15 @@ async fn scoped_committed_rows(
         lance::WriteKind::ScopedFtsIndex
             | lance::WriteKind::ScopedFtsOptimize
             | lance::WriteKind::ScopedFtsDrop
+            | lance::WriteKind::ScopedMaintenance
     ) {
         let target = scoped_index_target(&op.key, &op.sql, op.intent.kind)?;
         match target.action {
+            indexes::ScopedFtsIndexAction::Maintenance(action) => {
+                snapshot
+                    .committed_table_maintenance(&target.path, &action, &op.intent)
+                    .await
+            }
             indexes::ScopedFtsIndexAction::Create { column } => {
                 snapshot
                     .committed_fts_index(&target.path, &column, &target.name, &op.intent)

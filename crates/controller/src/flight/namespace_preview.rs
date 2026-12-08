@@ -73,10 +73,19 @@ impl SqlService {
     }
 
     pub(super) fn is_preview_update(&self, sql: &str) -> Result<bool, Status> {
-        Ok(authorization::parse(sql)?.is_some()
+        if authorization::parse(sql)?.is_some()
             || management::namespace_change(sql)?.is_some()
             || warehouse_update(sql).is_some()
-            || indexes::protected(sql)?.is_some())
+            || indexes::protected(sql)?.is_some()
+        {
+            return Ok(true);
+        }
+        // Recognized but disabled catalog DDL is not a read. Return the same
+        // preview error on prepare as on a direct update; never create a handle.
+        if management::is_catalog_ddl(sql) {
+            return Err(authorization::unavailable());
+        }
+        Ok(false)
     }
 
     pub(super) async fn preview_update(

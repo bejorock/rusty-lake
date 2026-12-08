@@ -1,6 +1,6 @@
 //! Write admission for catalog-bound sessions. Catalog publication and INSERT
 //! both use the session's warehouse, never stock ambient state.
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use datafusion::{
     arrow::record_batch::RecordBatchReader,
@@ -217,7 +217,7 @@ impl SqlService {
             }
             _ => return Err(Status::internal("Unexpected warehouse creation command")),
         };
-        let owner = access.principal.id.to_string();
+        let owner = access.principal.ownership_subject.to_string();
         let recheck_view = || async {
             if let CatalogChange::CreateView { path, definition } = &change {
                 let current = self.current_scoped_caller(&caller, &write).await?;
@@ -308,13 +308,7 @@ impl SqlService {
         caller: Caller,
     ) -> Result<i64, Status> {
         let write = scoped_write_state(&caller)?;
-        let (statement, path, source) = scoped_insert_statement(sql)?;
-        let select = matches!(source, ScopedInsertSource::Select);
-        if (select && !self.scoped_insert_select) || (!select && !self.scoped_insert_values) {
-            return Err(Status::unimplemented(
-                "This scoped INSERT form is not enabled",
-            ));
-        }
+        let (statement, path, select) = self.enabled_insert(sql)?;
         let key = lance::ledger_key(&path);
         let gate = tokio::time::timeout(
             self.app.execution_timeout,
@@ -330,40 +324,109 @@ impl SqlService {
         let reader = Self::warehouse_reader(&caller)?;
         let principal = &reader.access.principal;
         let access = Access::for_snapshot(snapshot.ownership());
-        if !access.allows_relation(
-            principal,
-            &path,
-            lance::RelationKind::Table,
-            Privilege::Insert,
-        ) {
-            return Err(Status::permission_denied(
-                "Insufficient warehouse privileges",
-            ));
-        }
-        let owner = principal.id.to_string();
+        let no_sources = BTreeSet::new();
+        require_insert_access(&access, principal, &path, &no_sources)?;
+        let owner = principal.ownership_subject.to_string();
         let journal = &write.journal;
-        let replay = || async {
-            match request_id.as_deref() {
-                Some(id) => {
-                    journal
+        let replay_or_admit = async |sources: &BTreeSet<lance::ObjectPath>| {
+            let outcome = tokio::time::timeout(self.app.execution_timeout, async {
+                if let Some(id) = request_id.as_deref() {
+                    if let Some(rows) = journal
                         .request_result(id, sql, Some(&key), Some(&owner))
-                        .await
+                        .await?
+                    {
+                        return Ok(Some(rows));
+                    }
                 }
-                None => Ok(None),
-            }
+                journal.admit(&key).await?;
+                Ok::<_, Status>(None)
+            })
+            .await;
+            // Both replay and ordinary admission can wait on commit evidence.
+            // Recheck before returning either a receipt or a blocking status.
+            let live = self.current_scoped_caller(&caller, &write).await?;
+            require_insert_access(
+                &access,
+                &Self::warehouse_reader(&live)?.access.principal,
+                &path,
+                sources,
+            )?;
+            outcome.map_err(|_| Status::deadline_exceeded("Warehouse INSERT evidence timed out"))?
         };
         if !select {
-            if let Some(rows) = replay().await? {
+            if let Some(rows) = replay_or_admit(&no_sources).await? {
                 return Ok(rows);
             }
-            journal.admit(&key).await?;
         }
-        let (provider, intent) =
-            tokio::time::timeout(self.app.execution_timeout, snapshot.prepare_append(&path))
+        let PlannedInsert {
+            ctx,
+            plan,
+            intent,
+            sources,
+        } = self
+            .plan_scoped_insert(&snapshot, &access, principal, statement, &path, select)
+            .await?;
+        // Validate all current source grants before even returning a recorded
+        // outcome. This plans the source but never executes it on replay.
+        if select {
+            if let Some(rows) = replay_or_admit(&sources).await? {
+                return Ok(rows);
+            }
+        }
+        let mutation = JournaledMutation {
+            ctx,
+            plan,
+            intent,
+            key,
+        };
+        let service = self.clone();
+        let sql = sql.to_owned();
+        // Once submission starts, a dropped client must not release the lane.
+        tokio::spawn(async move {
+            let (_gate, _lane) = (gate, guard);
+            let live = service.current_scoped_caller(&caller, &write).await?;
+            require_insert_access(
+                &access,
+                &Self::warehouse_reader(&live)?.access.principal,
+                &path,
+                &sources,
+            )?;
+            service
+                .execute_journaled_mutation(&write.journal, mutation, &sql, request_id, Some(owner))
                 .await
-                .map_err(|_| Status::deadline_exceeded("Warehouse table open timed out"))?
+        })
+        .await
+        .map_err(write_status)?
+    }
+
+    fn enabled_insert(
+        &self,
+        sql: &str,
+    ) -> Result<(datafusion::sql::parser::Statement, lance::ObjectPath, bool), Status> {
+        let (statement, path, source) = scoped_insert_statement(sql)?;
+        let select = matches!(source, ScopedInsertSource::Select);
+        if (select && !self.scoped_insert_select) || (!select && !self.scoped_insert_values) {
+            return Err(Status::unimplemented(
+                "This scoped INSERT form is not enabled",
+            ));
+        }
+        Ok((statement, path, select))
+    }
+
+    async fn plan_scoped_insert(
+        &self,
+        snapshot: &lance::ScopedCatalogSnapshot,
+        access: &Access,
+        principal: &crate::authorization::Principal,
+        statement: datafusion::sql::parser::Statement,
+        path: &[String],
+        select: bool,
+    ) -> Result<PlannedInsert, Status> {
+        tokio::time::timeout(self.app.execution_timeout, async {
+            let (provider, intent) = snapshot
+                .prepare_append(path)
+                .await
                 .map_err(|_| Status::unavailable("Warehouse table unavailable"))?;
-        let (ctx, plan) = tokio::time::timeout(self.app.execution_timeout, async {
             let ctx = self.app.remote_session().await.map_err(internal)?;
             remove_table_functions(&ctx);
             if select {
@@ -381,42 +444,74 @@ impl SqlService {
             let plan = plan_insert_with_hidden_target(
                 &ctx,
                 statement,
-                lance::table_reference(&path),
+                lance::table_reference(path),
                 Arc::new(provider),
             )
             .await?;
-            if select {
-                require_native_sources(&plan)?;
-            }
-            Ok::<_, Status>((ctx, plan))
+            let sources = if select {
+                native_sources(&plan)?
+            } else {
+                BTreeSet::new()
+            };
+            Ok(PlannedInsert {
+                ctx,
+                plan,
+                intent,
+                sources,
+            })
         })
         .await
-        .map_err(|_| Status::deadline_exceeded("Warehouse INSERT planning timed out"))??;
-        // Validate all current source grants before even returning a recorded
-        // outcome. This plans the source but never executes it on replay.
-        if select {
-            if let Some(rows) = replay().await? {
-                return Ok(rows);
+        .map_err(|_| Status::deadline_exceeded("Warehouse INSERT planning timed out"))?
+    }
+
+    /// A prepared handle is SQL, not cached authority. Dry plan using the same restricted
+    /// source catalog as execution; never submit the plan or create a journal operation here.
+    pub(super) async fn validate_prepared_dml(
+        &self,
+        caller: &Caller,
+        sql: &str,
+    ) -> Result<(), Status> {
+        let write = scoped_write_state(caller)?;
+        let (current, snapshot) = self.current_scoped_write(caller, &write).await?;
+        let principal = &Self::warehouse_reader(&current)?.access.principal;
+        let policy = Access::for_snapshot(snapshot.ownership());
+        if let Some(delete) = crate::catalog::management::scoped_delete_statement(sql)? {
+            if !self.scoped_delete {
+                return Err(Status::unimplemented("Scoped DELETE is not enabled"));
             }
-            journal.admit(&key).await?;
+            if !policy.allows_relation(
+                principal,
+                &delete.path,
+                lance::RelationKind::Table,
+                Privilege::Delete,
+            ) {
+                return Err(Status::permission_denied(
+                    "Insufficient warehouse privileges",
+                ));
+            }
+            tokio::time::timeout(
+                self.app.execution_timeout,
+                snapshot.prepare_delete(&delete.path, &delete.predicate),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("Warehouse DELETE planning timed out"))?
+            .map_err(|_| Status::invalid_argument("Invalid scoped DELETE target or predicate"))?;
+        } else {
+            let (statement, path, select) = self.enabled_insert(sql)?;
+            if !policy.allows_relation(
+                principal,
+                &path,
+                lance::RelationKind::Table,
+                Privilege::Insert,
+            ) {
+                return Err(Status::permission_denied(
+                    "Insufficient warehouse privileges",
+                ));
+            }
+            self.plan_scoped_insert(&snapshot, &policy, principal, statement, &path, select)
+                .await?;
         }
-        let mutation = JournaledMutation {
-            ctx,
-            plan,
-            intent,
-            key,
-        };
-        let service = self.clone();
-        let sql = sql.to_owned();
-        // Once submission starts, a dropped client must not release the lane.
-        tokio::spawn(async move {
-            let (_gate, _lane) = (gate, guard);
-            service
-                .execute_journaled_mutation(&write.journal, mutation, &sql, request_id, Some(owner))
-                .await
-        })
-        .await
-        .map_err(write_status)?
+        Ok(())
     }
 
     pub(super) async fn current_scoped_caller(
@@ -472,7 +567,34 @@ pub(super) fn scoped_write_state(caller: &Caller) -> Result<Arc<WarehouseWrite>,
         })
 }
 
-fn require_native_sources(plan: &LogicalPlan) -> Result<(), Status> {
+struct PlannedInsert {
+    ctx: SessionContext,
+    plan: LogicalPlan,
+    intent: lance::WriteIntent,
+    sources: BTreeSet<lance::ObjectPath>,
+}
+
+fn require_insert_access(
+    policy: &Access,
+    principal: &crate::authorization::Principal,
+    target: &[String],
+    sources: &BTreeSet<lance::ObjectPath>,
+) -> Result<(), Status> {
+    let table = lance::RelationKind::Table;
+    if policy.allows_relation(principal, target, table, Privilege::Insert)
+        && sources
+            .iter()
+            .all(|source| policy.allows_relation(principal, source, table, Privilege::Select))
+    {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "Insufficient warehouse privileges",
+        ))
+    }
+}
+
+fn native_sources(plan: &LogicalPlan) -> Result<BTreeSet<lance::ObjectPath>, Status> {
     let LogicalPlan::Dml(dml) = plan else {
         return Err(Status::internal("Expected INSERT plan"));
     };
@@ -491,7 +613,7 @@ fn require_native_sources(plan: &LogicalPlan) -> Result<(), Status> {
     {
         return Err(unsupported());
     }
-    let mut has_source = false;
+    let mut sources = BTreeSet::new();
     dml.input
         .apply_with_subqueries(|node| {
             if let LogicalPlan::TableScan(scan) = node {
@@ -504,13 +626,21 @@ fn require_native_sources(plan: &LogicalPlan) -> Result<(), Status> {
                         "Expected native warehouse source".into(),
                     ));
                 }
-                has_source = true;
+                let name = scan
+                    .table_name
+                    .clone()
+                    .resolve(lance::ROOT_CATALOG, lance::ROOT_SCHEMA);
+                sources.insert(lance::resolved_path(
+                    &name.catalog,
+                    &name.schema,
+                    &name.table,
+                ));
             }
             Ok(TreeNodeRecursion::Continue)
         })
         .map_err(|_| unsupported())?;
-    if !has_source {
+    if sources.is_empty() {
         return Err(unsupported());
     }
-    Ok(())
+    Ok(sources)
 }

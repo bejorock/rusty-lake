@@ -111,6 +111,7 @@ pub(super) async fn execute(
         invalid(match table.operation {
             Operation::DropScoped { .. } => "Lance FTS index drop storage denied",
             Operation::OptimizeScoped { .. } => "Lance FTS index optimization storage denied",
+            Operation::MaintenanceScoped(_) => "Lance table maintenance storage denied",
             _ => "Lance FTS index creation storage denied",
         })
     };
@@ -124,6 +125,12 @@ pub(super) async fn execute(
             storage.resolve_fts_index_optimize(scope, &intent.uri).await
         }
         Operation::DropScoped { .. } => storage.resolve_fts_index_drop(scope, &intent.uri).await,
+        Operation::MaintenanceScoped(ref action) => {
+            storage
+                .0
+                .resolve_table_maintenance(scope, &intent.uri, action.kind())
+                .await
+        }
         _ => return Err(invalid("Expected scoped FTS index operation")),
     }
     .ok_or_else(denied)?;
@@ -138,6 +145,7 @@ pub(super) async fn execute(
     verify_target(&latest, &intent).await?;
     if latest.version_id() != intent.read_version {
         let committed = match &table.operation {
+            Operation::MaintenanceScoped(action) => action.committed(&latest, &intent).await?,
             Operation::CreateScoped { column, name } => {
                 recovery::resolve_scoped_fts_index(&latest, &intent, column, name).await?
             }
@@ -180,6 +188,11 @@ pub(super) async fn execute(
         return Err(invalid("FTS snapshot schema mismatch"));
     }
     let (operation, property, marker) = match &table.operation {
+        Operation::MaintenanceScoped(action) => (
+            action.stage(&mut ds, &table.snapshot).await?,
+            super::scoped_maintenance::PROPERTY,
+            action.marker(&intent.mutation_id)?,
+        ),
         Operation::CreateScoped { column, name } => (
             stage_creation(&mut ds, column, name).await?,
             recovery::SCOPED_FTS_INDEX_PROPERTY,

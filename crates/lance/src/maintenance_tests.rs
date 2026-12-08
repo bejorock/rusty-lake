@@ -58,6 +58,56 @@ fn reader(
     )
 }
 #[tokio::test]
+async fn scoped_table_cannot_use_environment_cleanup_entrypoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let uri = temp.path().join("data");
+    Dataset::write(reader(1), uri.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let table = LanceTable::open(uri.to_str().unwrap(), None)
+        .await
+        .unwrap()
+        .with_scan_storage_scope("scope-a")
+        .unwrap();
+    assert!(prepare_cleanup(&table).await.is_err());
+}
+
+#[tokio::test]
+async fn stock_write_preparation_only_accepts_unscoped_append_targets() {
+    use datafusion::prelude::SessionContext;
+    let temp = tempfile::tempdir().unwrap();
+    let uri = temp.path().join("items");
+    let dataset = Dataset::write(reader(1), uri.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let table = LanceTable::from_open_dataset(&dataset).unwrap();
+    for scoped in [false, true] {
+        let target = if scoped {
+            table
+                .clone()
+                .with_scan_storage_scope("warehouse-a")
+                .unwrap()
+        } else {
+            table.clone()
+        };
+        let ctx = SessionContext::new();
+        ctx.register_table("items", Arc::new(target)).unwrap();
+        let plan = ctx
+            .sql("INSERT INTO items VALUES (2)")
+            .await
+            .unwrap()
+            .into_unoptimized_plan();
+        let result = crate::prepare_write(plan).await;
+        if scoped {
+            assert!(result.unwrap_err().to_string().contains("ambient storage"));
+        } else {
+            assert!(result.unwrap().1.is_some());
+        }
+    }
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn cleanup_preserves_generation_and_operation_proofs_but_expires_unprotected_version() {
     use lance_sdk::dataset::write::{CommitBuilder, InsertBuilder};
     let temp = tempfile::tempdir().unwrap();

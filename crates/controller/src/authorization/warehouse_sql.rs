@@ -50,18 +50,22 @@ pub trait WarehouseAccessAdmin: Send + Sync + 'static {
 pub struct WarehouseAccessContext {
     warehouse_id: Arc<str>,
     principal_id: Uuid,
+    owner_subject: Uuid,
+    admission_revision: Option<Uuid>,
     policy: Access,
 }
 
 impl WarehouseAccessContext {
     pub(crate) fn new(
         warehouse_id: Arc<str>,
-        principal_id: Uuid,
+        access: &ScopedReadAccess,
         ownership: Arc<CatalogOwnership>,
     ) -> Self {
         Self {
             warehouse_id,
-            principal_id,
+            principal_id: access.principal.id,
+            owner_subject: access.principal.ownership_subject,
+            admission_revision: access.admission_revision,
             policy: Access::for_snapshot(ownership),
         }
     }
@@ -72,6 +76,18 @@ impl WarehouseAccessContext {
 
     pub fn principal_id(&self) -> Uuid {
         self.principal_id
+    }
+
+    /// Require the exact admission that submitted this change. Call within the registry
+    /// transaction for role membership/administration as well as resource grant changes.
+    pub fn require_current_admission(&self, current: &ScopedReadAccess) -> Result<(), Status> {
+        if self.principal_id != current.principal.id
+            || self.owner_subject != current.principal.ownership_subject
+            || self.admission_revision != current.admission_revision
+        {
+            return Err(Status::permission_denied("Warehouse admission changed"));
+        }
+        Ok(())
     }
 
     /// Resolve a grant to a native resource ID. Only an owner with USAGE on the
@@ -121,11 +137,7 @@ impl WarehouseAccessContext {
         resource: Resource,
         current: &ScopedReadAccess,
     ) -> Result<Uuid, Status> {
-        if current.principal.id != self.principal_id {
-            return Err(Status::permission_denied(
-                "Insufficient warehouse privileges",
-            ));
-        }
+        self.require_current_admission(current)?;
         Ok(self.policy.owner(&current.principal, path, resource)?.id)
     }
 
@@ -402,7 +414,7 @@ mod tests {
         let table = NamespaceIdentity::new(NamespaceOwner::Role(role));
         let context = WarehouseAccessContext::new(
             "warehouse-a".into(),
-            actor,
+            &ScopedReadAccess::new(actor),
             Arc::new(CatalogOwnership {
                 namespaces: [(vec!["inventory".into()], Some(ancestor))].into(),
                 relations: [(
@@ -425,6 +437,12 @@ mod tests {
         for access in [
             ScopedReadAccess::new(actor).with_role(role),
             with_usage().with_select(table.id),
+            with_usage()
+                .with_role(role)
+                .with_ownership_subject(Uuid::new_v4()),
+            with_usage()
+                .with_role(role)
+                .with_admission_revision(Uuid::new_v4()),
             ScopedReadAccess::new(Uuid::new_v4())
                 .with_usage(ancestor.id)
                 .with_role(role),

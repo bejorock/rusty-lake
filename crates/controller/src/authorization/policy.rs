@@ -161,6 +161,43 @@ impl Access {
             .ok_or_else(denied)
     }
 
+    /// A missing-name receipt must not turn IF EXISTS into a probe for hidden siblings.
+    /// Only a parent owner (or explicit root namespace creator) may record absence, and only
+    /// when all immediate children are owned. Replay checks the original parent, not the name.
+    pub(crate) fn missing_drop_parent(
+        &self,
+        access: &ScopedReadAccess,
+        path: &[String],
+        check_children: bool,
+    ) -> Result<Option<uuid::Uuid>, Status> {
+        let (_, parent) = path.split_last().ok_or_else(denied)?;
+        let principal = &access.principal;
+        let id = if parent.is_empty() {
+            if !access.create_root_namespace {
+                return Err(denied());
+            }
+            None
+        } else {
+            Some(self.owner(principal, parent, Resource::Namespace)?.id)
+        };
+        if check_children {
+            let valid = |p: &Vec<String>, i: Option<NamespaceIdentity>| {
+                p.split_last().is_none_or(|(_, prefix)| prefix != parent)
+                    || i.is_some_and(|i| principal.owns(i.owner))
+            };
+            if !self.ownership.namespaces.iter().all(|(p, i)| valid(p, *i))
+                || !self
+                    .ownership
+                    .relations
+                    .iter()
+                    .all(|(p, (_, i))| valid(p, *i))
+            {
+                return Err(denied());
+            }
+        }
+        Ok(id)
+    }
+
     pub(crate) fn require_table_owner(
         &self,
         principal: &store::Principal,
@@ -222,7 +259,7 @@ impl Access {
         principal: &store::Principal,
         change: CatalogChange,
     ) -> Result<CatalogChange, Status> {
-        let owner = NamespaceOwner::User(principal.id);
+        let owner = NamespaceOwner::User(principal.ownership_subject);
         let change = match change {
             CatalogChange::CreateNamespace {
                 path,
@@ -332,7 +369,7 @@ impl Access {
         Ok(CatalogChange::CreateOwnedNamespace {
             path,
             if_not_exists,
-            identity: NamespaceIdentity::new(NamespaceOwner::User(principal.id)),
+            identity: NamespaceIdentity::new(NamespaceOwner::User(principal.ownership_subject)),
         })
     }
 
