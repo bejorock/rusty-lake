@@ -1,16 +1,22 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::{external, invalid, storage::validate_scan_scope, storage_options, validate_uri};
+use crate::{
+    external, invalid,
+    storage::{cloud_path, cloud_uri, validate_scan_scope},
+    storage_options, validate_uri, ScopedObjectStore,
+};
 use datafusion::common::Result;
 use lance_sdk::{
-    dataset::WriteParams,
+    dataset::{builder::DatasetBuilder, WriteParams},
     io::{ObjectStoreParams, StorageOptionsAccessor},
+    session::Session,
 };
 
 /// Settings retained by one catalog and its database handles, never a plan.
 pub(crate) struct ScopedStorage {
     pub(super) scope: String,
     options: HashMap<String, String>,
+    explicit: Option<ScopedObjectStore>,
 }
 
 impl ScopedStorage {
@@ -55,7 +61,40 @@ impl ScopedStorage {
         Ok(Self {
             scope: scope.to_owned(),
             options,
+            explicit: None,
         })
+    }
+
+    pub(super) fn with_store(root: &str, scope: &str, store: ScopedObjectStore) -> Result<Self> {
+        validate_scan_scope(scope)?;
+        if root != store.root() {
+            return Err(invalid("Scoped store root does not match catalog root"));
+        }
+        Ok(Self {
+            scope: scope.to_owned(),
+            options: HashMap::new(),
+            explicit: Some(store),
+        })
+    }
+
+    pub(super) fn session(&self) -> Option<Arc<Session>> {
+        self.explicit.as_ref().map(ScopedObjectStore::session)
+    }
+
+    pub(crate) fn configure(&self, builder: DatasetBuilder) -> DatasetBuilder {
+        match self.session() {
+            Some(session) => builder.with_session(session),
+            None => builder.with_storage_options(self.options()),
+        }
+    }
+
+    pub(super) fn write_params(&self, options: WriteOptions) -> Result<WriteParams> {
+        let mut params = options.params_with_storage(self.options())?;
+        if let Some(session) = self.session() {
+            params.store_params = None;
+            params.session = Some(session);
+        }
+        Ok(params)
     }
 
     pub(super) fn same_location_and_options(&self, other: &Self) -> bool {
@@ -70,7 +109,10 @@ impl ScopedStorage {
                 })
                 .collect()
         }
-        self.scope == other.scope && location(self) == location(other)
+        self.scope == other.scope
+            && self.explicit.is_none()
+            && other.explicit.is_none()
+            && location(self) == location(other)
     }
 
     pub(super) fn options(&self) -> HashMap<String, String> {
@@ -78,7 +120,7 @@ impl ScopedStorage {
     }
 
     pub(super) async fn reserve_stage(root: &str, uri: &str) -> Result<()> {
-        if !root.starts_with("s3://") {
+        if !cloud_uri(root) {
             // Atomic mkdir rejects an existing location, including symlinks.
             tokio::fs::create_dir(local_path(uri)?)
                 .await
@@ -88,14 +130,19 @@ impl ScopedStorage {
     }
 
     pub(crate) async fn check_location(root: &str, uri: &str) -> Result<()> {
-        validate_uri(uri)?;
-        let inside = if root.starts_with("s3://") {
+        let inside = if root.starts_with("gs://") {
+            cloud_path(uri)?;
+            uri.strip_prefix(root)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+        } else if root.starts_with("s3://") {
+            validate_uri(uri)?;
             s3_path(uri)?
                 .strip_prefix(s3_path(root)?)
                 .is_some_and(|suffix| suffix.starts_with('/'))
-        } else if uri.starts_with("s3://") {
+        } else if cloud_uri(uri) {
             false
         } else {
+            validate_uri(uri)?;
             let root = tokio::fs::canonicalize(local_path(root)?)
                 .await
                 .map_err(external)?;

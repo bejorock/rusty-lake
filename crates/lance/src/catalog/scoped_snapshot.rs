@@ -105,8 +105,8 @@ impl LanceCatalog {
             .ok_or_else(|| invalid("Expected scoped catalog"))?;
         let uri = format!("{}/__manifest", self.root().trim_end_matches('/'));
         ScopedStorage::check_location(self.root(), &uri).await?;
-        let ds = DatasetBuilder::from_uri(&uri)
-            .with_storage_options(storage.options())
+        let ds = storage
+            .configure(DatasetBuilder::from_uri(&uri))
             .load()
             .await
             .map_err(external)?;
@@ -362,7 +362,7 @@ impl ScopedCatalogSnapshot {
             creation_transaction: self.generation.clone(),
         };
         ScopedStorage::check_location(self.catalog.root(), &intent.uri).await?;
-        change_rows(&intent, change, storage.options(), true, expected_owner).await?;
+        change_rows(&intent, change, Some(storage), expected_owner).await?;
         Ok(intent)
     }
 
@@ -932,7 +932,7 @@ impl ScopedCatalogSnapshot {
             .ok_or_else(|| invalid("Expected scoped catalog"))?;
         crate::maintenance::prepare_cleanup_dataset(
             &dataset,
-            Some((self.catalog.root().to_owned(), storage.options())),
+            Some((self.catalog.root().to_owned(), storage.clone())),
         )
         .await
     }

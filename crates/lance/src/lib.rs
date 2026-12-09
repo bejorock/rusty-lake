@@ -51,7 +51,7 @@ pub use recovery::{
     WriteResolution,
 };
 pub use scan::LanceScan;
-pub use storage::{storage_options, ScanStorage, ScanStorageResolver};
+pub use storage::{storage_options, ScanStorage, ScanStorageResolver, ScopedObjectStore};
 pub use unified_provider::LanceProvider;
 pub use vector::{register_vector, VectorTable};
 
@@ -81,7 +81,11 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     fn validate(&self) -> Result<()> {
-        validate_uri(&self.uri)?;
+        if self.uri.starts_with("gs://") {
+            storage::cloud_path(&self.uri)?;
+        } else {
+            validate_uri(&self.uri)?;
+        }
         if self.version == 0 {
             return Err(invalid("Lance snapshot version must be positive"));
         }
@@ -95,6 +99,13 @@ impl Snapshot {
             return Err(invalid("Duplicate Lance fragment IDs"));
         }
         Ok(())
+    }
+
+    fn validate_scope(&self, scope: Option<&str>) -> Result<()> {
+        match scope {
+            Some(scope) => storage::validate_scan_scope(scope),
+            None => validate_uri(&self.uri),
+        }
     }
 }
 

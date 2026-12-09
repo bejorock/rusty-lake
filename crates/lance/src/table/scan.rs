@@ -32,9 +32,7 @@ impl LanceScan {
         scan_scope: Option<String>,
     ) -> Result<Self> {
         snapshot.validate()?;
-        if let Some(scope) = &scan_scope {
-            crate::storage::validate_scan_scope(scope)?;
-        }
+        snapshot.validate_scope(scan_scope.as_deref())?;
         let schema = match &projection {
             Some(indices) => snapshot.schema.project(indices)?,
             None => snapshot.schema.clone(),

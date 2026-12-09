@@ -4,6 +4,7 @@
 #[path = "cleanup_test_hooks.rs"]
 mod cleanup_test_hooks;
 
+use crate::catalog::options::ScopedStorage;
 use crate::{external, storage_options, LanceTable};
 use datafusion::common::Result;
 use lance_sdk::{
@@ -14,14 +15,14 @@ use lance_sdk::{
     Dataset,
 };
 use serde::Serialize;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Identity pinned once, then reused for preview and execution.
 pub struct CleanupTarget {
     uri: String,
     version: u64,
     creation_transaction: String,
-    scoped: Option<(String, std::collections::HashMap<String, String>)>,
+    scoped: Option<(String, Arc<ScopedStorage>)>,
 }
 
 impl CleanupTarget {
@@ -62,7 +63,7 @@ pub async fn prepare_cleanup(table: &LanceTable) -> Result<CleanupTarget> {
 
 pub(crate) async fn prepare_cleanup_dataset(
     ds: &Dataset,
-    scoped: Option<(String, std::collections::HashMap<String, String>)>,
+    scoped: Option<(String, Arc<ScopedStorage>)>,
 ) -> Result<CleanupTarget> {
     let creation_transaction = ds
         .read_transaction_by_version(1)
@@ -165,19 +166,15 @@ pub async fn cleanup_table(
             "Scoped cleanup execution requires an offline ownership and reference proof",
         ));
     }
-    if let Some((root, _)) = &target.scoped {
-        crate::catalog::options::ScopedStorage::check_location(root, &target.uri).await?;
-    }
-    let options = target
-        .scoped
-        .as_ref()
-        .map(|(_, options)| options.clone())
-        .unwrap_or_else(storage_options);
-    let ds = DatasetBuilder::from_uri(&target.uri)
-        .with_storage_options(options)
-        .load()
-        .await
-        .map_err(external)?;
+    let builder = DatasetBuilder::from_uri(&target.uri);
+    let builder = match &target.scoped {
+        Some((root, storage)) => {
+            ScopedStorage::check_location(root, &target.uri).await?;
+            storage.configure(builder)
+        }
+        None => builder.with_storage_options(storage_options()),
+    };
+    let ds = builder.load().await.map_err(external)?;
     if target.scoped.is_some() && !ds.manifest().base_paths.is_empty() {
         return Err(crate::invalid(
             "Scoped cleanup does not support external base paths",

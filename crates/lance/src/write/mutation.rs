@@ -1,11 +1,7 @@
 //! Single-coordinator mutations executed as DataFusion physical plans on workers.
 //! A fixed next-version slot prevents duplicate task retries or rebasing onto
 //! a concurrent commit. Conflicts fail rather than overwrite.
-use crate::{
-    external, invalid,
-    storage::{validate_scan_scope, ScanStorageHook},
-    storage_options, Snapshot,
-};
+use crate::{external, invalid, storage::ScanStorageHook, storage_options, Snapshot};
 use async_trait::async_trait;
 use datafusion::{
     arrow::{
@@ -187,9 +183,7 @@ impl LanceMutation {
         scope: Option<String>,
         storage: Option<ScanStorageHook>,
     ) -> Result<Self> {
-        if let Some(scope) = &scope {
-            validate_scan_scope(scope)?;
-        }
+        self.snapshot.validate_scope(scope.as_deref())?;
         match (&self.kind, &scope) {
             (MutationKind::Delete(_), Some(_)) | (MutationKind::ScopedDelete(_), None) => {
                 return Err(invalid("DELETE requires matching storage scope"));
@@ -295,7 +289,7 @@ impl ExecutionPlan for LanceMutation {
                 }
                 Ok(())
             };
-            let inner: Arc<dyn CommitHandler> = if snapshot.uri.starts_with("s3://") { Arc::new(ConditionalPutCommitHandler) } else { Arc::new(RenameCommitHandler) };
+            let inner: Arc<dyn CommitHandler> = if crate::storage::cloud_uri(&snapshot.uri) { Arc::new(ConditionalPutCommitHandler) } else { Arc::new(RenameCommitHandler) };
             #[cfg(feature = "recovery-test-hooks")]
             let inner = crate::recovery_test_hooks::wrap(inner, &snapshot.uri);
             let handler = Arc::new(FixedVersionCommit { expected: snapshot.version + 1, inner });

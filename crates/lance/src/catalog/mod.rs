@@ -18,16 +18,18 @@ pub use views::{view_definitions, ViewDefinition, ViewPath};
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use crate::{external, invalid, storage_options, validate_uri};
+use crate::{external, invalid, storage_options, validate_uri, ScopedObjectStore};
 use datafusion::common::Result;
 use lance_namespace::{
     models::{CreateNamespaceRequest, ListNamespacesRequest},
     LanceNamespace,
 };
-use lance_namespace_impls::ConnectBuilder;
+use lance_namespace_impls::{dir::DirectoryNamespaceBuilder, ConnectBuilder};
 
 #[cfg(test)]
 mod credential_refresh_tests;
+#[cfg(test)]
+mod explicit_store_tests;
 #[cfg(test)]
 mod scoped_owner_tests;
 
@@ -84,6 +86,33 @@ impl LanceCatalog {
     ) -> Result<(Arc<Self>, ScopedCatalogSnapshot)> {
         validate_uri(root)?;
         let storage = options::ScopedStorage::new(root, scope, storage_options)?;
+        Self::open_existing(root, storage).await
+    }
+
+    /// Initialize a scoped catalog using only the supplied object store.
+    pub async fn open_scoped_with_store(
+        root: &str,
+        scope: &str,
+        store: ScopedObjectStore,
+    ) -> Result<Self> {
+        let storage = options::ScopedStorage::with_store(root, scope, store)?;
+        Self::open_catalog(root, Some(Arc::new(storage))).await
+    }
+
+    /// Read a scoped catalog through the supplied store without initializing it.
+    pub async fn open_existing_scoped_with_store(
+        root: &str,
+        scope: &str,
+        store: ScopedObjectStore,
+    ) -> Result<(Arc<Self>, ScopedCatalogSnapshot)> {
+        let storage = options::ScopedStorage::with_store(root, scope, store)?;
+        Self::open_existing(root, storage).await
+    }
+
+    async fn open_existing(
+        root: &str,
+        storage: options::ScopedStorage,
+    ) -> Result<(Arc<Self>, ScopedCatalogSnapshot)> {
         let catalog = Arc::new(Self::connect_catalog(root, Some(Arc::new(storage))).await?);
         let snapshot = catalog.scoped_snapshot().await?;
         Ok((catalog, snapshot))
@@ -103,18 +132,31 @@ impl LanceCatalog {
         root: &str,
         storage: Option<Arc<options::ScopedStorage>>,
     ) -> Result<Self> {
-        validate_uri(root)?;
-        let mut builder = ConnectBuilder::new("dir")
-            .property("root", root)
-            .property("dir_listing_enabled", "false");
-        let options = storage
-            .as_ref()
-            .map_or_else(storage_options, |scoped| scoped.options());
-        for (key, value) in options {
-            builder = builder.property(format!("storage.{key}"), value);
-        }
+        let session = storage.as_deref().and_then(options::ScopedStorage::session);
+        let namespace: Arc<dyn LanceNamespace> = if let Some(session) = session {
+            Arc::new(
+                DirectoryNamespaceBuilder::new(root)
+                    .dir_listing_enabled(false)
+                    .session(session)
+                    .build()
+                    .await
+                    .map_err(external)?,
+            )
+        } else {
+            validate_uri(root)?;
+            let mut builder = ConnectBuilder::new("dir")
+                .property("root", root)
+                .property("dir_listing_enabled", "false");
+            let options = storage
+                .as_ref()
+                .map_or_else(storage_options, |scoped| scoped.options());
+            for (key, value) in options {
+                builder = builder.property(format!("storage.{key}"), value);
+            }
+            builder.connect().await.map_err(external)?
+        };
         let catalog = Self {
-            namespace: builder.connect().await.map_err(external)?,
+            namespace,
             database: DATABASE.to_owned(),
             root: root.to_owned(),
             storage,

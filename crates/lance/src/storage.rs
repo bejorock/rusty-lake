@@ -4,10 +4,20 @@ use datafusion::common::Result;
 use lance_sdk::dataset::builder::DatasetBuilder;
 use object_store::aws::AwsCredentialProvider;
 
+mod explicit;
+pub(crate) use explicit::cloud_path;
+pub use explicit::ScopedObjectStore;
+
+pub(crate) fn cloud_uri(uri: &str) -> bool {
+    uri.starts_with("s3://") || uri.starts_with("gs://")
+}
+
 /// Worker-local configuration for an authorized dataset read or mutation. This
 /// value is never serialized or formatted as part of a query plan.
 pub enum ScanStorage {
     Local,
+    /// Storage with an explicit client and private session, never loaded from the environment.
+    Explicit(ScopedObjectStore),
     S3 {
         /// Object-store options such as endpoint and region. Use a credential
         /// provider, not storage options, for access keys and tokens.
@@ -147,13 +157,15 @@ impl ScanStorageHook {
 
 impl ScanStorage {
     pub(crate) fn configure(&self, builder: DatasetBuilder, uri: &str) -> Option<DatasetBuilder> {
-        let is_s3 = uri.starts_with("s3://");
         match self {
-            Self::Local if !is_s3 => Some(builder),
+            Self::Local if !cloud_uri(uri) && crate::validate_uri(uri).is_ok() => Some(builder),
+            Self::Explicit(store) if store.permits(uri) && uri != store.root() => {
+                Some(builder.with_session(store.session()))
+            }
             Self::S3 {
                 options,
                 credentials,
-            } if is_s3 => Some(
+            } if uri.starts_with("s3://") => Some(
                 builder
                     .with_storage_options(options.clone())
                     .with_aws_credentials_provider(credentials.clone()),

@@ -159,10 +159,10 @@ impl CatalogChange {
 pub(super) async fn change_rows(
     intent: &WriteIntent,
     change: &CatalogChange,
-    storage: std::collections::HashMap<String, String>,
-    scoped: bool,
+    storage: Option<&super::options::ScopedStorage>,
     expected_owner: Option<NamespaceIdentity>,
 ) -> Result<Changes> {
+    let scoped = storage.is_some();
     match (scoped, change, expected_owner) {
         (true, _, Some(expected)) if change.scoped_owned_change(expected).is_some() => {}
         (
@@ -184,12 +184,12 @@ pub(super) async fn change_rows(
     if intent.kind != WriteKind::Catalog {
         return Err(invalid("Expected catalog write intent"));
     }
-    let ds = DatasetBuilder::from_uri(&intent.uri)
-        .with_version(intent.read_version)
-        .with_storage_options(storage)
-        .load()
-        .await
-        .map_err(external)?;
+    let builder = DatasetBuilder::from_uri(&intent.uri).with_version(intent.read_version);
+    let builder = match storage {
+        Some(storage) => storage.configure(builder),
+        None => builder.with_storage_options(crate::storage_options()),
+    };
+    let ds = builder.load().await.map_err(external)?;
     if scoped
         && (!ds.manifest().base_paths.is_empty()
             || crate::recovery::creation_transaction(&ds).await? != intent.creation_transaction)

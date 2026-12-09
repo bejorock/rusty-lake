@@ -165,7 +165,7 @@ pub(super) async fn execute(
         };
     }
     let inner = handler.unwrap_or_else(|| {
-        if intent.uri.starts_with("s3://") {
+        if crate::storage::cloud_uri(&intent.uri) {
             Arc::new(ConditionalPutCommitHandler)
         } else {
             Arc::new(RenameCommitHandler)

@@ -110,9 +110,7 @@ impl VectorTable {
     }
     pub(crate) fn validate(&self) -> Result<()> {
         self.snapshot.validate()?;
-        if let Some(scope) = &self.scan_scope {
-            crate::storage::validate_scan_scope(scope)?;
-        }
+        self.snapshot.validate_scope(self.scan_scope.as_deref())?;
         self.filter_expr()?;
         if self.nprobes.is_some_and(|n| !(1..=65_536).contains(&n)) {
             return Err(invalid("ANN nprobes must be from 1 to 65536"));

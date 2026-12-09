@@ -49,9 +49,7 @@ pub async fn prepare_catalog_write(root: &str) -> Result<WriteIntent> {
 }
 
 pub async fn validate_catalog_change(intent: &WriteIntent, change: &CatalogChange) -> Result<()> {
-    change_rows(intent, change, storage_options(), false, None)
-        .await
-        .map(|_| ())
+    change_rows(intent, change, None, None).await.map(|_| ())
 }
 
 pub async fn publish_catalog_change(
@@ -131,24 +129,23 @@ async fn publish(
         (None, _, _, None) => None,
         _ => return Err(invalid("Expected supported scoped catalog operation")),
     };
-    let storage = || -> Result<_> {
-        match catalog {
-            Some(catalog) => Ok(catalog
-                .storage
-                .as_ref()
-                .ok_or_else(|| invalid("Expected scoped catalog"))?
-                .options()),
-            None => Ok(storage_options()),
-        }
+    let storage = catalog
+        .map(|c| {
+            c.storage
+                .as_deref()
+                .ok_or_else(|| invalid("Expected scoped catalog"))
+        })
+        .transpose()?;
+    let configure = |builder: DatasetBuilder| match storage {
+        Some(storage) => storage.configure(builder),
+        None => builder.with_storage_options(storage_options()),
     };
     let resolve = || async {
-        let Some((catalog, (operation, path))) = catalog.zip(scoped_operation) else {
+        let Some(((catalog, storage), (operation, path))) =
+            catalog.zip(storage).zip(scoped_operation)
+        else {
             return crate::resolve_write(intent).await;
         };
-        let storage = catalog
-            .storage
-            .as_ref()
-            .ok_or_else(|| invalid("Expected scoped catalog"))?;
         let ds = catalog.load_scoped_dataset(&intent.uri, storage).await?;
         Ok(resolve_scoped_catalog(&ds, intent, operation, path)
             .await?
@@ -162,8 +159,7 @@ async fn publish(
     if intent.kind != WriteKind::Catalog {
         return Err(invalid("Expected catalog write intent"));
     }
-    let latest = DatasetBuilder::from_uri(&intent.uri)
-        .with_storage_options(storage()?)
+    let latest = configure(DatasetBuilder::from_uri(&intent.uri))
         .load()
         .await
         .map_err(external)?;
@@ -180,14 +176,8 @@ async fn publish(
     {
         return Err(invalid("Catalog generation changed"));
     }
-    let (batch, mut additions, keep, stage, updates, root_update) = change_rows(
-        intent,
-        change,
-        storage()?,
-        catalog.is_some(),
-        expected_owner,
-    )
-    .await?;
+    let (batch, mut additions, keep, stage, updates, root_update) =
+        change_rows(intent, change, storage, expected_owner).await?;
     let mut count = 0;
     if stage {
         let root = intent
@@ -210,10 +200,14 @@ async fn publish(
             }
             ScopedStorage::reserve_stage(catalog.root(), &uri).await?;
         }
+        let params = match storage {
+            Some(storage) => storage.write_params(options)?,
+            None => options.params()?,
+        };
         let ds = Dataset::write(
             reader.ok_or_else(|| invalid("Create requires Arrow data/schema"))?,
             &uri,
-            Some(options.params_with_storage(storage()?)?),
+            Some(params),
         )
         .await
         .map_err(external)?;
@@ -276,7 +270,7 @@ async fn publish(
         all.push(RecordBatch::try_new(batch.schema(), columns).map_err(external)?);
     }
     let inner: Arc<dyn lance_table::io::commit::CommitHandler> = inner.unwrap_or_else(|| {
-        if intent.uri.starts_with("s3://") {
+        if crate::storage::cloud_uri(&intent.uri) {
             Arc::new(lance_table::io::commit::ConditionalPutCommitHandler)
         } else {
             Arc::new(lance_table::io::commit::RenameCommitHandler)
@@ -287,9 +281,7 @@ async fn publish(
         inner,
     });
     let ds = Arc::new(
-        DatasetBuilder::from_uri(&intent.uri)
-            .with_version(intent.read_version)
-            .with_storage_options(storage()?)
+        configure(DatasetBuilder::from_uri(&intent.uri).with_version(intent.read_version))
             .with_commit_handler(handler.clone())
             .load()
             .await

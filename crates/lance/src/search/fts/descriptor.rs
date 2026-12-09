@@ -177,8 +177,9 @@ impl FtsTable {
     }
 
     fn validate_read_scope(&self, scope: Option<&str>) -> Result<()> {
+        self.snapshot.validate_scope(scope)?;
         match scope {
-            Some(scope) if self.supports_read_scope() => crate::storage::validate_scan_scope(scope),
+            Some(_) if self.supports_read_scope() => Ok(()),
             None if self.scoped_index_kind().is_none()
                 && !matches!(
                     self.operation,
@@ -193,7 +194,7 @@ impl FtsTable {
 
     pub(crate) fn with_index_scope(mut self, scope: String) -> Result<Self> {
         self.index_intent()?;
-        crate::storage::validate_scan_scope(&scope)?;
+        self.snapshot.validate_scope(Some(&scope))?;
         self.scan_scope = Some(scope);
         Ok(self)
     }
@@ -413,7 +414,7 @@ impl FtsTable {
                 .scan_scope
                 .as_deref()
                 .ok_or_else(|| invalid("FTS operation and storage binding do not match"))?;
-            crate::storage::validate_scan_scope(scope)
+            self.snapshot.validate_scope(Some(scope))
         } else {
             self.validate_read_scope(self.scan_scope.as_deref())
         }

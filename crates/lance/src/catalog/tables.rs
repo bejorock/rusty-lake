@@ -87,8 +87,8 @@ impl LanceCatalog {
         storage: &options::ScopedStorage,
     ) -> Result<Dataset> {
         options::ScopedStorage::check_location(self.root(), location).await?;
-        let dataset = DatasetBuilder::from_uri(location)
-            .with_storage_options(storage.options())
+        let dataset = storage
+            .configure(DatasetBuilder::from_uri(location))
             .load()
             .await
             .map_err(external)?;
@@ -146,7 +146,7 @@ impl LanceCatalog {
         validate_schema(schema)?;
         validate_name(name)?;
         let params = match &self.storage {
-            Some(storage) => options.params_with_storage(storage.options())?,
+            Some(storage) => storage.write_params(options)?,
             None => options.params()?,
         };
         if !self.schema_names().await?.iter().any(|name| name == schema) {

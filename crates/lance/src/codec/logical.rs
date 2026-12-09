@@ -109,10 +109,8 @@ impl LogicalExtensionCodec for LogicalCodec {
                     .fallback
                     .try_decode_table_provider(buf, table_ref, schema, ctx);
             };
-        if let Some(scope) = &scan_scope {
-            crate::storage::validate_scan_scope(scope)?;
-        }
         snapshot.validate()?;
+        snapshot.validate_scope(scan_scope.as_deref())?;
         if snapshot.append_creation.is_some() != guarded {
             return Err(invalid("Invalid guarded append provider"));
         }
@@ -179,6 +177,7 @@ fn encode_fts(table: &crate::FtsTable, buf: &mut Vec<u8>) -> Result<()> {
 }
 
 fn encode_table(table: &LanceTable, buf: &mut Vec<u8>) -> Result<()> {
+    table.snapshot.validate_scope(table.scan_scope.as_deref())?;
     if let Some(delete) = &table.scoped_delete {
         delete.validate(&table.snapshot)?;
         let scope = table
