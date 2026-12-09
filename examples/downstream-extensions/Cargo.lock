@@ -3786,6 +3786,7 @@ dependencies = [
  "futures",
  "lance 14.0.3",
  "lance-index",
+ "lance-io",
  "lance-namespace",
  "lance-namespace-impls",
  "lance-table",
@@ -3794,6 +3795,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "url",
  "uuid",
 ]
 
