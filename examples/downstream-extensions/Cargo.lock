@@ -1574,6 +1574,7 @@ dependencies = [
  "tokio-postgres",
  "tonic",
  "tower",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -5632,13 +5633,18 @@ name = "query-runtime"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "ballista-core",
  "ballista-executor",
  "ballista-scheduler",
  "datafusion",
  "datafusion-proto",
+ "futures",
  "lance 0.1.1",
+ "object_store 0.13.2",
  "rusty-lake-embedding",
+ "url",
+ "uuid",
 ]
 
 [[package]]
