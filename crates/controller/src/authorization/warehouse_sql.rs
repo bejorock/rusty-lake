@@ -44,6 +44,17 @@ pub trait WarehouseAccessAdmin: Send + Sync + 'static {
             "Warehouse DELETE grants are not enabled",
         ))
     }
+
+    /// Persist a bucket/prefix read grant. Require current admission and a
+    /// dedicated host-authorized grant administrator in the same transaction.
+    /// This does not configure a bucket or modify object-store policy.
+    async fn apply_storage_read_grant(
+        &self,
+        _context: WarehouseAccessContext,
+        _grant: crate::StorageReadGrant,
+    ) -> Result<(), Status> {
+        Err(Status::unimplemented("Storage read grants are not enabled"))
+    }
 }
 
 /// The immutable session binding and ownership snapshot of a warehouse update.
@@ -200,6 +211,7 @@ pub(crate) enum WarehouseAccessUpdate {
     RoleOrRead(WarehouseAccessCommand),
     InsertGrant(WarehouseInsertGrant),
     DeleteGrant(WarehouseDeleteGrant),
+    StorageReadGrant(crate::StorageReadGrant),
 }
 
 pub(crate) fn parse(

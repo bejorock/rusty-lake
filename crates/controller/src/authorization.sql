@@ -31,3 +31,9 @@ CREATE TABLE IF NOT EXISTS erica_access.relation_grants (
     UNIQUE (relation_id, user_id, privilege),
     UNIQUE (relation_id, role_id, privilege)
 );
+CREATE TABLE IF NOT EXISTS erica_access.role_storage_read_grants (
+    role_id uuid NOT NULL REFERENCES erica_access.roles(id) ON DELETE CASCADE,
+    bucket text NOT NULL CHECK (length(bucket) BETWEEN 3 AND 63),
+    key_prefix text NOT NULL CHECK (length(key_prefix) <= 1024 AND (key_prefix = '' OR right(key_prefix, 1) = '/')),
+    PRIMARY KEY (role_id, bucket, key_prefix)
+);

@@ -1589,6 +1589,7 @@ dependencies = [
  "tokio-postgres",
  "tonic",
  "tower",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -5667,13 +5668,17 @@ dependencies = [
  "ballista-scheduler",
  "datafusion",
  "datafusion-proto",
+ "futures",
  "lance 0.1.1",
  "lance 14.0.3",
  "lance-index",
+ "object_store 0.13.2",
  "object_store 0.14.2",
  "rusty-lake-embedding",
  "tempfile",
  "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -6604,6 +6609,7 @@ dependencies = [
  "anyhow",
  "clap",
  "controller",
+ "query-runtime",
  "serde_json",
  "tokio",
  "tracing-subscriber",

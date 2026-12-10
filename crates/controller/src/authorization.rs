@@ -3,6 +3,7 @@ mod command;
 pub(crate) mod inventory;
 mod policy;
 mod read_policy;
+pub(crate) mod storage;
 mod store;
 pub(crate) mod warehouse_sql;
 

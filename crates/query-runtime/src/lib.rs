@@ -2,12 +2,18 @@
 //! binaries supply the same execution bundle to their frontend and workers.
 mod codec;
 mod extensions;
+mod file_scan;
+mod stock_files;
+mod storage_path;
 
 pub use ballista_executor::{
     config::Config as ExecutorArgs, executor_process::ExecutorProcessConfig,
 };
 pub use ballista_scheduler::config::{Config as SchedulerArgs, SchedulerConfig};
 pub use extensions::{ConnectorCodec, ExecutionExtensions};
+pub use file_scan::{with_file_scans, FileFormat, FileScan, FileScanResolver, S3FileStore};
+pub use stock_files::{stock_execution_from_env, stock_file_reads_from_env};
+pub use storage_path::{InvalidStoragePath, StorageObject, StoragePrefix};
 pub use lance::{MaintenanceKind, ScanStorage, ScanStorageResolver};
 pub use rusty_lake_embedding::{
     provider::{EmbeddingProfile, EmbeddingProvider},

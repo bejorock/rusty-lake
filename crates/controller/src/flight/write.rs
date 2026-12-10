@@ -42,18 +42,19 @@ impl SqlService {
                 return Ok(ResultPlan::ShowWriteOperations);
             }
             let (ctx, snapshot, scope) = self.warehouse_session(caller, true).await?;
-            let statement = crate::catalog::names::statement(&ctx, sql)
+            let mut statement = crate::catalog::names::statement(&ctx, sql)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             self.register_warehouse_views(&ctx, &snapshot, &scope, Some(&statement))
                 .await?;
             self.register_warehouse_search(&ctx, &scope, &statement)
                 .await?;
+            let files = self.register_file_reads(&ctx, caller, &mut statement).await?;
             return Ok(ResultPlan::Query(Box::new(
                 crate::configuration::read_statement(&ctx, statement)
                     .await
                     .map_err(|e| Status::invalid_argument(e.to_string()))?,
             ))
-            .protect(self.read_admission(Some(scope), false, Default::default())));
+            .protect(self.query_read_admission(Some(scope), false, Default::default(), files)));
         }
         let _catalog = self.namespace_gate.read().await;
         let (ctx, scope) = if self.namespace_preview {
@@ -76,12 +77,18 @@ impl SqlService {
             .register_read_embedding(&ctx)
             .map_err(internal)?;
         self.app.extensions.configure_read_optimizer(&ctx);
+        let (query, files) = if self.app.extensions.file_reads().is_some() {
+            let mut statement = crate::catalog::names::statement(&ctx, sql)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let files = self.register_file_reads(&ctx, caller, &mut statement).await?;
+            (crate::configuration::read_statement(&ctx, statement).await, files)
+        } else {
+            (crate::configuration::read_query(&ctx, sql).await, None)
+        };
         Ok(ResultPlan::Query(Box::new(
-            crate::configuration::read_query(&ctx, sql)
-                .await
-                .map_err(|e| Status::invalid_argument(e.to_string()))?,
+            query.map_err(|e| Status::invalid_argument(e.to_string()))?,
         ))
-        .protect(self.read_admission(scope, true, revisions)))
+        .protect(self.query_read_admission(scope, true, revisions, files)))
     }
 
     pub(super) async fn update_plan(&self, sql: &str) -> Result<(), Status> {
@@ -153,6 +160,11 @@ impl SqlService {
             transaction_id: None,
         };
         let scoped = self.app.is_scoped();
+        if caller.catalog_free.is_none() && self.app.extensions.file_reads().is_some() {
+            if let Some(grant) = crate::authorization::storage::parse(sql)? {
+                return self.update_storage_read(caller, grant, request_id.as_deref()).await;
+            }
+        }
         let recovery = if scoped && caller.catalog_free.is_none() {
             write_recovery::parse(&command.query)?
         } else {

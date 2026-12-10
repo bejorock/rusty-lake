@@ -85,15 +85,15 @@ pub(crate) enum Change {
     },
 }
 
-fn word(token: &Token, value: &str) -> bool {
+pub(super) fn word(token: &Token, value: &str) -> bool {
     matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(value))
 }
 
-fn invalid() -> Status {
+pub(super) fn invalid() -> Status {
     Status::invalid_argument("Invalid role or resource authorization command")
 }
 
-fn expect(p: &mut Parser<'_>, value: &str) -> Result<(), Status> {
+pub(super) fn expect(p: &mut Parser<'_>, value: &str) -> Result<(), Status> {
     if word(&p.next_token().token, value) {
         Ok(())
     } else {
@@ -101,7 +101,7 @@ fn expect(p: &mut Parser<'_>, value: &str) -> Result<(), Status> {
     }
 }
 
-fn name(p: &mut Parser<'_>) -> Result<String, Status> {
+pub(super) fn name(p: &mut Parser<'_>) -> Result<String, Status> {
     let id = p.parse_identifier().map_err(|_| invalid())?;
     let name = match id.quote_style {
         None => id.value.to_ascii_lowercase(),
@@ -201,7 +201,7 @@ pub(crate) fn owner_statement(
     }
 }
 
-fn finish(p: &mut Parser<'_>) -> Result<(), Status> {
+pub(super) fn finish(p: &mut Parser<'_>) -> Result<(), Status> {
     let _ = p.consume_token(&Token::SemiColon);
     if p.peek_token().token != Token::EOF {
         return Err(invalid());

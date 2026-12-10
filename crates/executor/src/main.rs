@@ -1,5 +1,5 @@
 use clap::Parser;
-use query_runtime::{start_executor, ExecutionExtensions, ExecutorArgs};
+use query_runtime::{start_executor, stock_execution_from_env, ExecutorArgs};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -8,7 +8,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     start_executor(
         ExecutorArgs::parse().try_into()?,
-        ExecutionExtensions::default(),
+        stock_execution_from_env()?,
     )
     .await
 }

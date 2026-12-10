@@ -133,6 +133,7 @@ pub struct ScopedReadConfig {
     catalog_free_sql: Option<Arc<dyn crate::CatalogFreeSql>>,
     warehouse_access_admin: Option<Arc<dyn crate::WarehouseAccessAdmin>>,
     warehouse_grants: WarehouseGrantOptions,
+    file_reads: Option<Arc<dyn query_runtime::FileScanResolver>>,
     login: ScopedLogin,
     pub tls: FrontendTls,
     pub scheduler: String,
@@ -201,6 +202,7 @@ impl ScopedReadConfig {
             catalog_free_sql: None,
             warehouse_access_admin: None,
             warehouse_grants: WarehouseGrantOptions::default(),
+            file_reads: None,
             login,
             tls,
             scheduler: defaults.scheduler,
@@ -438,6 +440,14 @@ impl ScopedReadConfig {
         self
     }
 
+    /// Enable exact-file reads for sessions with a host-bound storage scope
+    /// and explicit current role grants. Without an access administration
+    /// handler, the host must manage grants outside this interface.
+    pub fn with_file_reads(mut self, resolver: Arc<dyn query_runtime::FileScanResolver>) -> Self {
+        self.file_reads = Some(resolver);
+        self
+    }
+
     /// Also dispatch GRANT and REVOKE INSERT on one native table to or from
     /// an ordinary role. Requires a warehouse access admin that implements
     /// `WarehouseAccessAdmin::apply_insert_grant`. Does not enable data writes.
@@ -626,12 +636,16 @@ impl FrontendServer {
                 Auth::scoped_with_identity(limits, provider, warehouses, config.catalog_free_sql)?
             }
         });
+        let mut extensions = QueryExtensions::default().with_execution(execution);
+        if let Some(resolver) = config.file_reads {
+            extensions = extensions.with_file_reads(resolver);
+        }
         let app = App {
             fixed: None,
             scheduler: config.scheduler,
             max_upload_bytes: config.create_ingest_max_bytes.unwrap_or(0),
             execution_timeout: config.execution_timeout.max(Duration::from_secs(1)),
-            extensions: QueryExtensions::default().with_execution(execution),
+            extensions,
         };
         app.remote_session().await?;
         let mut frontend = Self::bind(server, app, auth, false, config.flight_bind).await?;
@@ -669,6 +683,11 @@ impl FrontendServer {
             extensions.warehouse_read_policy().is_none() || config.namespace_authorization_preview,
             "Warehouse read policies require protected warehouse authorization"
         );
+        ensure!(
+            extensions.file_reads().is_none() || config.namespace_authorization_preview,
+            "File reads require protected warehouse authorization"
+        );
+        extensions.validate_file_reads()?;
         let server = server_builder(config.tls)?;
         let limits = session_limits(
             config.auth_session_ttl_seconds,

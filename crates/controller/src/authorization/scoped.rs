@@ -1,3 +1,4 @@
+use query_runtime::StoragePrefix;
 use uuid::Uuid;
 
 use super::{Principal, Privilege};
@@ -11,6 +12,8 @@ pub struct ScopedReadAccess {
     pub(super) create_root_namespace: bool,
     pub(crate) inspect_write_operations: bool,
     pub(crate) recover_write_operations: bool,
+    pub(crate) file_scope: Option<Uuid>,
+    pub(crate) storage_reads: Vec<StoragePrefix>,
 }
 
 impl ScopedReadAccess {
@@ -28,7 +31,23 @@ impl ScopedReadAccess {
             create_root_namespace: false,
             inspect_write_operations: false,
             recover_write_operations: false,
+            file_scope: None,
+            storage_reads: Vec::new(),
         }
+    }
+
+    /// Bind admitted file scans to an opaque, non-nil storage scope supplied
+    /// by the host (not by SQL). Include the same scope on each live recheck.
+    pub fn with_file_scope(mut self, scope: Uuid) -> Self {
+        self.file_scope = Some(scope);
+        self
+    }
+
+    /// Include a current read grant derived from this caller's warehouse roles.
+    /// Without an explicit grant, even a warehouse administrator cannot read files.
+    pub fn with_storage_read(mut self, prefix: StoragePrefix) -> Self {
+        self.storage_reads.push(prefix);
+        self
     }
 
     /// Set a distinct, non-recycled native user identity for this warehouse admission.

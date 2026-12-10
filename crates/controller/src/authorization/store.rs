@@ -71,7 +71,7 @@ pub(super) async fn principal(
     })
 }
 
-async fn role(tx: &Transaction<'_>, name: &str) -> Result<Uuid, Status> {
+pub(super) async fn role(tx: &Transaction<'_>, name: &str) -> Result<Uuid, Status> {
     ordinary_role(name)?;
     Ok(tx
         .query_opt("SELECT id FROM erica_access.roles WHERE name=$1", &[&name])

@@ -1,5 +1,5 @@
 use clap::Parser;
-use query_runtime::{start_scheduler, ExecutionExtensions, SchedulerArgs};
+use query_runtime::{start_scheduler, stock_execution_from_env, SchedulerArgs};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -8,7 +8,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     start_scheduler(
         SchedulerArgs::parse().try_into()?,
-        ExecutionExtensions::default(),
+        stock_execution_from_env()?,
     )
     .await
 }

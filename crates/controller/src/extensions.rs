@@ -58,6 +58,7 @@ pub struct QueryExtensions {
     execution: ExecutionExtensions,
     embedding: Option<query_runtime::EmbeddingProfile>,
     warehouse_read_policy: Option<Arc<dyn crate::WarehouseReadPolicy>>,
+    file_reads: Option<Arc<dyn query_runtime::FileScanResolver>>,
     read_optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     catalogs: BTreeMap<String, SourceFactory<dyn CatalogProvider>>,
     functions: BTreeMap<String, SourceFactory<dyn TableFunctionImpl>>,
@@ -86,6 +87,26 @@ impl QueryExtensions {
 
     pub(crate) fn warehouse_read_policy(&self) -> Option<&dyn crate::WarehouseReadPolicy> {
         self.warehouse_read_policy.as_deref()
+    }
+
+    /// Enable exact-file table functions for managed, protected Flight SQL
+    /// reads. Install the same file scan router on scheduler and executors.
+    pub fn with_file_reads(mut self, resolver: Arc<dyn query_runtime::FileScanResolver>) -> Self {
+        self.file_reads = Some(resolver);
+        self
+    }
+
+    pub(crate) fn file_reads(&self) -> Option<&Arc<dyn query_runtime::FileScanResolver>> {
+        self.file_reads.as_ref()
+    }
+
+    pub(crate) fn validate_file_reads(&self) -> Result<()> {
+        ensure!(
+            self.file_reads.is_none()
+                || !["read_csv", "read_parquet"].iter().any(|name| self.functions.contains_key(*name)),
+            "File readers conflict with an extension table function"
+        );
+        Ok(())
     }
 
     /// Append a trusted, semantics-preserving rule to the frontend's Flight SQL

@@ -5,7 +5,7 @@ use clap::Parser;
 
 use crate::{args::Args, users};
 use controller::{
-    load_environment, maintenance, FrontendAuth, FrontendConfig, FrontendServer, FrontendTls,
+    load_environment, maintenance, FrontendAuth, FrontendConfig, FrontendServer, FrontendTls, QueryExtensions,
 };
 
 /// Run the OSS command line, including offline operator commands. Unlike the
@@ -50,7 +50,11 @@ pub(crate) async fn run_oss_cli() -> anyhow::Result<()> {
         .zip(args.tls_key)
         .map(|(cert, key)| FrontendTls { cert, key });
     let scheme = if tls.is_some() { "grpc+tls" } else { "grpc" };
-    let server = FrontendServer::start(FrontendConfig {
+    let mut extensions = QueryExtensions::default();
+    if let Some(resolver) = query_runtime::stock_file_reads_from_env()? {
+        extensions = extensions.with_file_reads(resolver);
+    }
+    let server = FrontendServer::start_with_extensions(FrontendConfig {
         catalog_root: root.to_owned(),
         scheduler: args.scheduler,
         flight_bind: args.flight_bind,
@@ -64,7 +68,7 @@ pub(crate) async fn run_oss_cli() -> anyhow::Result<()> {
         auth_session_ttl_seconds: args.auth_session_ttl_seconds,
         auth_max_sessions: args.auth_max_sessions,
         auth_max_password_checks: args.auth_max_password_checks,
-    })
+    }, extensions)
     .await?;
     eprintln!(
         "Arrow Flight SQL available at {scheme}://{}",

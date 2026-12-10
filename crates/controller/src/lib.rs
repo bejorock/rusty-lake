@@ -20,6 +20,7 @@ pub mod users;
 mod warehouse;
 
 pub use auth::{IdentityProvider, VerifiedIdentity, VersionedIdentityProvider};
+pub use authorization::storage::StorageReadGrant;
 pub use authorization::warehouse_sql::{
     WarehouseAccessAdmin, WarehouseAccessCommand, WarehouseAccessContext, WarehouseDeleteGrant,
     WarehouseInsertGrant, WarehouseReadGrant, WarehouseReadPrivilege,

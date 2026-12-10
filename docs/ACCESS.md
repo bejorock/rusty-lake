@@ -117,3 +117,20 @@ The app can now query `reports.events` but cannot insert or delete rows. `USAGE`
 Verify the setup as `reporting_app`, not just as the administrator: check that `SELECT * FROM reports.events` succeeds, `INSERT INTO reports.events VALUES (1, 'test')` is denied, and discovery contains only visible objects. To grant writes, the owner can grant `INSERT` or `DELETE` on the table; the current implementation also requires `SELECT` on the target. Revoke a role membership with `REVOKE ROLE readers FROM USER reporting_app`, or revoke an object privilege from the original grantee. Access is additive: revoking one grant does not remove access still provided by another role, a direct grant, or ownership. Search and maintenance permissions are described in [Search](SEARCH.md) and [Operations](OPERATIONS.md).
 
 See the [authorization reference](architecture/NAMESPACE_AUTHORIZATION.md) for ownership transfer and adoption, preview limitations, grants, and offline operator inventory. Prepared queries and unused result tickets are rechecked before use. Built-in SQL embeddings and unfiltered operational system views are not enabled in protected sessions.
+
+### Read Parquet and CSV from object storage
+
+Direct file reads are off by default and require the warehouse authorization preview. Set the same four variables in the trusted environments of the server, scheduler, and every executor: `RUSTY_LAKE_FILE_READ_ENDPOINT`, `RUSTY_LAKE_FILE_READ_REGION`, `RUSTY_LAKE_FILE_READ_ACCESS_KEY_ID`, and `RUSTY_LAKE_FILE_READ_SECRET_ACCESS_KEY`. Set an explicit `--work-dir` on each executor. Use a read-only S3-compatible identity that can get objects only from the intended raw-data locations; do not reuse the catalog's key. The endpoint is set by the operator, never by a query. Use HTTPS outside isolated local development.
+
+A managed administrator can grant or revoke file access for an existing role. Users with the role may query a file only if the storage policy also allows it:
+
+```sql
+GRANT READ ON STORAGE 's3://raw-data/sales/' TO ROLE readers;
+
+SELECT * FROM read_parquet('s3://raw-data/sales/orders.parquet');
+SELECT * FROM read_csv('s3://raw-data/sales/customers.csv');
+
+REVOKE READ ON STORAGE 's3://raw-data/sales/' FROM ROLE readers;
+```
+
+A grant covers the exact bucket and a slash-terminated path (including its subfolders). Use `s3://raw-data/` for the whole bucket. Pass a single, literal object URI with the appropriate extension to each table function; CSV requires a header. No listing, globs, alternate endpoints, catalog-bucket reads, stored views, or writes are supported. Publish to stable object keys and do not overwrite files in use: a query does not snapshot an S3 object. A revoked grant blocks new admissions and invalidates prepared reads and unused tickets that no longer have access; a query already in progress may finish.

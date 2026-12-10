@@ -9,16 +9,21 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 ballista-core.workspace = true
 ballista-executor.workspace = true
 ballista-scheduler.workspace = true
 datafusion.workspace = true
 datafusion-proto.workspace = true
+# DataFusion's object store; Lance uses its own, newer version.
+df-object-store = { package = "object_store", version = "0.13", features = ["aws"] }
+futures.workspace = true
 lance.workspace = true
 rusty-lake-embedding.workspace = true
+url = "2"
+uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 ballista.workspace = true
 lance-index.workspace = true
 lance-sdk.workspace = true

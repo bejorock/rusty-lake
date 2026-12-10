@@ -1,6 +1,6 @@
 use tonic::Status;
 
-use super::{relation_access::ReadScope, SqlService};
+use super::{file_reads::FileAdmission, relation_access::ReadScope, SqlService};
 use crate::{
     auth::Caller,
     extensions::{ResolvedSources, SourceRevisions},
@@ -12,19 +12,7 @@ use crate::{
 pub(super) struct ReadAdmission {
     native: Option<ReadScope>,
     sources: Option<(bool, SourceRevisions)>,
-}
-
-impl ReadAdmission {
-    pub(super) fn new(
-        native: Option<ReadScope>,
-        sources: Option<(bool, SourceRevisions)>,
-    ) -> Option<Self> {
-        if native.is_none() && sources.is_none() {
-            None
-        } else {
-            Some(Self { native, sources })
-        }
-    }
+    files: Option<FileAdmission>,
 }
 
 impl SqlService {
@@ -58,13 +46,22 @@ impl SqlService {
         include_functions: bool,
         revisions: SourceRevisions,
     ) -> Option<ReadAdmission> {
-        ReadAdmission::new(
-            native,
-            self.app
-                .extensions
-                .has_sources()
-                .then_some((include_functions, revisions)),
-        )
+        self.query_read_admission(native, include_functions, revisions, None)
+    }
+
+    pub(super) fn query_read_admission(
+        &self,
+        native: Option<ReadScope>,
+        include_functions: bool,
+        revisions: SourceRevisions,
+        files: Option<FileAdmission>,
+    ) -> Option<ReadAdmission> {
+        let sources = self.app.extensions.has_sources().then_some((include_functions, revisions));
+        if native.is_none() && sources.is_none() && files.is_none() {
+            None
+        } else {
+            Some(ReadAdmission { native, sources, files })
+        }
     }
 
     pub(super) async fn recheck_read_admission(
@@ -78,6 +75,9 @@ impl SqlService {
                     "Catalog or privileges changed; submit a new query",
                 ));
             }
+        }
+        if let Some(files) = &admission.files {
+            self.recheck_file_reads(caller, files).await?;
         }
         if let Some((include_functions, revisions)) = &admission.sources {
             if self
