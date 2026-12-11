@@ -6,6 +6,7 @@
 /.mcp.json
 /.history
 /logs/
+/.docker/
 .env
 .env.*
 __pycache__/

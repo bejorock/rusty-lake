@@ -1,0 +1,9 @@
+# Allow only source inputs into the build context.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+**/.env*
+**/.git
+**/target/

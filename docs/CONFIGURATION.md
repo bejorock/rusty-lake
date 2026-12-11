@@ -1,6 +1,6 @@
 # Configuration reference
 
-Start with [Setup](SETUP.md) for commands and a working deployment. Keep all rusty-lake binaries on the same revision. `--help` on each binary lists the complete set of options, including the underlying Ballista tuning knobs.
+Start with [Setup](SETUP.md) to run the binaries directly, or [Docker Compose](DOCKER.md) for a container deployment. Keep all rusty-lake binaries on the same revision. `--help` on each binary lists the complete set of options, including the underlying Ballista tuning knobs.
 
 ## Process settings
 

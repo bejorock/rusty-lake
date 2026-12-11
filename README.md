@@ -20,13 +20,15 @@ rusty-lake does not implement general multi-statement transactions, `UPDATE`, up
 
 ## Installation
 
-Install Rust **1.98 or newer**, a native compiler/linker, and the Protocol Buffers compiler (`protoc`). From the repository root, build matching server, scheduler, executor, and client binaries:
+With Docker Engine and Compose, run `docker compose up --build -d --wait` from the source checkout. The [Docker guide](docs/DOCKER.md) covers the first query, persistent volumes, and a protected deployment.
+
+To install from source instead, install Rust **1.98 or newer**, a native compiler/linker, and the Protocol Buffers compiler (`protoc`). From the repository root, build matching server, scheduler, executor, and client binaries:
 
 ```sh
 cargo build --locked --workspace
 ```
 
-Docker is not required. Follow the [setup guide](docs/SETUP.md) to start locally or use shared storage with PostgreSQL. See the [configuration reference](docs/CONFIGURATION.md) for settings and defaults, and [Users and access](docs/ACCESS.md) before exposing the server to other hosts. See the [changelog](CHANGELOG.md) for release notes.
+Follow the [setup guide](docs/SETUP.md) to run the binaries locally or use shared storage with PostgreSQL. See the [configuration reference](docs/CONFIGURATION.md) for settings and defaults, and [Users and access](docs/ACCESS.md) before exposing the server to other hosts. See the [changelog](CHANGELOG.md) for release notes.
 
 ## Examples
 

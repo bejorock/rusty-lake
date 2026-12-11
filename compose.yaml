@@ -1,0 +1,72 @@
+name: rusty-lake
+
+x-lake: &lake
+  image: rusty-lake:local
+  pull_policy: never
+  init: true
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+
+services:
+  server:
+    <<: *lake
+    build:
+      context: .
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+    command:
+      - server
+      - --scheduler=df://127.0.0.1:51050
+      - --catalog-root=${CATALOG_ROOT:-/var/lib/rusty-lake/warehouse}
+      - --state-dir=/var/lib/rusty-lake/control
+      - --flight-bind=127.0.0.1:50060
+    network_mode: service:scheduler
+    depends_on:
+      executor:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, bash, -ec, 'true </dev/tcp/127.0.0.1/50060']
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - warehouse:/var/lib/rusty-lake/warehouse
+      - control:/var/lib/rusty-lake/control
+    stop_signal: SIGINT
+
+  scheduler:
+    <<: *lake
+    command: [scheduler, --bind-host=127.0.0.1, --external-host=127.0.0.1, --bind-port=51050]
+    healthcheck:
+      test: [CMD, bash, -ec, 'true </dev/tcp/127.0.0.1/51050']
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  executor:
+    <<: *lake
+    command:
+      - executor
+      - --scheduler-host=127.0.0.1
+      - --scheduler-port=51050
+      - --bind-host=127.0.0.1
+      - --external-host=127.0.0.1
+      - --bind-port=51051
+      - --bind-grpc-port=51052
+      - --work-dir=/tmp/ballista
+      - --concurrent-tasks=1
+    network_mode: service:scheduler
+    depends_on:
+      scheduler:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, bash, -ec, 'true </dev/tcp/127.0.0.1/51051 && true </dev/tcp/127.0.0.1/51052']
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - warehouse:/var/lib/rusty-lake/warehouse
+
+volumes:
+  warehouse:
+  control:

@@ -1,0 +1,28 @@
+# Use with: docker compose -f compose.yaml -f compose.secure.yaml ...
+services:
+  scheduler:
+    # The frontend listens on this shared network namespace. No compute ports
+    # are published, and the compute services still bind only to its loopback.
+    ports:
+      - "${FLIGHT_HOST_IP:-127.0.0.1}:${FLIGHT_PORT:-50060}:50060"
+  server:
+    command:
+      - server
+      - --scheduler=df://127.0.0.1:51050
+      - --catalog-root=${CATALOG_ROOT:-/var/lib/rusty-lake/warehouse}
+      - --state-dir=/var/lib/rusty-lake/control
+      - --flight-bind=0.0.0.0:50060
+      - --auth-managed-users
+      - --namespace-authorization-preview
+      - --tls-cert=/etc/rusty-lake/tls/server.pem
+      - --tls-key=/etc/rusty-lake/tls/server.key
+    env_file:
+      - path: .docker/control.env
+        format: raw
+    volumes:
+      - type: bind
+        source: ./.docker/tls
+        target: /etc/rusty-lake/tls
+        read_only: true
+        bind:
+          create_host_path: false

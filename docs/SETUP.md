@@ -1,5 +1,7 @@
 # Set up rusty-lake
 
+Choose [Docker Compose](DOCKER.md) for a single-host quickstart or a protected TLS deployment. The instructions below build and run the binaries directly.
+
 Install Rust 1.98 or newer, a native compiler/linker, and `protoc`. For example, on Debian or Ubuntu the native packages are `build-essential` and `protobuf-compiler`. Check `rustc --version` and `protoc --version` before building:
 
 ```sh
